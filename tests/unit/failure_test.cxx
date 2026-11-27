@@ -959,6 +959,58 @@ int deposed_leader_ends_its_removal_test(bool removal_committed) {
     return 0;
 }
 
+// S1 commits the removal of S4 while `srv_to_leave_` names S3.
+int removal_while_other_server_leaves_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    RaftPkg s4(f_base, 4, "S4");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3, &s4};
+
+    uint64_t b = 0;
+    CHK_Z( start_group_for_leave_test(pkgs, b) );
+
+    CHK_TRUE( s1.raftServer->remove_srv(4)->get_accepted() );
+    CHK_TRUE( s1.fNet->delieverReqTo(s4.myEndpoint) );
+    CHK_TRUE( s1.fNet->handleRespFrom(s4.myEndpoint) );
+    CHK_EQ( b + 1, s1.raftServer->get_last_log_idx() );
+    CHK_NONNULL( s1.fNet->getSrvToLeave(s1.raftServer.get()).get() );
+    CHK_EQ( 4, s1.fNet->getSrvToLeave(s1.raftServer.get())->get_id() );
+
+    // S1 never sends the target index of S3, so S3 stays in the peer list.
+    s1.fNet->setSrvToLeave(s1.raftServer.get(), 3, b + 2);
+    CHK_NONNULL( s1.fNet->getSrvToLeave(s1.raftServer.get()).get() );
+    CHK_EQ( 3, s1.fNet->getSrvToLeave(s1.raftServer.get())->get_id() );
+
+    // S2 and S3 accept the config without S4, S4 gets nothing.
+    CHK_TRUE( s1.fNet->execReqResp(s2.myEndpoint) );
+    CHK_TRUE( s1.fNet->execReqResp(s3.myEndpoint) );
+    CHK_Z( wait_for_sm_exec({&s1}, COMMIT_TIMEOUT_SEC) );
+    CHK_EQ( b + 1, s1.raftServer->get_committed_log_idx() );
+    CHK_NULL( s1.raftServer->get_config()->get_server(4).get() );
+    CHK_NONNULL( s1.fNet->getSrvToLeave(s1.raftServer.get()).get() );
+    CHK_EQ( 3, s1.fNet->getSrvToLeave(s1.raftServer.get())->get_id() );
+
+    // S4 is not `srv_to_leave_`, so nothing would remove it later.
+    CHK_NULL( s1.fNet->getPeer(s1.raftServer.get(), 4).get() );
+    CHK_NONNULL( s1.fNet->getPeer(s1.raftServer.get(), 3).get() );
+
+    print_stats(pkgs);
+
+    fail_pending_requests(pkgs);
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+    s4.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
 // S1 asks S3 to leave, resigns, S2 leads term 2, and S1 is elected in term 3.
 int reelected_leader_ignores_old_leave_test(bool reserved) {
     reset_log_files();
@@ -2138,6 +2190,9 @@ int main(int argc, char** argv) {
     ts.doTest( "deposed leader ends its removal test",
                deposed_leader_ends_its_removal_test,
                TestRange<bool>({false, true}) );
+
+    ts.doTest( "removal while another server leaves test",
+               removal_while_other_server_leaves_test );
 
     ts.doTest( "reelected leader ignores old leave test",
                reelected_leader_ignores_old_leave_test,
