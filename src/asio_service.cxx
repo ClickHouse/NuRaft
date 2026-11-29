@@ -2240,6 +2240,14 @@ private:
         // Otherwise: buffer contains composite data.
         buffer_serializer bs(ctx_buf);
         int remaining_len = ctx_buf->size();
+        const auto reject_malformed_response = [&]
+        {
+            receive_timer_.cancel();
+            std::string err_msg =
+                sstrfmt( "received a malformed response from peer %d, %s:%s" )
+                    .fmt( req->get_dst(), host_.c_str(), port_.c_str() );
+            handle_error( req, err_msg, when_done );
+        };
 
         // 1) Custom meta.
         if (flags & INCLUDE_META) {
@@ -2266,27 +2274,25 @@ private:
 
         // 2) Hint.
         if (flags & INCLUDE_HINT) {
-            size_t hint_len = 0;
             uint16_t hint_version = bs.get_u16();
             (void)hint_version;
-            hint_len = bs.get_u16();
+            const uint16_t hint_len = bs.get_u16();
+            if (hint_len != sizeof(int64_t))
+            {
+                reject_malformed_response();
+                return;
+            }
             rsp->set_next_batch_size_hint_in_bytes(bs.get_i64());
             remaining_len -= sizeof(uint16_t) * 2 + hint_len;
         }
 
         // 3) Context.
-        // A malformed response can declare meta/hint lengths that exceed the
-        // bytes actually received, making `remaining_len` negative; used as an
-        // unsigned size below it would wrap and allocate/copy a huge buffer.
-        // Reject such a response instead of trusting the declared lengths.
+        // The context length must leave room for the result code when present.
         const int trailing_len =
             (flags & INCLUDE_RESULT_CODE) ? (int)sizeof(int32_t) : 0;
-        if (remaining_len < trailing_len) {
-            receive_timer_.cancel();
-            std::string err_msg =
-                sstrfmt( "received a malformed response from peer %d, %s:%s" )
-                    .fmt( req->get_dst(), host_.c_str(), port_.c_str() );
-            handle_error( req, err_msg, when_done );
+        if (remaining_len < trailing_len)
+        {
+            reject_malformed_response();
             return;
         }
         size_t ctx_len = remaining_len;
