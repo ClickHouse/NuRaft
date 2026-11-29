@@ -2287,8 +2287,7 @@ private:
         }
 
         // 3) Context.
-        // `remaining_len` is non-negative here: the meta and hint lengths were
-        // validated against the bytes actually consumed, so it never underflowed.
+        assert(remaining_len >= 0);
         size_t ctx_len = remaining_len;
         if (flags & INCLUDE_RESULT_CODE) {
             // The body must leave room for the trailing result code. Otherwise
