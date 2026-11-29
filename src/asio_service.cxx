@@ -1047,7 +1047,7 @@ private:
         if (flags & INCLUDE_HINT) {
             const uint16_t CUR_HINT_VERSION = 0;
             bs.put_u16(CUR_HINT_VERSION);
-            bs.put_u16(sizeof(ulong));
+            bs.put_u16(sizeof(int64));
             bs.put_i64(resp->get_next_batch_size_hint_in_bytes());
         }
 
@@ -2277,7 +2277,7 @@ private:
             uint16_t hint_version = bs.get_u16();
             (void)hint_version;
             const uint16_t hint_len = bs.get_u16();
-            if (hint_len != sizeof(int64_t))
+            if (hint_len != sizeof(int64))
             {
                 reject_malformed_response();
                 return;
@@ -2287,16 +2287,18 @@ private:
         }
 
         // 3) Context.
-        // The context length must leave room for the result code when present.
-        const int trailing_len =
-            (flags & INCLUDE_RESULT_CODE) ? (int)sizeof(int32_t) : 0;
-        if (remaining_len < trailing_len)
-        {
-            reject_malformed_response();
-            return;
-        }
+        // `remaining_len` is non-negative here: the meta and hint lengths were
+        // validated against the bytes actually consumed, so it never underflowed.
         size_t ctx_len = remaining_len;
         if (flags & INCLUDE_RESULT_CODE) {
+            // The body must leave room for the trailing result code. Otherwise
+            // this subtraction would wrap `ctx_len` to a huge value and the
+            // `buffer::alloc(ctx_len)` below would allocate/copy out of bounds.
+            if (ctx_len < sizeof(int32_t))
+            {
+                reject_malformed_response();
+                return;
+            }
             ctx_len -= sizeof(int32_t);
         }
         if (ctx_len) {
