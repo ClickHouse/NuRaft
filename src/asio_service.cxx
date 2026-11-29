@@ -2231,14 +2231,6 @@ private:
         // Otherwise: buffer contains composite data.
         buffer_serializer bs(ctx_buf);
         int remaining_len = ctx_buf->size();
-        const auto reject_malformed_response = [&]
-        {
-            receive_timer_.cancel();
-            std::string err_msg =
-                sstrfmt( "received a malformed response from peer %d, %s:%s" )
-                    .fmt( req->get_dst(), host_.c_str(), port_.c_str() );
-            handle_error( req, err_msg, when_done );
-        };
 
         // 1) Custom meta.
         if (flags & INCLUDE_META) {
@@ -2270,7 +2262,11 @@ private:
             const uint16_t hint_len = bs.get_u16();
             if (hint_len != sizeof(int64))
             {
-                reject_malformed_response();
+                receive_timer_.cancel();
+                std::string err_msg =
+                    sstrfmt( "received a malformed response from peer %d, %s:%s" )
+                        .fmt( req->get_dst(), host_.c_str(), port_.c_str() );
+                handle_error( req, err_msg, when_done );
                 return;
             }
             rsp->set_next_batch_size_hint_in_bytes(bs.get_i64());
