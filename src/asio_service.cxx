@@ -2192,15 +2192,6 @@ private:
                                  std::placeholders::_1,
                                  std::placeholders::_2 ),
                       use_strand_ ? &ssl_strand_ : nullptr );
-        } else if (flags & (INCLUDE_META | INCLUDE_HINT | INCLUDE_RESULT_CODE)) {
-            // The flags advertise meta/hint/result-code fields, but the response
-            // carries no body to parse them from. Reject it instead of reporting
-            // success with default field values (e.g. an unsent `OK` result code).
-            receive_timer_.cancel();
-            std::string err_msg =
-                sstrfmt( "received a malformed response from peer %d, %s:%s" )
-                    .fmt( req->get_dst(), host_.c_str(), port_.c_str() );
-            handle_error( req, err_msg, when_done );
         } else {
             post_read(req, rsp, when_done);
         }
