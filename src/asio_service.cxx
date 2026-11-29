@@ -2290,14 +2290,6 @@ private:
         assert(remaining_len >= 0);
         size_t ctx_len = remaining_len;
         if (flags & INCLUDE_RESULT_CODE) {
-            // The body must leave room for the trailing result code. Otherwise
-            // this subtraction would wrap `ctx_len` to a huge value and the
-            // `buffer::alloc(ctx_len)` below would allocate/copy out of bounds.
-            if (ctx_len < sizeof(int32_t))
-            {
-                reject_malformed_response();
-                return;
-            }
             ctx_len -= sizeof(int32_t);
         }
         if (ctx_len) {
