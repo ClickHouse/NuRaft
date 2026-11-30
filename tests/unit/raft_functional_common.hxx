@@ -81,8 +81,10 @@ public:
 
     ptr<buffer> pre_commit(const ulong log_idx, buffer& data) {
         std::lock_guard<std::mutex> ll(dataLock);
+        if (preCommits.count(log_idx)) numRepeatedPreCommits++;
         preCommits[log_idx] = buffer::copy(data);
         preCommitIdxs.push_back(log_idx);
+        preCommitsAndRollbacks.emplace_back(true, log_idx);
 
         ptr<buffer> ret = buffer::alloc(sizeof(ulong));
         buffer_serializer bs(ret);
@@ -94,6 +96,7 @@ public:
         std::lock_guard<std::mutex> ll(dataLock);
         if (!matchesPreCommit(log_idx, data)) numRollbacksWithoutPreCommit++;
         rollbacks.push_back(log_idx);
+        preCommitsAndRollbacks.emplace_back(false, log_idx);
         preCommits.erase(log_idx);
     }
 
@@ -308,6 +311,17 @@ public:
         return numRollbacksWithoutPreCommit;
     }
 
+    // Pre-commits of an index that is still pre-committed (not rolled back).
+    uint64_t getNumRepeatedPreCommits() const {
+        std::lock_guard<std::mutex> ll(dataLock);
+        return numRepeatedPreCommits;
+    }
+
+    // Pre-commits (`true`) and rollbacks (`false`) in call order.
+    const std::list<std::pair<bool, uint64_t>>& getPreCommitsAndRollbacks() const {
+        return preCommitsAndRollbacks;
+    }
+
     bool isSame(const TestSm& with, bool check_precommit = false) {
         // NOTE:
         //   To avoid false alarm by TSAN (regarding lock order inversion),
@@ -419,8 +433,10 @@ private:
 
     std::map<uint64_t, ptr<buffer>> preCommits;
     std::list<uint64_t> preCommitIdxs;
+    std::list<std::pair<bool, uint64_t>> preCommitsAndRollbacks;
     uint64_t numCommitsWithoutPreCommit = 0;
     uint64_t numRollbacksWithoutPreCommit = 0;
+    uint64_t numRepeatedPreCommits = 0;
     std::map<uint64_t, ptr<buffer>> commits;
     std::list<uint64_t> rollbacks;
     mutable std::mutex dataLock;

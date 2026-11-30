@@ -170,6 +170,9 @@ public:
 
     /**
      * Apply the log pack to current log store, starting from index.
+     * This API should make sure that all log entries
+     * after the last one in the pack are truncated (if exist),
+     * as a result of this function call.
      *
      * @param index The start log index number (inclusive).
      * @param Packed logs.

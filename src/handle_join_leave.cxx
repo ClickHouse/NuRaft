@@ -425,12 +425,20 @@ ptr<resp_msg> raft_server::handle_log_sync_req(req_msg& req) {
     }
 
     ulong first_idx = req.get_last_log_idx() + 1;
-    // Committed entries are kept. Pre-committed entries above them are
-    // replaced by the pack, so roll them back first, backwards.
-    ulong precommit_from = std::max(first_idx, quick_commit_index_.load() + 1);
-    ulong rollback_to = std::min( precommit_index_.load(),
-                                  log_store_->next_slot() - 1 );
-    for (ulong idx = rollback_to; idx >= precommit_from; --idx) {
+    if (first_idx <= quick_commit_index_) {
+        // Resent or late copy: this server already has the pack's start
+        // committed. Do not apply it again.
+        p_in("ignore a log sync pack starting at %" PRIu64
+             ", commit idx %" PRIu64,
+             first_idx, quick_commit_index_.load());
+        resp->accept(quick_commit_index_ + 1);
+        return resp;
+    }
+
+    // The pack replaces or removes every pre-committed entry from its
+    // start, so roll those back first, from the last one down.
+    ulong rollback_to = log_store_->next_slot() - 1;
+    for (ulong idx = rollback_to; idx >= first_idx; --idx) {
         ptr<log_entry> old_entry = log_store_->entry_at(idx);
         ptr<buffer> buf = old_entry->get_buf_ptr();
         if (old_entry->get_val_type() == log_val_type::app_log) {
@@ -453,7 +461,7 @@ ptr<resp_msg> raft_server::handle_log_sync_req(req_msg& req) {
     log_store_->apply_pack(first_idx, entries[0]->get_buf());
     ulong last_idx = log_store_->next_slot() - 1;
     p_db("last log %" PRIu64, last_idx);
-    for (ulong idx = precommit_from; idx <= last_idx; ++idx) {
+    for (ulong idx = first_idx; idx <= last_idx; ++idx) {
         ptr<log_entry> entry = log_store_->entry_at(idx);
         if (entry->get_val_type() != log_val_type::app_log) continue;
         ptr<buffer> buf = entry->get_buf_ptr();
