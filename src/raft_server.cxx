@@ -1267,25 +1267,25 @@ void raft_server::become_leader() {
             }
         }
 
-        // If there are uncommitted logs, search if conf log exists.
+        // Search the entries that the state machine has not applied yet
+        // (some of them can be committed already) for a newer config.
+        // The current config can be ahead of the state machine: after a
+        // restart, on a server that has just joined, or after force
+        // recovery. So the scan starts after it, and an entry with the
+        // same index does not replace it, as in `commit_conf`.
         ptr<cluster_config> last_config = get_config();
 
-        ulong s_idx = sm_commit_index_ + 1;
+        ulong s_idx = std::max( std::max( sm_commit_index_ + 1,
+                                          log_store_->start_index() ),
+                                last_config->get_log_idx() + 1 );
         ulong e_idx = log_store_->next_slot();
         for (ulong ii = s_idx; ii < e_idx; ++ii) {
             if (!log_store_->is_conf(ii))
                 continue;
 
+            assert(last_config->get_log_idx() < ii);
             ptr<log_entry> le = log_store_->entry_at(ii);
-            if (last_config->get_log_idx() > ii)
-            {
-                p_in("Currently assigned config is newer than some "
-                     "uncomitted config. This can only happen during startup or "
-                     "force recovery. If that is not the case, this is a bug.");
-                break;
-            }
-
-            p_in("found uncommitted config at %" PRIu64 ", size %zu",
+            p_in("found unapplied config at %" PRIu64 ", size %zu",
                  ii, le->get_buf().size());
             last_config = cluster_config::deserialize(le->get_buf());
         }
@@ -1305,6 +1305,7 @@ void raft_server::become_leader() {
         p_in("[BECOME LEADER] appended new config at %" PRIu64,
              index_at_becoming_leader_.load());
         config_changing_ = true;
+        uncommitted_config_ = last_config_cloned;
     }
 
     // The slow member backpressure lasts for one leadership, so a server that
