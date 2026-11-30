@@ -1264,27 +1264,25 @@ void raft_server::become_leader() {
             }
         }
 
-        // If there are uncommitted logs, search if conf log exists.
+        // Search the entries that the state machine has not applied yet
+        // (some of them can be committed already) for a newer config.
+        // The current config can be ahead of the state machine: after a
+        // restart, on a server that has just joined, or after force
+        // recovery. So the scan starts after it, and an entry with the
+        // same index does not replace it, as in `commit_conf`.
         ptr<cluster_config> last_config = get_config();
 
-        ulong s_idx = sm_commit_index_ + 1;
+        ulong s_idx = std::max( std::max( sm_commit_index_ + 1,
+                                          log_store_->start_index() ),
+                                last_config->get_log_idx() + 1 );
         ulong e_idx = log_store_->next_slot();
         for (ulong ii = s_idx; ii < e_idx; ++ii) {
             if (!log_store_->is_conf(ii))
                 continue;
 
+            assert(last_config->get_log_idx() < ii);
             ptr<log_entry> le = log_store_->entry_at(ii);
-            if (last_config->get_log_idx() > ii)
-            {
-                // The current config can be newer than uncommitted entries,
-                // e.g. on a server that has just joined or after force recovery.
-                p_in("skipped uncommitted config at %" PRIu64
-                     ", current config %" PRIu64 " is newer",
-                     ii, last_config->get_log_idx());
-                continue;
-            }
-
-            p_in("found uncommitted config at %" PRIu64 ", size %zu",
+            p_in("found unapplied config at %" PRIu64 ", size %zu",
                  ii, le->get_buf().size());
             last_config = cluster_config::deserialize(le->get_buf());
         }
