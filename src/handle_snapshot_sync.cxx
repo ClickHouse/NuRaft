@@ -128,7 +128,10 @@ ptr<req_msg> raft_server::create_sync_snapshot_req(ptr<peer>& pp,
                                                    ulong commit_idx,
                                                    bool& succeeded_out) {
     succeeded_out = false;
-    // `shutdown()` frees the peers' user snapshot contexts once; a new one would leak.
+    // Callers must hold `lock_`. `shutdown()` sets `stopping_` under `lock_` and
+    // only then frees the user snapshot contexts, once (`cancel_schedulers()`,
+    // `reset_srv_to_join()`). A context made before that is freed there; one
+    // made after would leak.
     if (stopping_) return ptr<req_msg>();
     peer& p = *pp;
     ptr<raft_params> params = ctx_->get_params();
