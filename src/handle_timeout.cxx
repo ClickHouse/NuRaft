@@ -145,6 +145,12 @@ void raft_server::handle_hb_timeout(int32 srv_id) {
     CbReturnCode rc = ctx_->cb_func_.call(cb_func::HeartBeat, &param);
     (void)rc;
 
+    // The callback may have shut the server down.
+    if (stopping_) {
+        p_wn("Triggered HB timer but server is shutting down");
+        return;
+    }
+
     if (!check_leadership_validity()) return;
 
     p_ts("heartbeat timeout for %d", p->get_id());
