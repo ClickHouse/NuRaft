@@ -1152,7 +1152,7 @@ protected:
                                   std::unique_lock<std::recursive_mutex>& guard);
 
     void fail_pending_follower_resps();
-    void rollback_log_entry(ulong idx, ptr<log_entry>& entry);
+    void rollback_log_entry(ulong idx, const ptr<log_entry>& entry);
 
     bool check_cond_for_zp_election();
     void request_prevote();

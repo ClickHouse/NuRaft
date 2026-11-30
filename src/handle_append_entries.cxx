@@ -827,7 +827,7 @@ void raft_server::fail_pending_follower_resps() {
     }
 }
 
-void raft_server::rollback_log_entry(ulong idx, ptr<log_entry>& entry) {
+void raft_server::rollback_log_entry(ulong idx, const ptr<log_entry>& entry) {
     ptr<buffer> buf = entry->get_buf_ptr();
     if (entry->get_val_type() == log_val_type::app_log) {
         buf->pos(0);
