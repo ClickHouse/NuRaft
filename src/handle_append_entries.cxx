@@ -87,6 +87,10 @@ struct resp_appendix {
     static ptr<resp_appendix> deserialize(buffer& buf) {
         buffer_serializer bs(buf);
         ptr<resp_appendix> res = cs_new<resp_appendix>();
+        if (buf.size() < sizeof(uint8_t) + sizeof(res->extra_order_)) {
+            // Too short for the version and the order.
+            return res;
+        }
 
         uint8_t cur_ver = bs.get_u8();
         if (cur_ver != 0) {
