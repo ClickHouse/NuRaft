@@ -264,15 +264,6 @@ void raft_server::handle_election_timeout() {
         return;
     }
 
-    if (state_->is_receiving_snapshot()) {
-        // If this node is receiving snapshot, it should never initiate election.
-        et_cnt_receiving_snapshot_.fetch_add(1);
-        p_wn("election timeout while receiving snapshot, count %" PRIu64 ", "
-             "ignore it.", et_cnt_receiving_snapshot_.load());
-        restart_election_timer();
-        return;
-    }
-
     int time_ms = last_election_timer_reset_.get_us() / 1000;
     if ( serving_req_ ||
          time_ms < ctx_->get_params()->election_timeout_lower_bound_ ) {
@@ -280,6 +271,17 @@ void raft_server::handle_election_timeout() {
         // so that server keeps skipping sending heartbeat.
         // It doesn't mean server is gone. Just ignore.
         p_in("election timeout while serving append entries, ignore it.");
+        restart_election_timer();
+        return;
+    }
+
+    if (state_->is_receiving_snapshot()) {
+        // If this node is receiving snapshot, it should never initiate election,
+        // but it has lost its leader, so it must not deny pre-votes either.
+        hb_alive_ = false;
+        et_cnt_receiving_snapshot_.fetch_add(1);
+        p_wn("election timeout while receiving snapshot, count %" PRIu64 ", "
+             "ignore it.", et_cnt_receiving_snapshot_.load());
         restart_election_timer();
         return;
     }
