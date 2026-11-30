@@ -61,6 +61,7 @@ limitations under the License.
 #include <ios>
 #include <deque>
 #include <list>
+#include <new>
 #include <thread>
 #include <string>
 #include <sstream>
@@ -2188,7 +2189,18 @@ private:
         }
 
         if (carried_data_size) {
-            ptr<buffer> ctx_buf = buffer::alloc(carried_data_size);
+            ptr<buffer> ctx_buf;
+            try {
+                ctx_buf = buffer::alloc(carried_data_size);
+            } catch (const std::bad_alloc&) {
+                receive_timer_.cancel();
+                std::string err_msg = sstrfmt( "cannot allocate %d bytes for response "
+                                               "from peer %d, %s:%s" )
+                                               .fmt( carried_data_size, req->get_dst(),
+                                                     host_.c_str(), port_.c_str() );
+                handle_error(req, err_msg, when_done);
+                return;
+            }
             aa::read( ssl_enabled_, ssl_socket_, socket_,
                       asio::buffer(ctx_buf->data(), carried_data_size),
                       std::bind( &asio_rpc_client::ctx_read,
@@ -2311,7 +2323,18 @@ private:
         size_t ctx_len = bs.size() - bs.pos() - result_code_len;
         if (ctx_len) {
             // It has context, read it.
-            ptr<buffer> actual_ctx = buffer::alloc(ctx_len);
+            ptr<buffer> actual_ctx;
+            try {
+                actual_ctx = buffer::alloc(ctx_len);
+            } catch (const std::bad_alloc&) {
+                receive_timer_.cancel();
+                std::string err_msg = sstrfmt( "cannot allocate %zu bytes for response "
+                                               "context from peer %d, %s:%s" )
+                                               .fmt( ctx_len, req->get_dst(),
+                                                     host_.c_str(), port_.c_str() );
+                handle_error(req, err_msg, when_done);
+                return;
+            }
             bs.get_buffer(actual_ctx);
             rsp->set_ctx(actual_ctx);
         }
