@@ -862,12 +862,12 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
     } _s_req(&serving_req_);
     timer_helper tt;
 
-    uint64_t log_store_time_us = 0;
-    struct LogStoreTimer {
-        LogStoreTimer(uint64_t* total_us)
+    uint64_t log_write_time_us = 0;
+    struct LogWriteTimer {
+        LogWriteTimer(uint64_t* total_us)
             : total_us_(total_us)
             , start_us_(timer_helper::get_timeofday_us()) {}
-        ~LogStoreTimer() { *total_us_ += timer_helper::get_timeofday_us() - start_us_; }
+        ~LogWriteTimer() { *total_us_ += timer_helper::get_timeofday_us() - start_us_; }
         uint64_t* total_us_;
         uint64_t start_us_;
     };
@@ -1235,7 +1235,7 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
 
                  log_idx, entry->get_term(), entry->get_timestamp());
             {
-                LogStoreTimer ls_tm(&log_store_time_us);
+                LogWriteTimer lw_tm(&log_write_time_us);
                 store_log_entry(entry, log_idx);
             }
 
@@ -1274,7 +1274,7 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
                  log_store_->next_slot(), entry->get_term());
             ulong idx_for_entry;
             {
-                LogStoreTimer ls_tm(&log_store_time_us);
+                LogWriteTimer lw_tm(&log_write_time_us);
                 idx_for_entry = store_log_entry(entry);
             }
             if (entry->get_val_type() == log_val_type::conf) {
@@ -1294,7 +1294,7 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
 
         // End of batch.
         {
-            LogStoreTimer ls_tm(&log_store_time_us);
+            LogWriteTimer lw_tm(&log_write_time_us);
             log_store_->end_of_append_batch( req.get_last_log_idx() + 1,
                                              req.log_entries().size() );
         }
@@ -1327,7 +1327,7 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
                     resp->set_async_cb([promise]() { return promise; });
                 }
             } else {
-                LogStoreTimer ls_tm(&log_store_time_us);
+                LogWriteTimer lw_tm(&log_write_time_us);
                 uint64_t last_durable_index = log_store_->last_durable_index();
                 while ( last_durable_index < required_durable ) {
                     if (stopping_) return resp;
@@ -1432,7 +1432,7 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
              "req type: %d, req term: %" PRIu64 ", "
              "req l idx: %" PRIu64 " (%zu), req c idx: %" PRIu64 ", "
              "my term: %" PRIu64 ", my role: %d",
-             req.get_src(), time_ms, (int32)(log_store_time_us / 1000),
+             req.get_src(), time_ms, (int32)(log_write_time_us / 1000),
              (int)req.get_type(), req.get_term(),
              req.get_last_log_idx(), req.log_entries().size(), req.get_commit_idx(),
              state_->get_term(), (int)role_);
