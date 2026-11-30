@@ -1422,8 +1422,13 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
     int32 time_ms = tt.get_us() / 1000;
     if (time_ms >= ctx_->get_params()->heart_beat_interval_) {
         // Append entries took longer than HB interval. Warning.
+        // log_write: time in store_log_entry (append or write_at, plus the
+        // flush of a conf entry), end_of_append_batch and the blocking wait
+        // for durability. Log store reads are not counted. In pipelined mode
+        // the durability wait happens after this handler returns, so it is
+        // not in this value or in the total.
         p_wn("appending entries from peer %d took long time (%d ms), "
-             "log_store %d ms\n"
+             "log_write %d ms\n"
              "req type: %d, req term: %" PRIu64 ", "
              "req l idx: %" PRIu64 " (%zu), req c idx: %" PRIu64 ", "
              "my term: %" PRIu64 ", my role: %d",
