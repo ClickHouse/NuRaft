@@ -418,7 +418,18 @@ int snapshot_restart_on_last_object_test() {
         s1.fNet->getPeer(s1.raftServer.get(), 3)->get_matched_idx();
     _msg( "S1 matched idx of S3 %zu\n", (size_t)matched_idx );
     CHK_SM( matched_idx, snp_idx );
-    // S1 restarts the transfer from the first object instead of handling a decline.
+
+    // S1 resends the first object.
+    ptr<req_msg> next_req = s1.fNet->getFirstPendingReq("S3");
+    CHK_NONNULL( next_req.get() );
+    CHK_TRUE( next_req->get_type() == msg_type::install_snapshot_request );
+    CHK_EQ( 1, next_req->log_entries().size() );
+    ptr<snapshot_sync_req> next_obj =
+        snapshot_sync_req::deserialize( next_req->log_entries()[0]->get_buf() );
+    CHK_FALSE( next_obj->is_done() );
+    CHK_Z( next_obj->get_offset() );
+    // S1 took the answer as accepted and moved the old context to the first object.
+    // A decline, which also resends the first object, clears it at the last object.
     CHK_Z( kept_ctx->get_offset() );
 
     // S1 transfers a snapshot again and S3 catches up.

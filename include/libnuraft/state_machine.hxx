@@ -208,7 +208,10 @@ public:
      *     this parameter.
      *     Setting it to 0 for any object but the first
      *     restarts the transfer from the first object,
-     *     without applying the snapshot.
+     *     without applying the snapshot. For the last
+     *     object, any other value means the snapshot is
+     *     complete. A snapshot with a single object is
+     *     always applied, whatever the value.
      * @param data Payload of given object.
      * @param is_first_obj `true` if this is the first object.
      * @param is_last_obj `true` if this is the last object.
