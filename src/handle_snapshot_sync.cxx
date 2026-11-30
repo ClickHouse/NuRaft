@@ -561,7 +561,8 @@ void raft_server::handle_install_snapshot_resp(resp_msg& resp) {
         p_wn( "peer %d declined snapshot: p->get_next_log_idx(): %" PRIu64 ", "
               "log_store_->next_slot(): %" PRIu64,
               p->get_id(), p->get_next_log_idx(), log_store_->next_slot() );
-        p->set_next_log_idx(resp.get_next_idx());
+        // A follower's next slot past this leader's log only counts an uncommitted tail.
+        p->set_next_log_idx( std::min( resp.get_next_idx(), precommit_index_ + 1 ) );
         p->set_next_log_idx_floor(0);
 
         // Added by Jung-Sang Ahn (Oct 11 2017)
@@ -595,7 +596,8 @@ void raft_server::handle_install_snapshot_resp_new_member(resp_msg& resp) {
              "next log idx %" PRIu64 ", "
              "but we can move forward",
              resp.get_next_idx());
-        srv_to_join_->set_next_log_idx(resp.get_next_idx());
+        srv_to_join_->set_next_log_idx(
+            std::min( resp.get_next_idx(), precommit_index_ + 1 ) );
     }
     srv_to_join_->reset_resp_timer();
 
