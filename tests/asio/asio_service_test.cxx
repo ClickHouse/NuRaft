@@ -2387,7 +2387,11 @@ static const std::vector<malformed_response_case>& malformed_response_cases() {
           }),
           "malformed meta" },
         { "zero size with result code", RC, 0,
-          std::vector<uint8_t>(), "bad data size" },
+          std::vector<uint8_t>(), "malformed result code" },
+        { "zero size with meta", META, 0,
+          std::vector<uint8_t>(), "malformed meta" },
+        { "zero size with hint", HINT, 0,
+          std::vector<uint8_t>(), "malformed hint" },
     };
     return cases;
 }

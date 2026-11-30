@@ -2155,9 +2155,7 @@ private:
         ulong nxt_idx = bs.get_u64();
         byte accepted_val = bs.get_u8();
         int32 carried_data_size = bs.get_i32();
-        if ( carried_data_size < 0 ||
-             ( carried_data_size == 0 &&
-               ( flags & (INCLUDE_META | INCLUDE_HINT | INCLUDE_RESULT_CODE) ) ) ) {
+        if ( carried_data_size < 0 ) {
             receive_timer_.cancel();
             std::string err_msg = sstrfmt( "bad data size %d in response from "
                                            "peer %d, %s:%s" )
@@ -2203,6 +2201,9 @@ private:
                                  std::placeholders::_1,
                                  std::placeholders::_2 ),
                       use_strand_ ? &ssl_strand_ : nullptr );
+        } else if ( flags & (INCLUDE_META | INCLUDE_HINT | INCLUDE_RESULT_CODE) ) {
+            ptr<buffer> ctx_buf = buffer::alloc(0);
+            ctx_read(req, rsp, when_done, ctx_buf, flags, std::error_code(), 0);
         } else {
             post_read(req, rsp, when_done);
         }
