@@ -157,9 +157,8 @@ public:
         std::atomic<int32> warning_limit_;
 
         /**
-         * While a peer stays slow, one more burst of warnings
-         * (`warning_limit_`) is allowed per this interval.
-         * 0 means never re-arm.
+         * At most `warning_limit_` "skipped sending" warnings per peer per
+         * this interval. 0: never refilled, one burst per leadership.
          */
         std::atomic<uint64_t> warning_rearm_interval_ms_;
 

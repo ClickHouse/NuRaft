@@ -412,9 +412,20 @@ bool raft_server::request_append_entries(ptr<peer> p) {
     int32 last_ts_ms = p->get_ls_timer_us() / 1000;
     if ( last_ts_ms > params->heart_beat_interval_ ) {
         // Waiting time becomes longer than HB interval, warning.
-        p->inc_long_pause_warnings();
+        // At most `warning_limit_` lines are logged per window.
+        uint64_t cur_us = timer_helper::get_timeofday_us();
+        uint64_t window_ms =
+            raft_server::raft_limits_.warning_rearm_interval_ms_;
+        if ( window_ms > 0 &&
+             ( cur_us - p->get_long_pause_window_start_us() ) / 1000 >=
+                 window_ms ) {
+            // A new window: a fresh budget, the `suppressed` flag stays.
+            p->reset_long_pause_warnings();
+            p->set_long_pause_window_start_us(cur_us);
+        }
         int32 warnings = p->get_long_puase_warnings();
-        if ( warnings < raft_server::raft_limits_.warning_limit_ ) {
+        int32 limit = raft_server::raft_limits_.warning_limit_;
+        if ( warnings < limit ) {
             p_wn("skipped sending msg to %d too long time, "
                  "last streamed idx: %" PRIu64 ", "
                  "next log idx: %" PRIu64 ", "
@@ -422,28 +433,16 @@ bool raft_server::request_append_entries(ptr<peer> p) {
                  "last msg sent %d ms ago",
                  p->get_id(), p->get_last_streamed_log_idx(),
                  p->get_next_log_idx(), p->get_bytes_in_flight(), last_ts_ms);
-        } else {
-            // One more burst per re-arming interval,
-            // so a slow peer is not muted forever.
-            uint64_t suppress_start = p->get_long_pause_suppress_start_us();
-            if (suppress_start == 0) {
-                // The counter has just reached (or skipped) the limit.
-                p->set_long_pause_suppress_start_us(
-                    timer_helper::get_timeofday_us() );
-                if ( warnings == raft_server::raft_limits_.warning_limit_ ) {
-                    p_wn("long pause warning to %d is too verbose, "
-                         "will suppress it from now", p->get_id());
-                }
-            } else if ( warnings > raft_server::raft_limits_.warning_limit_ &&
-                        raft_server::raft_limits_.
-                            warning_rearm_interval_ms_ > 0 &&
-                        ( timer_helper::get_timeofday_us() - suppress_start ) /
-                            1000 >=
-                            raft_server::raft_limits_.
-                                warning_rearm_interval_ms_ ) {
-                p->reset_long_pause_warnings();
-                p->set_long_pause_suppress_start_us(0);
-            }
+            p->inc_long_pause_warnings();
+        } else if ( limit > 0 &&
+                    !p->is_long_pause_suppressed() &&
+                    p->get_long_pause_suppressed_since_us() <=
+                        p->get_long_pause_window_start_us() ) {
+            // Reported once per window: a new episode in the same
+            // window has no budget left and stays silent.
+            p->set_long_pause_suppressed(cur_us);
+            p_wn("long pause warning to %d is too verbose, "
+                 "will suppress it from now", p->get_id());
         }
     }
     return false;
@@ -453,14 +452,6 @@ bool raft_server::send_request(ptr<peer>& p,
                                ptr<req_msg>& msg,
                                rpc_handler& m_handler,
                                bool streaming) {
-    if (p->is_manual_free()) {
-        // FIXME: `manual_free` is deprecated, need to get rid of it.
-
-        // It means that this is not an actual recovery,
-        // but just temporarily freed busy flag.
-        p->reset_manual_free();
-    }
-
     p->send_req(p, msg, m_handler, streaming);
     p->reset_ls_timer();
 

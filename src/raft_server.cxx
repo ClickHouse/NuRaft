@@ -1072,30 +1072,25 @@ void raft_server::handle_peer_resp(ptr<resp_msg>& resp, ptr<rpc_exception>& err)
             pp->reset_rpc_errs();
             pp->reset_resp_timer();
 
-            // Reset only on a fast response: resetting on every response
-            // would re-arm the warning burst on a slow-but-alive peer.
-            if ( pp->get_ls_timer_us() <=
-                    (uint64_t)ctx_->get_params()->heart_beat_interval_ *
-                        1000 ) {
-                int32 pause_warnings = pp->get_long_puase_warnings();
-                if ( pause_warnings >=
-                         raft_server::raft_limits_.warning_limit_ ) {
-                    pp->inc_recovery_cnt();
+            // A fast reply clears `suppressed` with a single line.
+            // It does not refill the budget of the current window.
+            if ( resp->get_type() == msg_type::append_entries_response &&
+                 pp->is_long_pause_suppressed() ) {
+                uint64_t cur_us = timer_helper::get_timeofday_us();
+                uint64_t latency_us = cur_us - resp->get_req_send_time_us();
+                if ( latency_us <= (uint64_t)ctx_->get_params()
+                                        ->heart_beat_interval_ * 1000 ) {
+                    pp->reset_long_pause_suppressed();
                     p_wn( "recovered from long pause to peer %d, "
-                          "%d warnings, %d ms, %d times",
+                          "suppressed %d ms, %d warnings this window, "
+                          "response in %d ms",
                           resp->get_src(),
-                          pause_warnings,
-                          (int32)( pp->get_ls_timer_us() / 1000 ),
-                          pp->get_recovery_cnt() );
-
-                    if (pp->get_recovery_cnt() >= 10) {
-                        // Re-connect client, just in case.
-                        //reconnect_client(*pp);
-                        pp->reset_recovery_cnt();
-                    }
+                          (int32)( ( cur_us -
+                                     pp->get_long_pause_suppressed_since_us() )
+                                   / 1000 ),
+                          pp->get_long_puase_warnings(),
+                          (int32)( latency_us / 1000 ) );
                 }
-                pp->reset_long_pause_warnings();
-                pp->set_long_pause_suppress_start_us(0);
             }
         }
     }
@@ -1268,6 +1263,7 @@ void raft_server::become_leader() {
              precommit_index_.load(),
              log_store_->next_slot() - 1);
         ptr<snapshot> nil_snp;
+        uint64_t cur_us = timer_helper::get_timeofday_us();
         for (peer_itor it = peers_.begin(); it != peers_.end(); ++it) {
             ptr<peer> pp = it->second;
             clear_snapshot_sync_ctx(*pp);
@@ -1282,6 +1278,10 @@ void raft_server::become_leader() {
             pp->set_next_log_idx_floor(0);
             // Count a peer only for what it acknowledges in this term.
             pp->set_matched_idx(0);
+            // A new term starts with a fresh budget of the warnings.
+            pp->reset_long_pause_warnings();
+            pp->set_long_pause_window_start_us(cur_us);
+            pp->reset_long_pause_suppressed();
             pp->reset_stream();
             enable_hb_for_peer(*pp);
             pp->set_recovered();

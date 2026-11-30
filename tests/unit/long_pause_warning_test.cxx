@@ -31,287 +31,509 @@ using namespace raft_functional_common;
 
 namespace long_pause_warning_test {
 
-// Number of busy checks (leader appends while the follower is stalled)
-// in the first stall episode. Must be greater than `warning_limit_` (20),
-// so that the warning gets suppressed within the first episode.
-static const size_t STALL_APPENDS = 30;
+static const std::string S2_ADDR = "S2";
+static const std::string S3_ADDR = "S3";
 
-// Counts `needle` lines below the marker line: slow test machines
-// (e.g. under TSAN) may already emit a few long pause warnings during
-// cluster setup, which are not the subject of the assertions.
-static size_t count_log_msg_after_marker(int srv_id,
-                                         const std::string& marker,
-                                         const std::string& needle) {
-    std::string file_name = "./srv" + std::to_string(srv_id) + ".log";
-    std::ifstream file(file_name);
-    size_t count = 0;
-    bool after_marker = false;
-    std::string line;
-    while (std::getline(file, line)) {
-        if (!after_marker) {
-            if (line.find(marker) != std::string::npos) after_marker = true;
-            continue;
+// Everything below is counted in the leader's log after this line.
+static const std::string MARKER = "== long pause warning test ==";
+
+// Nothing triggers by accident with a large HB; it is lowered for a stall.
+// A reply served at once is still far faster than the stall HB.
+static const int LARGE_HB_MS = 5000;
+static const int STALL_HB_MS = 10;
+
+static const char* SKIPPED = "skipped sending msg to 2 ";
+static const char* SUPPRESSED = "long pause warning to 2 is too verbose";
+static const char* RECOVERED = "recovered from long pause to peer 2, ";
+
+// Leader S1, S2 is the peer the tests stall, S3 keeps the quorum.
+struct Cluster {
+    Cluster()
+        : f_base(cs_new<FakeNetworkBase>())
+        , s1(f_base, 1, "S1")
+        , s2(f_base, 2, S2_ADDR)
+        , s3(f_base, 3, S3_ADDR)
+        , pkgs({&s1, &s2, &s3})
+        , saved_limits(raft_server::get_raft_limits())
+        , limit(saved_limits.warning_limit_)
+    {}
+
+    int launch() {
+        raft_params params;
+        params.with_election_timeout_lower(0);
+        params.with_election_timeout_upper(10000);
+        params.with_hb_interval(LARGE_HB_MS);
+        params.with_client_req_timeout(1000000);
+        params.with_reserved_log_items(0);
+        params.with_snapshot_enabled(5);
+        params.with_log_sync_stopping_gap(1);
+        params.return_method_ = raft_params::async_handler;
+
+        // A stall lasts longer than the default HB x `reconnect_limit_`.
+        raft_server::limits limits = saved_limits;
+        limits.reconnect_limit_ = 100000;
+        raft_server::set_raft_limits(limits);
+
+        CHK_Z( launch_servers(pkgs, &params) );
+        CHK_Z( make_group(pkgs) );
+        CHK_TRUE( s1.raftServer->is_leader() );
+        CHK_Z( s1.fNet->getNumPendingReqs(S2_ADDR) );
+        CHK_Z( s1.fNet->getNumPendingResps(S2_ADDR) );
+        CHK_Z( s1.fNet->getNumPendingReqs(S3_ADDR) );
+        CHK_Z( s1.fNet->getNumPendingResps(S3_ADDR) );
+        s1.localLog(MARKER);
+        return 0;
+    }
+
+    void finish() {
+        raft_server::set_raft_limits(saved_limits);
+        for (RaftPkg* pkg: pkgs) pkg->raftServer->shutdown();
+        f_base->destroy();
+    }
+
+    void set_hb(int hb_ms) {
+        raft_params params = s1.raftServer->get_current_params();
+        params.with_hb_interval(hb_ms);
+        s1.raftServer->update_params(params);
+    }
+
+    // S2 stops answering: busy with no request in flight.
+    int stall(int hb_ms = STALL_HB_MS) {
+        set_hb(hb_ms);
+        CHK_TRUE( s1.fNet->makePeerBusy(s1.raftServer.get(), 2) );
+        std::this_thread::sleep_for( std::chrono::milliseconds(2 * hb_ms) );
+        return 0;
+    }
+
+    // One heartbeat of the leader is one busy check of the stalled S2.
+    int tick(size_t times = 1) {
+        for (size_t ii = 0; ii < times; ++ii) {
+            s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+            // S3 answers, so that the leader keeps the quorum.
+            CHK_TRUE( s1.fNet->execReqResp(S3_ADDR) );
         }
-        if (line.find(needle) != std::string::npos) count++;
+        return 0;
     }
-    return count;
-}
 
-// The trailing separators keep `to 2` from matching peer ids like 20+.
-static const std::string MARKER = "== long pause warning test: stall phase ==";
+    // S2 answers the next request without delay.
+    int fast_reply(int hb_ms = LARGE_HB_MS) {
+        set_hb(hb_ms);
+        s1.fNet->setPeerFree(s1.raftServer.get(), 2);
+        s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+        CHK_EQ( 1, s1.fNet->getNumPendingReqs(S2_ADDR) );
+        CHK_TRUE( s1.fNet->execReqResp(S2_ADDR) );
+        CHK_TRUE( s1.fNet->execReqResp(S3_ADDR) );
+        return 0;
+    }
 
-static size_t count_skipped_msgs(int leader_id) {
-    return count_log_msg_after_marker(
-        leader_id, MARKER, "skipped sending msg to 2 ");
-}
+    ptr<peer> peer2() {
+        return s1.fNet->getPeer(s1.raftServer.get(), 2);
+    }
 
-static size_t count_suppressed_msgs(int leader_id) {
-    return count_log_msg_after_marker(
-        leader_id, MARKER, "long pause warning to 2 is too verbose");
-}
+    // End the current window without sleeping.
+    void end_window(uint64_t window_ms) {
+        uint64_t past_us =
+            timer_helper::get_timeofday_us() - (window_ms + 60000) * 1000;
+        peer2()->set_long_pause_window_start_us(past_us);
+    }
 
-static size_t count_recovered_msgs(int leader_id) {
-    return count_log_msg_after_marker(
-        leader_id, MARKER, "recovered from long pause to peer 2, ");
-}
+    // S1 steps down and leads again: `become_leader()` runs on the same
+    // peer objects, while S2 stays busy.
+    int change_leadership() {
+        set_hb(LARGE_HB_MS);
+        s1.fNet->forceBecomeFollower(s1.raftServer.get());
+        s1.fNet->forceBecomeLeader(s1.raftServer.get());
+        CHK_TRUE( s1.raftServer->is_leader() );
 
-static void append_one(RaftPkg& leader, const std::string& msg_text) {
-    ptr<buffer> msg = buffer::alloc(msg_text.size() + 1);
-    msg->put(msg_text);
-    leader.raftServer->append_entries( {msg} );
-}
+        // The new config is committed by S1 and S3 only.
+        CHK_TRUE( s1.fNet->execReqResp(S3_ADDR) );
+        std::vector<RaftPkg*> responsive = {&s1, &s3};
+        CHK_Z( wait_for_sm_exec(responsive, COMMIT_TIMEOUT_SEC) );
 
-// Fully serves one pending leader-to-follower message (request + response).
-static void serve_fast_follower(RaftPkg& leader, const std::string& endpoint) {
-    leader.fNet->execReqResp(endpoint);
-    leader.fNet->execReqResp(endpoint);
-}
+        // The commit thread asks S3 for more: wait until S3 stays quiet.
+        int quiet_ms = 0;
+        while (quiet_ms < 50) {
+            if ( s1.fNet->execReqResp(S3_ADDR) ) {
+                quiet_ms = 0;
+                continue;
+            }
+            std::this_thread::sleep_for( std::chrono::milliseconds(1) );
+            ++quiet_ms;
+        }
+        // S3 answers once more: with a small HB a peer is not responding
+        // after `response_limit_` heartbeats.
+        s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+        CHK_TRUE( s1.fNet->execReqResp(S3_ADDR) );
+        return 0;
+    }
 
-// Cluster with a 1 ms heartbeat interval, so that the long pause warning
-// triggers after a couple of milliseconds of real stall.
-static int launch_cluster(std::vector<RaftPkg*>& pkgs) {
-    raft_params params;
-    params.with_election_timeout_lower(0);
-    params.with_election_timeout_upper(10000);
-    params.with_hb_interval(1);
-    params.with_client_req_timeout(1000000);
-    params.with_reserved_log_items(0);
-    params.with_snapshot_enabled(5);
-    params.with_log_sync_stopping_gap(1);
-    // Otherwise `append_entries` blocks waiting for the commit, which is
-    // held back by the stalled follower on purpose.
-    params.return_method_ = raft_params::async_handler;
+    // Count the lines of the leader's log below the marker.
+    size_t count(const char* needle) {
+        s1.myLogWrapper->getLogger()->flushAll();
+        std::ifstream file("./srv1.log");
+        size_t count = 0;
+        bool after_marker = false;
+        std::string line;
+        while (std::getline(file, line)) {
+            if (!after_marker) {
+                if (line.find(MARKER) != std::string::npos) {
+                    after_marker = true;
+                }
+                continue;
+            }
+            if (line.find(needle) != std::string::npos) count++;
+        }
+        return count;
+    }
 
-    CHK_Z( launch_servers(pkgs, &params) );
-    CHK_Z( make_group(pkgs) );
+    ptr<FakeNetworkBase> f_base;
+    RaftPkg s1;
+    RaftPkg s2;
+    RaftPkg s3;
+    std::vector<RaftPkg*> pkgs;
+    raft_server::limits saved_limits;
+    const int32 limit;
+};
+
+// At most `warning_limit_` "skipped sending" lines per window, and the
+// counter stays at the limit however long the stall is.
+int budget_per_window_test() {
+    reset_log_files();
+    Cluster c;
+    CHK_Z( c.launch() );
+
+    CHK_Z( c.stall() );
+    CHK_Z( c.tick(c.limit) );
+    CHK_EQ( c.limit, c.count(SKIPPED) );
+    CHK_EQ( 0, c.count(SUPPRESSED) );
+
+    CHK_Z( c.tick(1) );
+    CHK_EQ( c.limit, c.count(SKIPPED) );
+    CHK_EQ( 1, c.count(SUPPRESSED) );
+    CHK_TRUE( c.peer2()->is_long_pause_suppressed() );
+
+    CHK_Z( c.tick(1000) );
+    CHK_EQ( c.limit, c.count(SKIPPED) );
+    CHK_EQ( 1, c.count(SUPPRESSED) );
+    CHK_EQ( c.limit, c.peer2()->get_long_puase_warnings() );
+
+    c.finish();
     return 0;
 }
 
-// One stall episode: the leader sends one request to the follower and
-// withholds the response for `num_appends * wait_ms` of real time, while
-// appending (and fully serving the other follower) in a loop.
-static void stall_episode(RaftPkg& s1,
-                          const std::string& s2_addr,
-                          const std::string& s3_addr,
-                          size_t num_appends,
-                          size_t wait_ms,
-                          const std::string& prefix) {
-    append_one(s1, prefix + ":open");
-    serve_fast_follower(s1, s3_addr);
-    // Request only: the leader considers the follower busy from now on.
-    s1.fNet->delieverReqTo(s2_addr);
-    for (size_t ii = 0; ii < num_appends; ++ii) {
-        append_one(s1, prefix + std::to_string(ii));
-        serve_fast_follower(s1, s3_addr);
-        std::this_thread::sleep_for( std::chrono::milliseconds(wait_ms) );
-    }
-    // The response finally arrives, later than the heartbeat interval:
-    // it is a slow response and must not reset the warning counter.
-    s1.fNet->handleRespFrom(s2_addr);
-}
-
-// A slow-but-alive follower must not re-arm the long pause warning burst
-// on every response. All slow episodes together are allowed only one
-// burst of `warning_limit_` warnings, until the peer really recovers.
-int slow_peer_does_not_refill_warning_budget_test() {
+// A new window allows a new burst. The `suppressed` flag survives it and
+// is cleared by the first fast reply, with a single "recovered" line.
+int window_refill_test() {
     reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    Cluster c;
+    CHK_Z( c.launch() );
 
-    std::string s2_addr = "S2";
-    std::string s3_addr = "S3";
+    CHK_Z( c.stall() );
+    CHK_Z( c.tick(c.limit + 1) );
+    CHK_EQ( 1, c.count(SUPPRESSED) );
 
-    RaftPkg s1(f_base, 1, "S1");
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+    c.end_window(c.saved_limits.warning_rearm_interval_ms_);
+    CHK_Z( c.tick(c.limit) );
+    CHK_EQ( 2 * c.limit, c.count(SKIPPED) );
+    CHK_EQ( 1, c.count(SUPPRESSED) );
+    CHK_EQ( 0, c.count(RECOVERED) );
+    CHK_TRUE( c.peer2()->is_long_pause_suppressed() );
 
-    CHK_Z( launch_cluster(pkgs) );
+    CHK_Z( c.tick(1) );
+    CHK_EQ( 2 * c.limit, c.count(SKIPPED) );
 
-    // Warm-up: fully replicate one entry.
-    append_one(s1, "warm");
-    serve_fast_follower(s1, s2_addr);
-    serve_fast_follower(s1, s3_addr);
-    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
-    s1.localLog(MARKER);
+    CHK_Z( c.fast_reply() );
+    CHK_EQ( 1, c.count(RECOVERED) );
+    CHK_FALSE( c.peer2()->is_long_pause_suppressed() );
+    // The reply does not refill the budget.
+    CHK_EQ( c.limit, c.peer2()->get_long_puase_warnings() );
 
-    // The first episode is long enough to hit the warning limit (20)
-    // and get suppressed. Five more slow episodes follow: before the
-    // fix each of them produced a fresh burst of warnings, since every
-    // response reset the counter.
-    stall_episode(s1, s2_addr, s3_addr, STALL_APPENDS, 2, "long-");
-    for (size_t ep = 0; ep < 5; ++ep) {
-        stall_episode(s1, s2_addr, s3_addr, 5, 2,
-                      "ep" + std::to_string(ep) + "-");
-    }
+    CHK_Z( c.fast_reply() );
+    CHK_EQ( 1, c.count(RECOVERED) );
 
-    // Recovery: the follower is fast again, its first fast response
-    // resets the counter and reports the recovery exactly once.
-    for (size_t ii = 0; ii < 6; ++ii) {
-        append_one(s1, "fast" + std::to_string(ii));
-        serve_fast_follower(s1, s2_addr);
-        serve_fast_follower(s1, s3_addr);
-        std::this_thread::sleep_for( std::chrono::milliseconds(1) );
-    }
-    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
-
-    for (RaftPkg* pkg: pkgs) pkg->raftServer->shutdown();
-    f_base->destroy();
-
-    // Flush the leader's log file and count the messages.
-    s1.myLogWrapper->destroy();
-    size_t skipped = count_skipped_msgs(1);
-    size_t suppressed = count_suppressed_msgs(1);
-    size_t recovered = count_recovered_msgs(1);
-
-    // The burst is `warning_limit_ - 1` "skipped sending" warnings
-    // (the increment up to the limit prints the suppression message)
-    // plus that single suppression message. Slow episodes after the
-    // first one do not add anything: the counter is not reset by a
-    // slow response. The upper bound tolerates a few benign warnings
-    // while the recovered follower digests the accumulated backlog in
-    // one heavy request (visible on slow machines, e.g. under TSAN);
-    // a counter refill would add another full burst (>= 19).
-    CHK_GTEQ( skipped, 19 );
-    CHK_SMEQ( skipped, 24 );
-    CHK_EQ( 1, suppressed );
-    CHK_EQ( 1, recovered );
-
+    c.finish();
     return 0;
 }
 
-// A zero re-arming interval must mean "never re-arm": after one burst
-// the warning stays suppressed for as long as the peer is slow.
-int zero_rearm_interval_disables_rearm_test() {
+// A reply slower than HB does not clear the `suppressed` flag.
+int slow_reply_test() {
     reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    Cluster c;
+    CHK_Z( c.launch() );
 
-    std::string s2_addr = "S2";
-    std::string s3_addr = "S3";
+    // A real request is in flight, its response is withheld.
+    CHK_FALSE( c.s1.fNet->isPeerBusy(c.s1.raftServer.get(), 2) );
+    c.set_hb(STALL_HB_MS);
+    c.s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    CHK_EQ( 1, c.s1.fNet->getNumPendingReqs(S2_ADDR) );
+    CHK_TRUE( c.s1.fNet->execReqResp(S3_ADDR) );
+    CHK_TRUE( c.s1.fNet->delieverReqTo(S2_ADDR) );
+    CHK_EQ( 1, c.s1.fNet->getNumPendingResps(S2_ADDR) );
+    std::this_thread::sleep_for(
+        std::chrono::milliseconds(2 * STALL_HB_MS) );
 
-    RaftPkg s1(f_base, 1, "S1");
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+    CHK_Z( c.tick(c.limit + 1) );
+    CHK_EQ( 1, c.count(SUPPRESSED) );
 
-    CHK_Z( launch_cluster(pkgs) );
+    // The response takes longer than HB.
+    std::this_thread::sleep_for(
+        std::chrono::milliseconds(2 * STALL_HB_MS) );
+    CHK_TRUE( c.s1.fNet->handleRespFrom(S2_ADDR) );
+    CHK_EQ( 0, c.count(RECOVERED) );
+    CHK_TRUE( c.peer2()->is_long_pause_suppressed() );
 
-    raft_server::limits saved_limits = raft_server::get_raft_limits();
-    raft_server::limits limits = saved_limits;
+    c.finish();
+    return 0;
+}
+
+// A reconnect does not change the `suppressed` flag.
+int reconnect_test() {
+    reset_log_files();
+    Cluster c;
+    CHK_Z( c.launch() );
+
+    CHK_Z( c.stall() );
+    CHK_Z( c.tick(c.limit + 1) );
+    CHK_EQ( 1, c.count(SUPPRESSED) );
+
+    CHK_TRUE( c.s1.fNet->forceRecreatePeerRpc(c.s1.raftServer.get(), 2) );
+    CHK_TRUE( c.peer2()->is_long_pause_suppressed() );
+    CHK_EQ( c.limit, c.peer2()->get_long_puase_warnings() );
+
+    CHK_Z( c.fast_reply() );
+    CHK_EQ( 1, c.count(RECOVERED) );
+
+    c.finish();
+    return 0;
+}
+
+// `warning_rearm_interval_ms_ = 0`: the window never ends, a slow peer
+// gets a single burst.
+int zero_window_test() {
+    reset_log_files();
+    Cluster c;
+    CHK_Z( c.launch() );
+    raft_server::limits limits = raft_server::get_raft_limits();
     limits.warning_rearm_interval_ms_ = 0;
     raft_server::set_raft_limits(limits);
 
-    // Warm-up: fully replicate one entry.
-    append_one(s1, "warm");
-    serve_fast_follower(s1, s2_addr);
-    serve_fast_follower(s1, s3_addr);
-    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
-    s1.localLog(MARKER);
+    CHK_Z( c.stall() );
+    CHK_Z( c.tick(c.limit + 1) );
+    CHK_EQ( c.limit, c.count(SKIPPED) );
+    CHK_EQ( 1, c.count(SUPPRESSED) );
 
-    // A long continuous stall: far beyond the burst, still no second burst.
-    stall_episode(s1, s2_addr, s3_addr, 60, 2, "zero-");
-    raft_server::set_raft_limits(saved_limits);
+    c.end_window(0);
+    CHK_Z( c.tick(c.limit) );
+    CHK_EQ( c.limit, c.count(SKIPPED) );
+    CHK_EQ( 1, c.count(SUPPRESSED) );
 
-    for (size_t ii = 0; ii < 6; ++ii) {
-        append_one(s1, "fast" + std::to_string(ii));
-        serve_fast_follower(s1, s2_addr);
-        serve_fast_follower(s1, s3_addr);
-        std::this_thread::sleep_for( std::chrono::milliseconds(1) );
-    }
-    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
-
-    for (RaftPkg* pkg: pkgs) pkg->raftServer->shutdown();
-    f_base->destroy();
-
-    s1.myLogWrapper->destroy();
-    size_t skipped = count_skipped_msgs(1);
-    size_t suppressed = count_suppressed_msgs(1);
-
-    // Same as in the first test: exactly one burst; the upper bound
-    // tolerates benign backlog-digestion warnings on slow machines.
-    CHK_GTEQ( skipped, 19 );
-    CHK_SMEQ( skipped, 24 );
-    CHK_EQ( 1, suppressed );
-
+    c.finish();
     return 0;
 }
 
-// While a follower stays slow, the suppressed warning re-arms at most
-// once per `warning_rearm_interval_ms_`, so that a persistently degraded
-// peer keeps producing a signal without flooding the log.
-int suppressed_warning_rearms_test() {
+// `warning_limit_ = 0`: nothing is logged at all, as before this change.
+int zero_limit_test() {
     reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
-
-    std::string s2_addr = "S2";
-    std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, "S1");
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
-
-    CHK_Z( launch_cluster(pkgs) );
-
-    raft_server::limits saved_limits = raft_server::get_raft_limits();
-    raft_server::limits limits = saved_limits;
-    limits.warning_rearm_interval_ms_ = 20;
+    Cluster c;
+    CHK_Z( c.launch() );
+    raft_server::limits limits = raft_server::get_raft_limits();
+    limits.warning_limit_ = 0;
     raft_server::set_raft_limits(limits);
 
-    // Warm-up: fully replicate one entry.
-    append_one(s1, "warm");
-    serve_fast_follower(s1, s2_addr);
-    serve_fast_follower(s1, s3_addr);
-    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
-    s1.localLog(MARKER);
+    CHK_Z( c.stall() );
+    CHK_Z( c.tick(c.limit) );
+    c.end_window(0);
+    CHK_Z( c.tick(c.limit) );
+    CHK_EQ( 0, c.count(SKIPPED) );
+    CHK_EQ( 0, c.count(SUPPRESSED) );
 
-    // One continuous stall: ~60 appends * 4 ms = ~240 ms, i.e. room for
-    // the first burst, a re-armed burst, and a partial third one.
-    stall_episode(s1, s2_addr, s3_addr, 60, 4, "rearm-");
-    raft_server::set_raft_limits(saved_limits);
+    CHK_Z( c.fast_reply() );
+    CHK_EQ( 0, c.count(RECOVERED) );
+    CHK_FALSE( c.peer2()->is_long_pause_suppressed() );
 
-    // Let the follower recover and flush everything.
-    for (size_t ii = 0; ii < 6; ++ii) {
-        append_one(s1, "fast" + std::to_string(ii));
-        serve_fast_follower(s1, s2_addr);
-        serve_fast_follower(s1, s3_addr);
-        std::this_thread::sleep_for( std::chrono::milliseconds(1) );
+    c.finish();
+    return 0;
+}
+
+// A new slow episode after a recovery, inside the same window, has no
+// budget left and stays silent. The next window reports it again.
+int silent_after_recovery_test() {
+    reset_log_files();
+    Cluster c;
+    CHK_Z( c.launch() );
+
+    CHK_Z( c.stall() );
+    CHK_Z( c.tick(c.limit + 1) );
+    CHK_Z( c.fast_reply() );
+    CHK_EQ( 1, c.count(RECOVERED) );
+
+    CHK_Z( c.stall() );
+    CHK_Z( c.tick(10) );
+    CHK_EQ( c.limit, c.count(SKIPPED) );
+    CHK_EQ( 1, c.count(SUPPRESSED) );
+    CHK_FALSE( c.peer2()->is_long_pause_suppressed() );
+
+    CHK_Z( c.fast_reply() );
+    CHK_EQ( 1, c.count(RECOVERED) );
+
+    c.end_window(c.saved_limits.warning_rearm_interval_ms_);
+    CHK_Z( c.stall() );
+    CHK_Z( c.tick(c.limit + 1) );
+    CHK_EQ( 2 * c.limit, c.count(SKIPPED) );
+    CHK_EQ( 2, c.count(SUPPRESSED) );
+    CHK_TRUE( c.peer2()->is_long_pause_suppressed() );
+    CHK_Z( c.fast_reply() );
+    CHK_EQ( 2, c.count(RECOVERED) );
+
+    c.finish();
+    return 0;
+}
+
+// A leadership change while suppressed: the still-slow peer gets a fresh
+// budget in the new term.
+int leadership_change_fresh_budget_test() {
+    reset_log_files();
+    Cluster c;
+    CHK_Z( c.launch() );
+
+    CHK_Z( c.stall() );
+    CHK_Z( c.tick(c.limit + 1) );
+    CHK_EQ( 1, c.count(SUPPRESSED) );
+
+    CHK_Z( c.change_leadership() );
+    CHK_FALSE( c.peer2()->is_long_pause_suppressed() );
+    CHK_EQ( 0, c.peer2()->get_long_puase_warnings() );
+    CHK_EQ( c.limit, c.count(SKIPPED) );
+
+    c.set_hb(STALL_HB_MS);
+    std::this_thread::sleep_for(
+        std::chrono::milliseconds(2 * STALL_HB_MS) );
+    CHK_Z( c.tick(c.limit) );
+    CHK_EQ( 2 * c.limit, c.count(SKIPPED) );
+    CHK_EQ( 1, c.count(SUPPRESSED) );
+
+    CHK_Z( c.tick(1) );
+    CHK_EQ( 2 * c.limit, c.count(SKIPPED) );
+    CHK_EQ( 2, c.count(SUPPRESSED) );
+    CHK_TRUE( c.peer2()->is_long_pause_suppressed() );
+    CHK_EQ( 0, c.count(RECOVERED) );
+
+    c.finish();
+    return 0;
+}
+
+// A fast reply after a leadership change logs no "recovered" line for the
+// suppressed episode of the previous term.
+int leadership_change_no_recovery_test() {
+    reset_log_files();
+    Cluster c;
+    CHK_Z( c.launch() );
+
+    CHK_Z( c.stall() );
+    CHK_Z( c.tick(c.limit + 1) );
+    CHK_EQ( 1, c.count(SUPPRESSED) );
+
+    CHK_Z( c.change_leadership() );
+    CHK_Z( c.fast_reply() );
+    CHK_EQ( 0, c.count(RECOVERED) );
+
+    c.finish();
+    return 0;
+}
+
+// With the latency moving around HB, a fast reply does not refill the
+// budget.
+int latency_around_hb_test() {
+    reset_log_files();
+    Cluster c;
+    CHK_Z( c.launch() );
+
+    // Slow stalls (twice HB) alternate with replies served at once.
+    const int hb_ms = 10 * STALL_HB_MS;
+    for (int ii = 0; ii < c.limit / 5 + 2; ++ii) {
+        CHK_Z( c.stall(hb_ms) );
+        CHK_Z( c.tick(5) );
+        CHK_Z( c.fast_reply(hb_ms) );
     }
-    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    CHK_EQ( c.limit, c.count(SKIPPED) );
+    CHK_EQ( 1, c.count(SUPPRESSED) );
+    CHK_EQ( 1, c.count(RECOVERED) );
 
-    for (RaftPkg* pkg: pkgs) pkg->raftServer->shutdown();
-    f_base->destroy();
+    c.finish();
+    return 0;
+}
 
-    s1.myLogWrapper->destroy();
-    size_t skipped = count_skipped_msgs(1);
-    size_t suppressed = count_suppressed_msgs(1);
+// Stream mode sends to a busy peer. A late reply to the older request
+// does not log "recovered", though the last send was just now.
+int stream_mode_late_reply_test() {
+    reset_log_files();
+    Cluster c;
+    CHK_Z( c.launch() );
+    raft_params params = c.s1.raftServer->get_current_params();
+    params.max_log_gap_in_stream_ = 100;
+    c.s1.raftServer->update_params(params);
 
-    // More than one burst (otherwise the peer would be muted forever),
-    // but bounded: a commit may invoke the busy check more than once per
-    // append, still far less than one warning per check.
-    CHK_GTEQ( skipped, 40 );
-    CHK_SMEQ( skipped, 110 );
-    CHK_GTEQ( suppressed, 2 );
+    CHK_Z( c.stall() );
+    CHK_Z( c.tick(c.limit + 1) );
 
+    // The first request, then a streamed one while S2 is busy.
+    c.s1.fNet->setPeerFree(c.s1.raftServer.get(), 2);
+    c.s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    CHK_TRUE( c.s1.fNet->execReqResp(S3_ADDR) );
+    CHK_EQ( 1, c.s1.fNet->getNumPendingReqs(S2_ADDR) );
+    ptr<peer> p2 = c.peer2();
+    p2->set_last_streamed_log_idx(0, p2->get_next_log_idx() - 1);
+    std::this_thread::sleep_for(
+        std::chrono::milliseconds(4 * STALL_HB_MS) );
+    c.s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    CHK_TRUE( c.s1.fNet->execReqResp(S3_ADDR) );
+    CHK_EQ( 2, c.s1.fNet->getNumPendingReqs(S2_ADDR) );
+
+    // Both replies are late by the send time of their own request.
+    CHK_TRUE( c.s1.fNet->delieverReqTo(S2_ADDR) );
+    CHK_TRUE( c.s1.fNet->handleRespFrom(S2_ADDR) );
+    CHK_EQ( 0, c.count(RECOVERED) );
+    CHK_TRUE( p2->is_long_pause_suppressed() );
+
+    std::this_thread::sleep_for(
+        std::chrono::milliseconds(2 * STALL_HB_MS) );
+    CHK_TRUE( c.s1.fNet->delieverReqTo(S2_ADDR) );
+    CHK_TRUE( c.s1.fNet->handleRespFrom(S2_ADDR) );
+    CHK_EQ( 0, c.count(RECOVERED) );
+    CHK_TRUE( p2->is_long_pause_suppressed() );
+
+    CHK_Z( c.fast_reply() );
+    CHK_EQ( 1, c.count(RECOVERED) );
+
+    c.finish();
+    return 0;
+}
+
+// Stream mode: the leader keeps sending to a busy peer instead of
+// warning. Once the stream is over, the window budget applies as usual.
+int stream_mode_budget_test() {
+    reset_log_files();
+    Cluster c;
+    CHK_Z( c.launch() );
+    raft_params params = c.s1.raftServer->get_current_params();
+    params.max_log_gap_in_stream_ = 100;
+    c.s1.raftServer->update_params(params);
+
+    CHK_Z( c.stall() );
+    ptr<peer> p2 = c.peer2();
+    p2->set_last_streamed_log_idx(0, p2->get_next_log_idx() - 1);
+    CHK_Z( c.tick(50) );
+    CHK_EQ( 0, c.count(SKIPPED) );
+    CHK_EQ( 50, c.s1.fNet->getNumPendingReqs(S2_ADDR) );
+
+    p2->reset_stream();
+    std::this_thread::sleep_for(
+        std::chrono::milliseconds(2 * STALL_HB_MS) );
+    CHK_Z( c.tick(c.limit + 50) );
+    CHK_EQ( c.limit, c.count(SKIPPED) );
+    CHK_EQ( 1, c.count(SUPPRESSED) );
+
+    c.finish();
     return 0;
 }
 
@@ -323,14 +545,20 @@ int main(int argc, char** argv) {
 
     ts.options.printTestMessage = false;
 
-    ts.doTest( "slow peer does not refill warning budget",
-               slow_peer_does_not_refill_warning_budget_test );
-
-    ts.doTest( "suppressed warning re-arms",
-               suppressed_warning_rearms_test );
-
-    ts.doTest( "zero re-arm interval disables re-arm",
-               zero_rearm_interval_disables_rearm_test );
+    ts.doTest( "budget per window", budget_per_window_test );
+    ts.doTest( "window refill", window_refill_test );
+    ts.doTest( "slow reply", slow_reply_test );
+    ts.doTest( "reconnect", reconnect_test );
+    ts.doTest( "zero window", zero_window_test );
+    ts.doTest( "zero limit", zero_limit_test );
+    ts.doTest( "silent after recovery", silent_after_recovery_test );
+    ts.doTest( "leadership change: fresh budget",
+               leadership_change_fresh_budget_test );
+    ts.doTest( "leadership change: no recovery",
+               leadership_change_no_recovery_test );
+    ts.doTest( "latency around HB", latency_around_hb_test );
+    ts.doTest( "stream mode: late reply", stream_mode_late_reply_test );
+    ts.doTest( "stream mode: budget", stream_mode_budget_test );
 
     return 0;
 }
