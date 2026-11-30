@@ -527,7 +527,9 @@ void raft_server::shutdown() {
 
     // Cancel all scheduler tasks.
     // TODO: how do we guarantee all tasks are done?
-    cancel_schedulers();
+    {   recur_lock(lock_);
+        cancel_schedulers();
+    }
 
     p_in("cancelled all schedulers.");
 
@@ -560,11 +562,13 @@ void raft_server::shutdown() {
     p_in("reset all pointers.");
 
     // Server to join/leave.
-    if (srv_to_join_) {
-        reset_srv_to_join();
-    }
-    if (srv_to_leave_) {
-        reset_srv_to_leave();
+    {   recur_lock(lock_);
+        if (srv_to_join_) {
+            reset_srv_to_join();
+        }
+        if (srv_to_leave_) {
+            reset_srv_to_leave();
+        }
     }
 
     // Wait for BG commit thread.
@@ -966,6 +970,10 @@ bool raft_server::is_stale_rpc_result(ptr<resp_msg>& resp,
 
 void raft_server::handle_peer_resp(ptr<resp_msg>& resp, ptr<rpc_exception>& err) {
     recur_lock(lock_);
+    if (stopping_) {
+        p_in("server is shutting down, ignore the RPC result");
+        return;
+    }
 
     ptr<peer> source_peer;
     if (resp) {
@@ -1886,6 +1894,10 @@ ptr<resp_msg> raft_server::handle_ext_msg(req_msg& req, std::unique_lock<std::re
 
 void raft_server::handle_ext_resp(ptr<resp_msg>& resp, ptr<rpc_exception>& err) {
     recur_lock(lock_);
+    if (stopping_) {
+        p_in("server is shutting down, ignore the extended RPC result");
+        return;
+    }
 
     ptr<peer> source_peer;
     if (resp) {
