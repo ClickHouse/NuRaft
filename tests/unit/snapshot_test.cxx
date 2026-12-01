@@ -1260,6 +1260,48 @@ int snapshot_request_rearms_prevote_denial_test() {
     CHK_TRUE( s1.raftServer->is_leader() );
     CHK_EQ( s3_term, s3.raftServer->get_term() );
 
+    // S1 finishes the transfer, so S3 now covers S1's snapshot.
+    const size_t MAX_ROUNDS = 50;
+    for (size_t ii = 0;
+         ii < MAX_ROUNDS && s3.raftServer->is_receiving_snapshot();
+         ++ii) {
+        s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+        s1.fNet->execReqResp();
+    }
+    CHK_FALSE( s3.raftServer->is_receiving_snapshot() );
+    for (size_t ii = 0;
+         ii < MAX_ROUNDS && s1.fNet->getNumPendingReqs("S3") > 0;
+         ++ii) {
+        s1.fNet->execReqResp("S3");
+    }
+    CHK_Z( s1.fNet->getNumPendingReqs("S3") );
+    CHK_GTEQ( s3.raftServer->get_target_committed_log_idx(),
+              s1.raftServer->get_last_snapshot_idx() );
+
+    // S3 starts another pre-vote.
+    s3.fTimer->invoke( timer_task_type::election_timer );
+    s3.fNet->makeReqFailAll("S1");
+    s3.fNet->makeReqFailAll("S2");
+
+    // S1 sends S3 a snapshot that S3 already covers, which ends that pre-vote.
+    s1.fNet->setPeerNextLogIdxFloor(s1.raftServer.get(), 3, 0);
+    s1.fNet->setPeerNextLogIdx(s1.raftServer.get(), 3, 1);
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    CHK_GT( s1.fNet->getNumPendingReqs("S3"), 0 );
+    s1.fNet->execReqResp("S3");
+    CHK_FALSE( s3.raftServer->is_receiving_snapshot() );
+
+    // S2 is cut off from S1 only: S3 must deny its pre-vote again.
+    s3_term = s3.raftServer->get_term();
+    s2.fTimer->invoke( timer_task_type::election_timer );
+    for (size_t ii = 0; ii < 2; ++ii) {
+        s2.fNet->makeReqFailAll("S1");
+        s2.fNet->execReqResp();
+    }
+    CHK_FALSE( s2.raftServer->is_leader() );
+    CHK_TRUE( s1.raftServer->is_leader() );
+    CHK_EQ( s3_term, s3.raftServer->get_term() );
+
     print_stats(pkgs);
 
     s1.raftServer->shutdown();
