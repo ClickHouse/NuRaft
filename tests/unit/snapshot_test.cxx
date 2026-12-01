@@ -1177,6 +1177,104 @@ int snapshot_receiver_grants_prevote_after_leader_loss_test() {
     return 0;
 }
 
+int snapshot_request_rearms_prevote_denial_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    // Append a message using separate thread.
+    ExecArgs exec_args(&s1);
+    TestSuite::ThreadHolder hh(&exec_args, fake_executer, fake_executer_killer);
+
+    for (auto& entry: pkgs) {
+        RaftPkg* pp = entry;
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        param.snapshot_distance_ = 5;
+        pp->raftServer->update_params(param);
+    }
+
+    const size_t NUM = 10;
+
+    // Append messages asynchronously.
+    std::list< ptr< cmd_result< ptr<buffer> > > > handlers;
+    for (size_t ii = 0; ii < NUM; ++ii) {
+        std::string test_msg = "test" + std::to_string(ii);
+        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
+        msg->put(test_msg);
+        ptr< cmd_result< ptr<buffer> > > ret =
+            s1.raftServer->append_entries( {msg} );
+
+        CHK_TRUE( ret->get_accepted() );
+
+        handlers.push_back(ret);
+    }
+
+    // NOTE: Send it to S2 only, S3 will be lagging behind.
+    s1.fNet->execReqResp("S2"); // replication.
+    s1.fNet->execReqResp("S2"); // commit.
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) ); // commit execution.
+
+    // One more time to make sure.
+    s1.fNet->execReqResp("S2");
+    s1.fNet->execReqResp("S2");
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+
+    // Make req to S3 failed.
+    s1.fNet->makeReqFail("S3");
+
+    // Trigger heartbeat to S3: it rejects the append, then S1 queues a snapshot request.
+    s1.fTimer->invoke(timer_task_type::heartbeat_timer);
+    s1.fNet->execReqResp("S3");
+    CHK_FALSE( s3.raftServer->is_receiving_snapshot() );
+
+    // S3 times out before the snapshot request arrives and starts a pre-vote.
+    s3.fTimer->invoke( timer_task_type::election_timer );
+    s3.fNet->makeReqFailAll("S1");
+    s3.fNet->makeReqFailAll("S2");
+
+    // S1's snapshot request ends that pre-vote: S3 is a follower again.
+    CHK_GT( s1.fNet->getNumPendingReqs("S3"), 0 );
+    s1.fNet->execReqResp("S3");
+    CHK_TRUE( s3.raftServer->is_receiving_snapshot() );
+
+    // S2 is cut off from S1 only: S3 must deny its pre-vote.
+    uint64_t s3_term = s3.raftServer->get_term();
+    s2.fTimer->invoke( timer_task_type::election_timer );
+    for (size_t ii = 0; ii < 2; ++ii) {
+        s2.fNet->makeReqFailAll("S1");
+        s2.fNet->execReqResp();
+    }
+    CHK_FALSE( s2.raftServer->is_leader() );
+    CHK_TRUE( s1.raftServer->is_leader() );
+    CHK_EQ( s3_term, s3.raftServer->get_term() );
+
+    print_stats(pkgs);
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    fake_executer_killer(&exec_args);
+    hh.join();
+    CHK_Z( hh.getResult() );
+
+    f_base->destroy();
+
+    return 0;
+}
+
 int stale_snapshot_finalization_role_change_test() {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -3391,6 +3489,9 @@ int main(int argc, char* argv[]) {
 
     ts.doTest( "snapshot receiver grants prevote after leader loss test",
                snapshot_receiver_grants_prevote_after_leader_loss_test );
+
+    ts.doTest( "snapshot request rearms prevote denial test",
+               snapshot_request_rearms_prevote_denial_test );
 
     ts.doTest( "stale snapshot finalization role change test",
                stale_snapshot_finalization_role_change_test );
