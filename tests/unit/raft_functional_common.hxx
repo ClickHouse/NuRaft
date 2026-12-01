@@ -91,6 +91,12 @@ public:
     void rollback(const ulong log_idx, buffer& data) {
         std::lock_guard<std::mutex> ll(dataLock);
         rollbacks.push_back(log_idx);
+        events.push_back("rollback " + std::to_string(log_idx));
+    }
+
+    void rollback_config(const ulong log_idx, ptr<cluster_config>& conf) {
+        std::lock_guard<std::mutex> ll(dataLock);
+        events.push_back("rollback_config " + std::to_string(log_idx));
     }
 
     void save_logical_snp_obj(snapshot& s,
@@ -139,6 +145,10 @@ public:
     }
 
     bool apply_snapshot(snapshot& s) {
+        {   std::lock_guard<std::mutex> ll(dataLock);
+            events.push_back("apply_snapshot " +
+                             std::to_string(s.get_last_log_idx()));
+        }
         std::lock_guard<std::mutex> ll(lastSnapshotLock);
         // NOTE: We only handle logical snapshot.
         ptr<buffer> snp_buf = s.serialize();
@@ -290,6 +300,14 @@ public:
         return rollbacks;
     }
 
+    /**
+     * `rollback`, `rollback_config` and `apply_snapshot` calls, in order.
+     */
+    std::list<std::string> getEvents() const {
+        std::lock_guard<std::mutex> ll(dataLock);
+        return events;
+    }
+
     bool isSame(const TestSm& with, bool check_precommit = false) {
         // NOTE:
         //   To avoid false alarm by TSAN (regarding lock order inversion),
@@ -392,6 +410,7 @@ private:
     std::map<uint64_t, ptr<buffer>> preCommits;
     std::map<uint64_t, ptr<buffer>> commits;
     std::list<uint64_t> rollbacks;
+    std::list<std::string> events;
     mutable std::mutex dataLock;
 
     ptr<snapshot> lastSnapshot;
