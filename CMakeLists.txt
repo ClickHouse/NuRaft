@@ -415,6 +415,7 @@ if(CODE_COVERAGE GREATER 0)
         req_resp_meta_test
         stream_transport_layer_test
         raft_stream_mode_test
+        long_pause_warning_test
     )
 
     # lcov

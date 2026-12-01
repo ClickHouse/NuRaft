@@ -66,6 +66,7 @@ void peer::send_req( ptr<peer> myself,
         }
     }
 
+    uint64_t req_send_time_us = timer_helper::get_timeofday_us();
     rpc_handler h = (rpc_handler)std::bind
                     ( &peer::handle_rpc_result,
                       this,
@@ -75,6 +76,7 @@ void peer::send_req( ptr<peer> myself,
                       pending,
                       streaming,
                       req_size_bytes,
+                      req_send_time_us,
                       std::placeholders::_1,
                       std::placeholders::_2 );
     if (rpc_local) {
@@ -100,6 +102,7 @@ void peer::handle_rpc_result( ptr<peer> myself,
                               ptr<rpc_result>& pending_result,
                               bool streaming,
                               size_t req_size_bytes,
+                              uint64_t req_send_time_us,
                               ptr<resp_msg>& resp,
                               ptr<rpc_exception>& err )
 {
@@ -174,6 +177,7 @@ void peer::handle_rpc_result( ptr<peer> myself,
         ptr<rpc_exception> no_except;
         resp->set_peer(myself);
         resp->set_rpc_client_id(my_rpc_client_id);
+        resp->set_req_send_time_us(req_send_time_us);
         try {
             pending_result->set_result(resp, no_except);
         } catch (...) {
@@ -341,7 +345,6 @@ bool peer::recreate_rpc(ptr<srv_config>& config,
         // request sent through the new client.
         deferred_free_rpc_id_ = 0;
         set_free();
-        set_manual_free();
         reset_cnt_backward_log_probe();
         return true;
 

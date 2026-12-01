@@ -1071,6 +1071,27 @@ void raft_server::handle_peer_resp(ptr<resp_msg>& resp, ptr<rpc_exception>& err)
             pp->set_recovered();
             pp->reset_rpc_errs();
             pp->reset_resp_timer();
+
+            // A fast reply clears `suppressed` with a single line.
+            // It does not refill the budget of the current window.
+            if ( resp->get_type() == msg_type::append_entries_response &&
+                 pp->is_long_pause_suppressed() ) {
+                uint64_t cur_us = timer_helper::get_timeofday_us();
+                uint64_t latency_us = cur_us - resp->get_req_send_time_us();
+                if ( latency_us <= (uint64_t)ctx_->get_params()
+                                        ->heart_beat_interval_ * 1000 ) {
+                    pp->reset_long_pause_suppressed();
+                    p_wn( "recovered from long pause to peer %d, "
+                          "suppressed %d ms, %d warnings this window, "
+                          "response in %d ms",
+                          resp->get_src(),
+                          (int32)( ( cur_us -
+                                     pp->get_long_pause_suppressed_since_us() )
+                                   / 1000 ),
+                          pp->get_long_puase_warnings(),
+                          (int32)( latency_us / 1000 ) );
+                }
+            }
         }
     }
 
@@ -1242,6 +1263,7 @@ void raft_server::become_leader() {
              precommit_index_.load(),
              log_store_->next_slot() - 1);
         ptr<snapshot> nil_snp;
+        uint64_t cur_us = timer_helper::get_timeofday_us();
         for (peer_itor it = peers_.begin(); it != peers_.end(); ++it) {
             ptr<peer> pp = it->second;
             clear_snapshot_sync_ctx(*pp);
@@ -1256,6 +1278,10 @@ void raft_server::become_leader() {
             pp->set_next_log_idx_floor(0);
             // Count a peer only for what it acknowledges in this term.
             pp->set_matched_idx(0);
+            // A new term starts with a fresh budget of the warnings.
+            pp->reset_long_pause_warnings();
+            pp->set_long_pause_window_start_us(cur_us);
+            pp->reset_long_pause_suppressed();
             pp->reset_stream();
             enable_hb_for_peer(*pp);
             pp->set_recovered();
