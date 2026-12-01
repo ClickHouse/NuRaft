@@ -1094,23 +1094,23 @@ int snapshot_receiver_grants_prevote_after_leader_loss_test() {
 
     const size_t MAX_ATTEMPTS = 10;
     size_t attempts = 0;
-    do {
+    while (true) {
+        attempts++;
         // Pre-vote and vote of S2.
         s2.fTimer->invoke( timer_task_type::election_timer );
         s2.fNet->execReqResp();
         s2.fNet->execReqResp();
+        if (s2.raftServer->is_leader() || attempts >= MAX_ATTEMPTS) break;
 
         // A genuine election timeout on S3.
         TestSuite::sleep_ms(SLEEP_PAST_TIMEOUT_MS);
         s3.fTimer->invoke( timer_task_type::election_timer );
         s3.fNet->execReqResp();
         s3.fNet->execReqResp();
-
-        attempts++;
-    } while (!s2.raftServer->is_leader() && attempts < MAX_ATTEMPTS);
+    }
 
     // S2 is elected with the vote of S3.
-    CHK_SM( attempts, MAX_ATTEMPTS );
+    CHK_TRUE( s2.raftServer->is_leader() );
 
     // S3 still keeps the flag and never becomes a leader.
     CHK_TRUE( s3.raftServer->is_receiving_snapshot() );
