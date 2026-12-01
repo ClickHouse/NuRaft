@@ -2740,6 +2740,77 @@ int append_rejection_unknown_extra_order_probe_reset_test() {
     return 0;
 }
 
+int append_rejection_short_appendix_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+    for (auto& entry: pkgs) {
+        RaftPkg* pp = entry;
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        param.snapshot_distance_ = 100;
+        param.max_append_size_ = 10;
+        pp->raftServer->update_params(param);
+    }
+    CHK_Z( append_and_replicate(s1, pkgs, 0, 3) );
+
+    ulong prev_next_log = 2;
+    s1.fNet->setPeerNextLogIdx(s1.raftServer.get(), 3, prev_next_log);
+    s1.fNet->setPeerNextLogIdxFloor(s1.raftServer.get(), 3, 0);
+
+    s1.fTimer->invoke(timer_task_type::heartbeat_timer);
+    CHK_TRUE( s1.fNet->delieverReqTo("S3") );
+    s1.fNet->setPeerBackwardLogProbeCount(s1.raftServer.get(), 3, 5);
+    ptr<resp_msg> denial = cs_new<resp_msg>(
+        s1.raftServer->get_term(),
+        msg_type::append_entries_response,
+        3,
+        1,
+        s1.raftServer->get_last_log_idx() + 10,
+        false );
+    // Only the version byte, no order byte.
+    ptr<buffer> ctx = buffer::alloc(1);
+    buffer_serializer bs(*ctx);
+    bs.put_u8(0);
+    denial->set_ctx(ctx);
+    CHK_TRUE( s1.fNet->replaceLastPendingResp("S3", denial) );
+    CHK_TRUE( s1.fNet->handleRespFrom("S3") );
+
+    // Handled as a rejection without an appendix.
+    CHK_EQ( prev_next_log - 1,
+            s1.fNet->getPeerNextLogIdx(s1.raftServer.get(), 3) );
+    CHK_EQ( 6, s1.fNet->getPeerBackwardLogProbeCount(
+                 s1.raftServer.get(), 3) );
+
+    ptr<req_msg> next_req = s1.fNet->getFirstPendingReq("S3");
+    CHK_NONNULL( next_req.get() );
+    CHK_EQ( (int)msg_type::append_entries_request, (int)next_req->get_type() );
+
+    s1.fNet->makeReqFailAll("S2");
+    s1.fNet->makeReqFailAll("S3");
+
+    print_stats(pkgs);
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
 // Regression test for stale-RPC-after-snapshot backward probing bug.
 //
 // Production scenario: after snapshot sync completes, a force-reconnect
@@ -3646,6 +3717,9 @@ int main(int argc, char* argv[]) {
 
     ts.doTest( "append rejection unknown extra order probe reset test",
                append_rejection_unknown_extra_order_probe_reset_test );
+
+    ts.doTest( "append rejection short appendix test",
+               append_rejection_short_appendix_test );
 
     ts.doTest( "snapshot rewind floor test",
                snapshot_rewind_floor_test );
