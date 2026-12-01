@@ -427,6 +427,12 @@ ptr<resp_msg> raft_server::handle_install_snapshot_req(req_msg& req, std::unique
         }
     }
 
+    // Restart election timer here, as this function may take long time.
+    if ( req.get_term() == state_->get_term() &&
+         role_ == srv_role::follower ) {
+        restart_election_timer();
+    }
+
     return resp;
 }
 

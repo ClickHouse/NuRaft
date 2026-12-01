@@ -1068,10 +1068,13 @@ int snapshot_receiver_grants_prevote_after_leader_loss_test() {
     TestSuite::sleep_ms(SLEEP_PAST_TIMEOUT_MS);
     s3.fTimer->invoke( timer_task_type::election_timer );
 
-    // The next snapshot request from S1 arrives, and right after it
-    // an election timeout that was queued behind that request.
+    // The next snapshot request from S1 arrives and its save takes longer
+    // than S3's election timeout, and right after it an election timeout
+    // that was queued behind that request.
+    s3.getTestSm()->setSnpDelay(SLEEP_PAST_TIMEOUT_MS);
     CHK_GT( s1.fNet->getNumPendingReqs("S3"), 0 );
     s1.fNet->execReqResp("S3");
+    s3.getTestSm()->setSnpDelay(0);
     s3.fTimer->invoke( timer_task_type::election_timer );
 
     // S3 still receives the snapshot and sees S1 as alive.
