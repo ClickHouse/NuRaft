@@ -1047,7 +1047,7 @@ private:
         if (flags & INCLUDE_HINT) {
             const uint16_t CUR_HINT_VERSION = 0;
             bs.put_u16(CUR_HINT_VERSION);
-            bs.put_u16(sizeof(ulong));
+            bs.put_u16(sizeof(int64));
             bs.put_i64(resp->get_next_batch_size_hint_in_bytes());
         }
 
@@ -2257,10 +2257,18 @@ private:
 
         // 2) Hint.
         if (flags & INCLUDE_HINT) {
-            size_t hint_len = 0;
             uint16_t hint_version = bs.get_u16();
             (void)hint_version;
-            hint_len = bs.get_u16();
+            const uint16_t hint_len = bs.get_u16();
+            if (hint_len != sizeof(int64))
+            {
+                receive_timer_.cancel();
+                std::string err_msg =
+                    sstrfmt( "received a malformed response from peer %d, %s:%s" )
+                        .fmt( req->get_dst(), host_.c_str(), port_.c_str() );
+                handle_error( req, err_msg, when_done );
+                return;
+            }
             rsp->set_next_batch_size_hint_in_bytes(bs.get_i64());
             remaining_len -= sizeof(uint16_t) * 2 + hint_len;
         }
