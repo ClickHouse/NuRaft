@@ -178,6 +178,15 @@ ptr< cmd_result< ptr<buffer> > > raft_server::flip_learner_flag(int32 srv_id, bo
 ptr<rpc_client> raft_server::create_leader_client(int32 leader_id) {
     static timer_helper log_timer(1000 * 1000, true);
 
+    ptr<rpc_client_factory> factory;
+    {   std::lock_guard<std::mutex> l(ctx_->ctx_lock_);
+        factory = ctx_->rpc_cli_factory_;
+    }
+    if (!factory) {
+        p_tr("client factory is empty");
+        return nullptr;
+    }
+
     ptr<srv_config> srv_conf = get_config()->get_server(leader_id);
     if (!srv_conf) {
         int log_lv = log_timer.timeout_and_reset() ? L_WARN : L_TRACE;
@@ -186,7 +195,7 @@ ptr<rpc_client> raft_server::create_leader_client(int32 leader_id) {
     }
 
     ptr<rpc_client> rpc_cli =
-        ctx_->rpc_cli_factory_->create_client(srv_conf->get_endpoint());
+        factory->create_client(srv_conf->get_endpoint());
     if (!rpc_cli) {
         int log_lv = log_timer.timeout_and_reset() ? L_WARN : L_TRACE;
         p_lv(log_lv, "rpc_client creation failed for %s",
@@ -392,11 +401,26 @@ void raft_server::auto_fwd_release_rpc_cli( ptr<auto_fwd_pkg> cur_pkg,
             if (rpc_cli->is_abandoned()) {
                 // An abandoned client fails the request without sending it.
                 ptr<rpc_client> new_cli = create_leader_client(cur_pkg->leader_id_);
-                if (new_cli) {
-                    cur_pkg->rpc_client_in_use_.erase(rpc_cli);
-                    cur_pkg->rpc_client_in_use_.insert(new_cli);
-                    rpc_cli = new_cli;
+                cur_pkg->rpc_client_in_use_.erase(rpc_cli);
+                if (!new_cli) {
+                    // Fail the waiting requests here, not one by one through the
+                    // abandoned client's inline error callback.
+                    std::list<auto_fwd_req_resp> failed_reqs;
+                    ll.lock();
+                    failed_reqs.swap(auto_fwd_reqs_);
+                    ll.unlock();
+                    failed_reqs.push_front(entry);
+                    l.unlock();
+                    for (auto& ee: failed_reqs) {
+                        ptr<buffer> no_ctx;
+                        ptr<std::exception> err(
+                            cs_new<rpc_exception>("no client to the leader", ee.req) );
+                        ee.resp->set_result(no_ctx, err, cmd_result_code::FAILED);
+                    }
+                    return;
                 }
+                cur_pkg->rpc_client_in_use_.insert(new_cli);
+                rpc_cli = new_cli;
             }
 
             rpc_handler handler = std::bind( &raft_server::auto_fwd_resp_handler,

@@ -1976,15 +1976,21 @@ int auto_forwarding_queue_after_abandoned_client_test() {
     CHK_Z( s2.fNet->getNumPendingReqs("S1") );
 
     // No new client can be created: the queued requests fail, none is left waiting.
+    const size_t NUM_QUEUED = 10000;
     ret1 = append_one(s2, 8);
-    ret2 = append_one(s2, 8);
-    ret3 = append_one(s2, 8);
-    CHK_FALSE( ret2->has_result() );
+    std::vector<ptr<raft_result>> queued;
+    for (size_t ii = 0; ii < NUM_QUEUED; ++ii) {
+        queued.push_back(append_one(s2, 8));
+    }
+    CHK_FALSE( queued[0]->has_result() );
     old_client = s2.fNet->findClient("S1");
+    CHK_NONNULL( old_client.get() );
     old_client->setAbandoned(true);
     f_base->removeNetwork("S1");
     s2.fNet->makeReqFail("S1");
-    for (auto& ret: {ret1, ret2, ret3}) {
+    CHK_TRUE( ret1->has_result() );
+    CHK_EQ( cmd_result_code::FAILED, ret1->get_result_code() );
+    for (auto& ret: queued) {
         CHK_TRUE( ret->has_result() );
         CHK_EQ( cmd_result_code::FAILED, ret->get_result_code() );
     }
