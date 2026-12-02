@@ -271,6 +271,8 @@ ptr< cmd_result< ptr<buffer> > > raft_server::send_msg_to_leader
     // Find available `rpc_cli`.
     do {
         std::unique_lock<std::mutex> l(cur_pkg->lock_);
+        cur_pkg->rpc_client_idle_.remove_if(
+            [](const ptr<rpc_client>& cli) { return cli->is_abandoned(); } );
         // Get an idle connection.
         auto e_rpc = cur_pkg->rpc_client_idle_.begin();
         if (e_rpc == cur_pkg->rpc_client_idle_.end()) {
@@ -315,11 +317,6 @@ ptr< cmd_result< ptr<buffer> > > raft_server::send_msg_to_leader
         } else {
             // Put the idle connection to in-use list.
             rpc_cli = *e_rpc;
-            if (rpc_cli->is_abandoned()) {
-                // Abandoned connection, need to reconnect.
-                rpc_cli = create_leader_client(leader_id);
-                if (!rpc_cli) break;
-            }
             cur_pkg->rpc_client_idle_.pop_front();
             cur_pkg->rpc_client_in_use_.insert(rpc_cli);
             p_ts("idle connection %" PRIu64, rpc_cli->get_id());

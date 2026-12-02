@@ -1883,20 +1883,39 @@ int auto_forwarding_client_creation_failure_test() {
         pp->raftServer->update_params(param);
     }
 
+    auto forward_fails = [&]() {
+        for (size_t ii = 0; ii < 2; ++ii) {
+            ptr<raft_result> ret = append_one(s2, 8);
+            CHK_TRUE( ret->has_result() );
+            CHK_FALSE( ret->get_accepted() );
+            CHK_EQ( cmd_result_code::NOT_LEADER, ret->get_result_code() );
+        }
+        return 0;
+    };
+    auto forward_succeeds = [&]() {
+        ptr<raft_result> ret = append_one(s2, 8);
+        s2.fNet->execReqResp();
+        CHK_TRUE( ret->get_accepted() );
+        CHK_EQ( cmd_result_code::OK, ret->get_result_code() );
+        return 0;
+    };
+
     // S2 cannot create a client to the leader.
     f_base->removeNetwork("S1");
-    for (size_t ii = 0; ii < 2; ++ii) {
-        ptr<raft_result> ret = append_one(s2, 8);
-        CHK_TRUE( ret->has_result() );
-        CHK_FALSE( ret->get_accepted() );
-        CHK_EQ( cmd_result_code::NOT_LEADER, ret->get_result_code() );
-    }
-
+    CHK_Z( forward_fails() );
     f_base->addNetwork(s1.fNet);
-    ptr<raft_result> ret = append_one(s2, 8);
-    s2.fNet->execReqResp();
-    CHK_TRUE( ret->get_accepted() );
-    CHK_EQ( cmd_result_code::OK, ret->get_result_code() );
+    CHK_Z( forward_succeeds() );
+
+    // The client is idle again. S2 does not use it once it is abandoned.
+    ptr<FakeClient> idle_client = s2.fNet->findClient("S1");
+    CHK_NONNULL( idle_client.get() );
+    idle_client->setAbandoned(true);
+    f_base->removeNetwork("S1");
+    CHK_Z( forward_fails() );
+    CHK_Z( s2.fNet->getNumPendingReqs("S1") );
+    f_base->addNetwork(s1.fNet);
+    CHK_Z( forward_succeeds() );
+    CHK_TRUE( s2.fNet->findClient("S1") != idle_client );
 
     s1.raftServer->shutdown();
     s2.raftServer->shutdown();
