@@ -406,7 +406,7 @@ ptr<resp_msg> raft_server::handle_install_snapshot_req(req_msg& req, std::unique
         return resp;
     }
 
-    if (handle_snapshot_sync_req(*sync_req, guard)) {
+    if (handle_snapshot_sync_req(*sync_req, req.get_term(), guard)) {
         if (sync_req->get_snapshot().get_type() == snapshot::raw_binary) {
             // LCOV_EXCL_START
             // Raw binary: add received byte to offset.
@@ -423,6 +423,14 @@ ptr<resp_msg> raft_server::handle_install_snapshot_req(req_msg& req, std::unique
                                    sync_req->get_snapshot().get_last_log_idx() ) );
             }
         }
+
+    } else if (req.get_term() < state_->get_term()) {
+        // Reply at the current term, so that the deposed leader steps down.
+        resp = cs_new<resp_msg>( state_->get_term(),
+                                 msg_type::install_snapshot_response,
+                                 id_,
+                                 req.get_src(),
+                                 log_store_->next_slot() );
     }
 
     return resp;
@@ -717,7 +725,7 @@ void raft_server::handle_install_snapshot_resp_new_member(resp_msg& resp) {
     sync_log_to_new_srv(srv_to_join_->get_next_log_idx());
 }
 
-bool raft_server::handle_snapshot_sync_req(snapshot_sync_req& req, std::unique_lock<std::recursive_mutex>& guard) {
+bool raft_server::handle_snapshot_sync_req(snapshot_sync_req& req, ulong req_term, std::unique_lock<std::recursive_mutex>& guard) {
  const auto handle_install_failure = [&]
  {
     ctx_->state_mgr_->system_exit(raft_err::N13_snapshot_install_failed);
@@ -806,6 +814,17 @@ bool raft_server::handle_snapshot_sync_req(snapshot_sync_req& req, std::unique_l
             ~ExecAutoResume() { clean_func_(); }
             std::function<void()> clean_func_;
         } exec_auto_resume([this](){ resume_state_machine_execution(); });
+
+        if (req_term < state_->get_term()) {
+            p_wn( "term %" PRIu64 " is above the request's term %" PRIu64
+                  " after the commit pause, skip applying snapshot (idx %" PRIu64
+                  ", term %" PRIu64 ")",
+                  state_->get_term(),
+                  req_term,
+                  req.get_snapshot().get_last_log_idx(),
+                  req.get_snapshot().get_last_log_term() );
+            return false;
+        }
 
         if (req.get_snapshot().get_last_log_idx() <= quick_commit_index_) {
             p_wn( "snapshot (idx %" PRIu64 ", term %" PRIu64 ") is already "

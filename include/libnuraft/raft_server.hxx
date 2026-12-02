@@ -884,6 +884,7 @@ public:
      * Pause the background execution of the state machine.
      * If an operation execution is currently happening, the state
      * machine may not be paused immediately.
+     * Each call needs a matching `resume_state_machine_execution`.
      *
      * @param timeout_ms If non-zero, this function will be blocked until
      *                   either it completely pauses the state machine execution
@@ -895,7 +896,8 @@ public:
     void pause_state_machine_execution(size_t timeout_ms = 0);
 
     /**
-     * Resume the background execution of state machine.
+     * Resume the background execution of state machine,
+     * once every pause is resumed.
      */
     void resume_state_machine_execution();
 
@@ -1157,6 +1159,7 @@ protected:
     void handle_leave_cluster_resp(resp_msg& resp);
 
     bool handle_snapshot_sync_req(snapshot_sync_req& req,
+                                  ulong req_term,
                                   std::unique_lock<std::recursive_mutex>& guard);
 
     void fail_pending_follower_resps();
@@ -1479,9 +1482,10 @@ protected:
     std::atomic<bool> write_paused_;
 
     /**
-     * If `true`, state machine commit will be paused.
+     * Number of pauses not resumed yet. State machine commit is paused
+     * while it is non-zero.
      */
-    std::atomic<bool> sm_commit_paused_;
+    std::atomic<size_t> sm_commit_paused_;
 
     /**
      * If `true`, the background thread is doing state machine execution.

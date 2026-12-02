@@ -1210,7 +1210,7 @@ void raft_server::pause_state_machine_execution(size_t timeout_ms) {
           sm_commit_paused_ ? "PAUSED" : "ACTIVE",
           sm_commit_exec_in_progress_ ? "RUNNING" : "SLEEPING",
           timeout_ms );
-    sm_commit_paused_ = true;
+    sm_commit_paused_.fetch_add(1);
 
     if (!timeout_ms) {
         return;
@@ -1227,7 +1227,9 @@ void raft_server::resume_state_machine_execution() {
     p_in( "resume state machine execution, previously %s, state machine %s",
           sm_commit_paused_ ? "PAUSED" : "ACTIVE",
           sm_commit_exec_in_progress_ ? "RUNNING" : "SLEEPING" );
-    sm_commit_paused_ = false;
+    size_t num_pauses = sm_commit_paused_.load();
+    while ( num_pauses &&
+            !sm_commit_paused_.compare_exchange_weak(num_pauses, num_pauses - 1) ) {}
 
     global_mgr* mgr = get_global_mgr();
     if (mgr) {

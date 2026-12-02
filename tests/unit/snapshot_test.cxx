@@ -26,6 +26,8 @@ limitations under the License.
 #include "test_common.h"
 
 #include <atomic>
+#include <map>
+#include <mutex>
 #include <stdio.h>
 #include <thread>
 
@@ -46,7 +48,7 @@ public:
         std::unique_lock<std::recursive_mutex> guard(lock_);
         role_ = srv_role::leader;
         quick_commit_index_ = req.get_snapshot().get_last_log_idx();
-        bool ret = handle_snapshot_sync_req(req, guard);
+        bool ret = handle_snapshot_sync_req(req, state_->get_term(), guard);
         state_->set_receiving_snapshot(false);
         return ret;
     }
@@ -80,6 +82,72 @@ public:
         }
         raft_functional_common::TestSm::free_user_snp_ctx(user_snp_ctx);
         user_snp_ctx = nullptr;
+    }
+};
+
+// Like Keeper, applies only the snapshot whose last object was saved last.
+class LastObjectRaceSm : public raft_functional_common::TestSm
+{
+public:
+    raft_server* server = nullptr;
+    ulong blockIdx = 0;
+    nuraft::EventAwaiter commitStarted;
+    nuraft::EventAwaiter releaseCommit;
+    std::map<ulong, nuraft::EventAwaiter> saved;
+
+    std::mutex recordLock;
+    ulong pendingIdx = 0;
+    ulong pendingTerm = 0;
+    std::string applies;
+    size_t unpausedApplies = 0;
+
+    ptr<buffer> commit(const ulong log_idx, buffer& data) override
+    {
+        if (log_idx == blockIdx)
+        {
+            commitStarted.invoke();
+            releaseCommit.wait();
+        }
+        return raft_functional_common::TestSm::commit(log_idx, data);
+    }
+
+    void save_logical_snp_obj(snapshot& s,
+                              ulong& obj_id,
+                              buffer& data,
+                              bool is_first_obj,
+                              bool is_last_obj) override
+    {
+        if (is_last_obj)
+        {
+            std::lock_guard<std::mutex> l(recordLock);
+            pendingIdx = s.get_last_log_idx();
+            pendingTerm = s.get_last_log_term();
+        }
+        raft_functional_common::TestSm::save_logical_snp_obj(
+            s, obj_id, data, is_first_obj, is_last_obj);
+        if (is_last_obj)
+        {
+            auto entry = saved.find(s.get_last_log_idx());
+            if (entry != saved.end()) entry->second.invoke();
+        }
+    }
+
+    bool apply_snapshot(snapshot& s) override
+    {
+        {
+            std::lock_guard<std::mutex> l(recordLock);
+            if (!server->is_state_machine_execution_paused()) unpausedApplies++;
+            bool is_pending = s.get_last_log_idx() == pendingIdx &&
+                              s.get_last_log_term() == pendingTerm;
+            if (!applies.empty()) applies += ", ";
+            applies += (is_pending ? "applied " : "refused ") +
+                       std::to_string(s.get_last_log_idx());
+            // Keeper throws on a refused snapshot and the server exits.
+            if (!is_pending) return true;
+            pendingIdx = 0;
+            pendingTerm = 0;
+        }
+        return raft_functional_common::TestSm::apply_snapshot(s);
     }
 };
 
@@ -2133,6 +2201,172 @@ int snapshot_install_past_log_end_clears_config_change_test() {
     return 0;
 }
 
+// An install request carrying a whole single-object logical snapshot.
+static ptr<req_msg> make_install_snapshot_req(ulong term,
+                                              int src,
+                                              int dst,
+                                              ulong snp_idx,
+                                              ulong snp_term,
+                                              const ptr<cluster_config>& conf) {
+    ptr<snapshot> snp = cs_new<snapshot>( snp_idx, snp_term, conf, 0,
+                                          snapshot::logical_object );
+    ptr<buffer> data = buffer::alloc(sizeof(ulong) * 2);
+    buffer_serializer bs(data);
+    bs.put_u64(1);
+    bs.put_u64(snp_idx);
+    snapshot_sync_req sync_req(snp, 0, data, true);
+    ptr<req_msg> req = cs_new<req_msg>( term,
+                                        msg_type::install_snapshot_request,
+                                        src,
+                                        dst,
+                                        snp_term,
+                                        snp_idx,
+                                        snp_idx );
+    req->log_entries().push_back( cs_new<log_entry>
+                                  ( term,
+                                    sync_req.serialize(),
+                                    log_val_type::snp_sync_req ) );
+    return req;
+}
+
+int snapshot_last_object_from_older_term_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    ptr<LastObjectRaceSm> s3_sm = cs_new<LastObjectRaceSm>();
+    CHK_Z( launch_servers( pkgs, nullptr, false, cb_default,
+                           [&](RaftPkg* pp) {
+                               if (pp->myId != 3) return;
+                               pp->sm = s3_sm;
+                               pp->ctx->state_machine_ = s3_sm;
+                           } ) );
+    CHK_Z( make_group( pkgs ) );
+    s3_sm->server = s3.raftServer.get();
+
+    for (RaftPkg* pp: pkgs) {
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        if (pp->myId == 3) {
+            param.snapshot_distance_ = 0;
+        }
+        pp->raftServer->update_params(param);
+    }
+
+    // S3's commit thread holds the commit of a new log, so the last object
+    // of a snapshot waits for it with `lock_` released.
+    ulong k = s1.raftServer->get_last_log_idx() + 1;
+    s3_sm->blockIdx = k;
+    CHK_TRUE( s1.raftServer->append_entries
+                  ( { make_test_msg("block") } )->get_accepted() );
+    s1.fNet->execReqResp();
+    s1.fNet->execReqResp();
+    CHK_Z( wait_for_sm_exec( {&s1, &s2}, COMMIT_TIMEOUT_SEC ) );
+    s3_sm->commitStarted.wait();
+    CHK_EQ( k, s3.raftServer->get_target_committed_log_idx() );
+
+    // The leader of term `t1` sends a snapshot above the one of the newer
+    // leader of term `t2`, so the older one is applied in either order.
+    ulong cur = s3.raftServer->get_term();
+    ulong t1 = cur + 1;
+    ulong t2 = cur + 2;
+    ulong old_idx = k + 20;
+    ulong new_idx = k + 10;
+    ptr<cluster_config> conf = s3.raftServer->get_config();
+    ptr<req_msg> old_req =
+        make_install_snapshot_req(t1, 1, 3, old_idx, cur, conf);
+    ptr<req_msg> new_req =
+        make_install_snapshot_req(t2, 2, 3, new_idx, cur, conf);
+    s3_sm->saved[old_idx];
+    s3_sm->saved[new_idx];
+
+    // The newer snapshot's last object is saved while the older one waits.
+    ptr<resp_msg> old_resp;
+    ptr<resp_msg> new_resp;
+    std::thread old_thread([&]() { old_resp = s3.fNet->gotMsg(old_req); });
+    s3_sm->saved.at(old_idx).wait();
+    std::thread new_thread([&]() { new_resp = s3.fNet->gotMsg(new_req); });
+    s3_sm->saved.at(new_idx).wait();
+    s3_sm->releaseCommit.invoke();
+    old_thread.join();
+    new_thread.join();
+
+    _msg("applies: %s\n", s3_sm->applies.c_str());
+    CHK_EQ( "applied " + std::to_string(new_idx), s3_sm->applies );
+    CHK_Z( s3_sm->unpausedApplies );
+    CHK_NONNULL( old_resp.get() );
+    CHK_FALSE( old_resp->get_accepted() );
+    CHK_EQ( t2, old_resp->get_term() );
+    CHK_NONNULL( new_resp.get() );
+    CHK_TRUE( new_resp->get_accepted() );
+    CHK_EQ( t2, s3.raftServer->get_term() );
+    CHK_EQ( new_idx, s3.raftServer->get_last_snapshot_idx() );
+    CHK_EQ( new_idx, s3.raftServer->get_committed_log_idx() );
+    CHK_FALSE( s3.raftServer->is_state_machine_execution_paused() );
+
+    print_stats(pkgs);
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+int snapshot_install_keeps_commit_pause_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    s3.raftServer->pause_state_machine_execution(COMMIT_TIMEOUT_SEC * 1000);
+    CHK_TRUE( s3.raftServer->is_state_machine_execution_paused() );
+
+    // The install pauses and resumes commits on its own.
+    ulong term = s3.raftServer->get_term();
+    ulong snp_idx = s3.raftServer->get_committed_log_idx() + 10;
+    ptr<req_msg> req = make_install_snapshot_req
+                       ( term, 1, 3, snp_idx, term, s3.raftServer->get_config() );
+    ptr<resp_msg> resp = s3.fNet->gotMsg(req);
+    CHK_NONNULL( resp.get() );
+    CHK_TRUE( resp->get_accepted() );
+    CHK_EQ( snp_idx, s3.raftServer->get_last_snapshot_idx() );
+    CHK_TRUE( s3.raftServer->is_state_machine_execution_paused() );
+
+    s3.raftServer->resume_state_machine_execution();
+    CHK_FALSE( s3.raftServer->is_state_machine_execution_paused() );
+
+    print_stats(pkgs);
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
 int append_rejection_unmarked_ahead_next_index_test() {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -3693,6 +3927,12 @@ int main(int argc, char* argv[]) {
 
     ts.doTest( "snapshot install past log end clears config change test",
                snapshot_install_past_log_end_clears_config_change_test );
+
+    ts.doTest( "snapshot last object from older term test",
+               snapshot_last_object_from_older_term_test );
+
+    ts.doTest( "snapshot install keeps commit pause test",
+               snapshot_install_keeps_commit_pause_test );
 
     ts.doTest( "append rejection unmarked ahead next index test",
                append_rejection_unmarked_ahead_next_index_test );
