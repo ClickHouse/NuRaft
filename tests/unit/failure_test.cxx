@@ -596,6 +596,28 @@ int remove_server_on_pending_configs_test() {
     return 0;
 }
 
+static int wait_for_join(RaftPkg& s1,
+                         RaftPkg& s2,
+                         const std::vector<RaftPkg*>& pkgs)
+{
+    s1.fNet->execReqResp();
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    std::vector< ptr<srv_config> > s2_configs;
+    for (size_t ii = 0; ii < 5; ++ii) {
+        s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+        s1.fNet->execReqResp();
+        s1.fNet->execReqResp();
+        CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+
+        s2_configs.clear();
+        s2.raftServer->get_srv_config_all(s2_configs);
+        if (s1.raftServer->get_srv_config(2) && s2_configs.size() == 2) break;
+    }
+    CHK_NONNULL( s1.raftServer->get_srv_config(2).get() );
+    CHK_EQ( 2, s2_configs.size() );
+    return 0;
+}
+
 int retry_join_after_rpc_error_test(bool log_sync) {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -683,26 +705,116 @@ int retry_join_after_rpc_error_test(bool log_sync) {
     CHK_TRUE( s1.fNet->handleRespFrom(s2_addr) );
     CHK_FALSE( joiner->is_busy() );
 
-    // The join completes.
-    s1.fNet->execReqResp();
-    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
-    std::vector< ptr<srv_config> > s2_configs;
-    for (size_t ii = 0; ii < 5; ++ii) {
-        s1.fTimer->invoke( timer_task_type::heartbeat_timer );
-        s1.fNet->execReqResp();
-        s1.fNet->execReqResp();
-        CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
-
-        s2_configs.clear();
-        s2.raftServer->get_srv_config_all(s2_configs);
-        if (s1.raftServer->get_srv_config(2) && s2_configs.size() == 2) break;
-    }
-    CHK_NONNULL( s1.raftServer->get_srv_config(2).get() );
-    CHK_EQ( 2, s2_configs.size() );
+    CHK_Z( wait_for_join(s1, s2, pkgs) );
     CHK_FALSE( join_failed );
     if (log_sync) {
         CHK_OK( s2.getTestSm()->isSame( *s1.getTestSm() ) );
     }
+
+    print_stats(pkgs);
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+int retry_join_before_client_cleanup_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2};
+
+    CHK_Z( launch_servers( pkgs ) );
+
+    // Make `max_hb_interval()` larger than the heartbeat interval,
+    // so that a failed join request is retried.
+    raft_params s1_params = s1.raftServer->get_current_params();
+    s1_params.with_election_timeout_lower(20000);
+    s1_params.with_election_timeout_upper(30000);
+    s1.raftServer->update_params(s1_params);
+
+    CHK_TRUE( s1.raftServer->add_srv( *s2.getTestMgr()->get_srv_config() )
+                  ->get_accepted() );
+    CHK_EQ( 1, s1.fNet->getNumPendingReqs(s2_addr) );
+
+    // The retry fires inside the error callback, before the failed client
+    // is dropped.
+    s1.fTimer->invokeOnSchedule(0);
+    CHK_TRUE( s1.fNet->makeReqFail(s2_addr) );
+    CHK_EQ( 0, s1.fTimer->getNumPendingTasks(0) );
+
+    // The response to the retried request is not dropped as stale.
+    CHK_EQ( 1, s1.fNet->getNumPendingReqs(s2_addr) );
+    CHK_TRUE( s1.fNet->delieverReqTo(s2_addr) );
+    CHK_TRUE( s1.fNet->handleRespFrom(s2_addr) );
+    CHK_Z( wait_for_join(s1, s2, pkgs) );
+
+    print_stats(pkgs);
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+int retry_join_without_client_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2};
+
+    bool join_failed = false;
+    auto callback = [&](cb_func::Type type, cb_func::Param* param) {
+        if (type == cb_func::Type::ServerJoinFailed) {
+            join_failed = true;
+            return cb_func::ReturnCode::Ok;
+        }
+        return cb_default(type, param);
+    };
+    CHK_Z( launch_servers( pkgs, nullptr, false, callback ) );
+
+    // Make `max_hb_interval()` larger than the heartbeat interval,
+    // so that a failed join request is retried.
+    raft_params s1_params = s1.raftServer->get_current_params();
+    s1_params.with_election_timeout_lower(20000);
+    s1_params.with_election_timeout_upper(30000);
+    s1.raftServer->update_params(s1_params);
+
+    CHK_TRUE( s1.raftServer->add_srv( *s2.getTestMgr()->get_srv_config() )
+                  ->get_accepted() );
+    CHK_EQ( 1, s1.fNet->getNumPendingReqs(s2_addr) );
+
+    CHK_TRUE( s1.fNet->makeReqFail(s2_addr) );
+    CHK_EQ( 1, s1.fTimer->getNumPendingTasks(0) );
+    CHK_FALSE( join_failed );
+
+    // No client can be created for S2 when the retry fires.
+    f_base->removeNetwork(s2_addr);
+    s1.fTimer->invoke(0);
+
+    // The join ends instead of waiting for a request that was never sent.
+    CHK_TRUE( join_failed );
+    CHK_NULL( s1.fNet->getServerToJoin(s1.raftServer.get()).get() );
+
+    // S2 can be added again at once.
+    f_base->addNetwork(s2.fNet);
+    CHK_Z( s1.raftServer->add_srv( *s2.getTestMgr()->get_srv_config() )
+               ->get_result_code() );
 
     print_stats(pkgs);
 
@@ -747,6 +859,12 @@ int main(int argc, char** argv) {
     ts.doTest( "retry join after rpc error test",
                retry_join_after_rpc_error_test,
                TestRange<bool>({false, true}) );
+
+    ts.doTest( "retry join before client cleanup test",
+               retry_join_before_client_cleanup_test );
+
+    ts.doTest( "retry join without client test",
+               retry_join_without_client_test );
 
     return 0;
 }

@@ -2016,12 +2016,18 @@ void raft_server::on_retryable_req_err(ptr<peer>& p, ptr<req_msg>& req) {
     recur_lock(lock_);
     p_db( "retry the request %s for %d",
           msg_type_to_string(req->get_type()).c_str(), p->get_id() );
-    // The failed request closed the connection; nothing else reconnects
-    // the server being added.
-    if (!stopping_ && p == srv_to_join_ && p->need_to_reconnect()) {
+    if (p == srv_to_join_) {
+        if (stopping_) return;
+        // The failed client may not be dropped yet, and nothing else
+        // reconnects the server being added.
         ptr<srv_config> s_config =
             srv_config::deserialize( *p->get_config().serialize() );
-        p->recreate_rpc(s_config, *ctx_);
+        if ( !p->recreate_rpc(s_config, *ctx_, true) ||
+             p->need_to_reconnect() ) {
+            p_wn("cannot connect to the new coming server (%d)", p->get_id());
+            handle_join_leave_rpc_err(req->get_type(), p);
+            return;
+        }
     }
     if (p->make_busy()) {
         p->send_req(p, req, ex_resp_handler_);
