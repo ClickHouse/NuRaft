@@ -259,6 +259,12 @@ void inmem_log_store::apply_pack(ulong index, buffer& pack) {
     }
 
     {   std::lock_guard<std::mutex> l(logs_lock_);
+        // Discard all logs after the last one in the pack.
+        auto itr = logs_.lower_bound(index + num_logs);
+        while (itr != logs_.end()) {
+            itr = logs_.erase(itr);
+        }
+
         auto entry = logs_.upper_bound(0);
         if (entry != logs_.end()) {
             start_idx_ = entry->first;

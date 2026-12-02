@@ -66,6 +66,7 @@ public:
 
     ptr<buffer> commit(const ulong log_idx, buffer& data) {
         std::lock_guard<std::mutex> ll(dataLock);
+        if (!matchesPreCommit(log_idx, data)) numCommitsWithoutPreCommit++;
         commits[log_idx] = buffer::copy(data);
 
         ptr<buffer> ret = buffer::alloc(sizeof(ulong));
@@ -80,7 +81,10 @@ public:
 
     ptr<buffer> pre_commit(const ulong log_idx, buffer& data) {
         std::lock_guard<std::mutex> ll(dataLock);
+        if (preCommits.count(log_idx)) numRepeatedPreCommits++;
         preCommits[log_idx] = buffer::copy(data);
+        preCommitIdxs.push_back(log_idx);
+        preCommitsAndRollbacks.emplace_back(true, log_idx);
 
         ptr<buffer> ret = buffer::alloc(sizeof(ulong));
         buffer_serializer bs(ret);
@@ -90,7 +94,10 @@ public:
 
     void rollback(const ulong log_idx, buffer& data) {
         std::lock_guard<std::mutex> ll(dataLock);
+        if (!matchesPreCommit(log_idx, data)) numRollbacksWithoutPreCommit++;
         rollbacks.push_back(log_idx);
+        preCommitsAndRollbacks.emplace_back(false, log_idx);
+        preCommits.erase(log_idx);
         events.push_back("rollback " + std::to_string(log_idx));
     }
 
@@ -300,6 +307,31 @@ public:
         return rollbacks;
     }
 
+    const std::list<uint64_t>& getPreCommitIdxs() const {
+        return preCommitIdxs;
+    }
+
+    uint64_t getNumCommitsWithoutPreCommit() const {
+        std::lock_guard<std::mutex> ll(dataLock);
+        return numCommitsWithoutPreCommit;
+    }
+
+    uint64_t getNumRollbacksWithoutPreCommit() const {
+        std::lock_guard<std::mutex> ll(dataLock);
+        return numRollbacksWithoutPreCommit;
+    }
+
+    // Pre-commits of an index that is still pre-committed (not rolled back).
+    uint64_t getNumRepeatedPreCommits() const {
+        std::lock_guard<std::mutex> ll(dataLock);
+        return numRepeatedPreCommits;
+    }
+
+    // Pre-commits (`true`) and rollbacks (`false`) in call order.
+    const std::list<std::pair<bool, uint64_t>>& getPreCommitsAndRollbacks() const {
+        return preCommitsAndRollbacks;
+    }
+
     /**
      * `rollback`, `rollback_config` and `apply_snapshot` calls, in order.
      */
@@ -407,7 +439,22 @@ public:
     }
 
 private:
+    // Caller holds `dataLock`.
+    bool matchesPreCommit(ulong log_idx, buffer& data) const {
+        auto entry = preCommits.find(log_idx);
+        if (entry == preCommits.end()) return false;
+        const ptr<buffer>& pre = entry->second;
+        size_t len = data.size() - data.pos();
+        return pre->size() == len &&
+               !memcmp(pre->data_begin(), data.data(), len);
+    }
+
     std::map<uint64_t, ptr<buffer>> preCommits;
+    std::list<uint64_t> preCommitIdxs;
+    std::list<std::pair<bool, uint64_t>> preCommitsAndRollbacks;
+    uint64_t numCommitsWithoutPreCommit = 0;
+    uint64_t numRollbacksWithoutPreCommit = 0;
+    uint64_t numRepeatedPreCommits = 0;
     std::map<uint64_t, ptr<buffer>> commits;
     std::list<uint64_t> rollbacks;
     std::list<std::string> events;
