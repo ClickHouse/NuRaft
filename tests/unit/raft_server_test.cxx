@@ -1837,6 +1837,7 @@ int auto_forwarding_to_leader_missing_from_config_test() {
     ptr<raft_result> ret = append_one(s3, 8);
     CHK_FALSE( ret->get_accepted() );
     CHK_EQ( cmd_result_code::NOT_LEADER, ret->get_result_code() );
+    CHK_NULL( s3.raftServer->open_client_req_stream(1000).get() );
 
     // Forwarding works once S3 commits the config.
     for (size_t ii = 0; ii < 30 && !s3.raftServer->get_srv_config(4); ++ii) {
