@@ -826,6 +826,83 @@ int retry_join_without_client_test() {
     return 0;
 }
 
+int join_failure_keeps_config_changing_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+    std::vector<RaftPkg*> group = {&s1, &s2};
+
+    bool join_failed = false;
+    auto callback = [&](cb_func::Type type, cb_func::Param* param) {
+        if (type == cb_func::Type::ServerJoinFailed) {
+            join_failed = true;
+            return cb_func::ReturnCode::Ok;
+        }
+        return cb_default(type, param);
+    };
+    CHK_Z( launch_servers( pkgs, nullptr, false, callback ) );
+    CHK_Z( make_group( group ) );
+
+    // Keeper's default timeouts.
+    raft_params s1_params = s1.raftServer->get_current_params();
+    s1_params.with_hb_interval(500);
+    s1_params.with_election_timeout_lower(1000);
+    s1_params.with_election_timeout_upper(2000);
+    s1.raftServer->update_params(s1_params);
+
+    CHK_TRUE( s1.raftServer->add_srv( *s3.getTestMgr()->get_srv_config() )
+                  ->get_accepted() );
+    ptr<peer> joiner = s1.fNet->getServerToJoin(s1.raftServer.get());
+    CHK_NONNULL( joiner.get() );
+    CHK_EQ( 1, s1.fNet->getNumPendingReqs(s3_addr) );
+
+    // A config change that is not committed yet.
+    CHK_EQ( raft_server::PrioritySetResult::SET,
+            s1.raftServer->set_priority(2, 50) );
+    CHK_TRUE( s1.fNet->isConfigChanging(s1.raftServer.get()) );
+
+    // Every join request fails, until S1 gives up: two retries, scheduled
+    // 600 and 700 ms after the failure before them.
+    std::vector<int32> retry_delays;
+    while (true) {
+        CHK_TRUE( s1.fNet->makeReqFail(s3_addr) );
+        if (join_failed) break;
+        CHK_EQ( 1, s1.fTimer->getNumPendingTasks(0) );
+        retry_delays.push_back( s1.fTimer->getLastScheduleDelay() );
+        s1.fTimer->invoke(0);
+        CHK_EQ( 1, s1.fNet->getNumPendingReqs(s3_addr) );
+        CHK_GT( 10, retry_delays.size() );
+    }
+    CHK_EQ( 2, retry_delays.size() );
+    CHK_EQ( 600, retry_delays[0] );
+    CHK_EQ( 700, retry_delays[1] );
+    CHK_NULL( s1.fNet->getServerToJoin(s1.raftServer.get()).get() );
+
+    // The priority change still blocks other config changes.
+    CHK_TRUE( s1.fNet->isConfigChanging(s1.raftServer.get()) );
+    CHK_EQ( cmd_result_code::CONFIG_CHANGING,
+            s1.raftServer->add_srv( *s3.getTestMgr()->get_srv_config() )
+                ->get_result_code() );
+
+    print_stats(pkgs);
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
 }  // namespace failure_test;
 using namespace failure_test;
 
@@ -865,6 +942,9 @@ int main(int argc, char** argv) {
 
     ts.doTest( "retry join without client test",
                retry_join_without_client_test );
+
+    ts.doTest( "join failure keeps config changing test",
+               join_failure_keeps_config_changing_test );
 
     return 0;
 }

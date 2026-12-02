@@ -586,6 +586,11 @@ public:
         invokeOnScheduleType = type;
     }
 
+    int32 getLastScheduleDelay() {
+        std::lock_guard<std::mutex> l(tasksLock);
+        return lastScheduleDelay;
+    }
+
 private:
     void cancel_impl(ptr<delayed_task>& task);
 
@@ -596,6 +601,8 @@ private:
     std::list< ptr<delayed_task> > tasks;
 
     int invokeOnScheduleType = -1;
+
+    int32 lastScheduleDelay = 0;
 
     SimpleLogger* myLog;
 };

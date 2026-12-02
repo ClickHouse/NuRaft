@@ -442,6 +442,7 @@ void FakeTimer::schedule(ptr<delayed_task>& task, int32 milliseconds) {
         _log_info( myLog, " --- schedule timer for %s %d %p ---",
                    myEndpoint.c_str(), task->get_type(), task.get() );
         task->reset();
+        lastScheduleDelay = milliseconds;
         if (task->get_type() != invokeOnScheduleType) {
             tasks.push_back(task);
             return;
