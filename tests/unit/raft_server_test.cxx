@@ -1925,6 +1925,86 @@ int auto_forwarding_client_creation_failure_test() {
     return 0;
 }
 
+int auto_forwarding_queue_after_abandoned_client_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    for (auto& pp: pkgs) {
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        param.auto_forwarding_ = true;
+        // One request in flight, the next ones are queued.
+        param.auto_forwarding_max_connections_ = 1;
+        pp->raftServer->update_params(param);
+    }
+
+    ptr<raft_result> ret1 = append_one(s2, 8);
+    ptr<raft_result> ret2 = append_one(s2, 8);
+    ptr<raft_result> ret3 = append_one(s2, 8);
+    CHK_EQ( 1, s2.fNet->getNumPendingReqs("S1") );
+    CHK_FALSE( ret2->has_result() );
+    CHK_FALSE( ret3->has_result() );
+
+    // The client is abandoned when its request fails, before the handler runs.
+    ptr<FakeClient> old_client = s2.fNet->findClient("S1");
+    CHK_NONNULL( old_client.get() );
+    old_client->setAbandoned(true);
+    s2.fNet->makeReqFail("S1");
+    CHK_EQ( cmd_result_code::FAILED, ret1->get_result_code() );
+
+    // The queued requests are sent on a new client.
+    CHK_FALSE( ret2->has_result() );
+    CHK_FALSE( ret3->has_result() );
+    CHK_TRUE( s2.fNet->findClient("S1") != old_client );
+    CHK_EQ( 1, s2.fNet->getNumPendingReqs("S1") );
+
+    for (size_t ii = 0; ii < 5 && !ret3->has_result(); ++ii) {
+        s2.fNet->execReqResp();
+    }
+    for (auto& ret: {ret2, ret3}) {
+        CHK_TRUE( ret->get_accepted() );
+        CHK_EQ( cmd_result_code::OK, ret->get_result_code() );
+    }
+    CHK_Z( s2.fNet->getNumPendingReqs("S1") );
+
+    // No new client can be created: the queued requests fail, none is left waiting.
+    ret1 = append_one(s2, 8);
+    ret2 = append_one(s2, 8);
+    ret3 = append_one(s2, 8);
+    CHK_FALSE( ret2->has_result() );
+    old_client = s2.fNet->findClient("S1");
+    old_client->setAbandoned(true);
+    f_base->removeNetwork("S1");
+    s2.fNet->makeReqFail("S1");
+    for (auto& ret: {ret1, ret2, ret3}) {
+        CHK_TRUE( ret->has_result() );
+        CHK_EQ( cmd_result_code::FAILED, ret->get_result_code() );
+    }
+
+    // No connection slot is leaked.
+    f_base->addNetwork(s1.fNet);
+    ptr<raft_result> ret4 = append_one(s2, 8);
+    s2.fNet->execReqResp();
+    CHK_TRUE( ret4->get_accepted() );
+    CHK_EQ( cmd_result_code::OK, ret4->get_result_code() );
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
 int priority_broadcast_with_live_leader_test() {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -3256,6 +3336,9 @@ int main(int argc, char** argv) {
 
     ts.doTest( "auto forwarding client creation failure test",
                auto_forwarding_client_creation_failure_test );
+
+    ts.doTest( "auto forwarding queue after abandoned client test",
+               auto_forwarding_queue_after_abandoned_client_test );
 
 #ifdef ENABLE_RAFT_STATS
     _msg("raft stats: ENABLED\n");

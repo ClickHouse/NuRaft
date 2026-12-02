@@ -408,6 +408,13 @@ void FakeClient::send(ptr<req_msg>& req,
               motherNet->getEndpoint().c_str(),
               dstNet->getEndpoint().c_str(),
               msg_type_to_string( req->get_type() ).c_str() );
+    if (abandoned) {
+        // Like `asio_rpc_client`, an abandoned client fails the request at once.
+        ptr<resp_msg> rsp;
+        ptr<rpc_exception> exp( cs_new<rpc_exception>("abandoned client", req) );
+        when_done(rsp, exp);
+        return;
+    }
     pendingReqs.push_back( FakeNetwork::ReqPkg(req, when_done) );
 }
 

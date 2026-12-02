@@ -33,6 +33,13 @@ limitations under the License.
 namespace nuraft {
 
 struct raft_server::auto_fwd_pkg {
+    explicit auto_fwd_pkg(int32 leader_id) : leader_id_(leader_id) {}
+
+    /**
+     * ID of the leader that the clients connect to.
+     */
+    const int32 leader_id_;
+
     /**
      * Available RPC clients.
      */
@@ -259,7 +266,7 @@ ptr< cmd_result< ptr<buffer> > > raft_server::send_msg_to_leader
         auto_lock(rpc_clients_lock_);
         auto entry = auto_fwd_pkgs_.find(leader_id);
         if (entry == auto_fwd_pkgs_.end()) {
-            cur_pkg = cs_new<auto_fwd_pkg>();
+            cur_pkg = cs_new<auto_fwd_pkg>(leader_id);
             auto_fwd_pkgs_[leader_id] = cur_pkg;
             p_tr("auto forwarding pkg for leader %d not found, created", leader_id);
         } else {
@@ -381,6 +388,16 @@ void raft_server::auto_fwd_release_rpc_cli( ptr<auto_fwd_pkg> cur_pkg,
             p_tr( "found waiting request in the queue, remaining elems %zu",
                   auto_fwd_reqs_.size() );
             ll.unlock();
+
+            if (rpc_cli->is_abandoned()) {
+                // An abandoned client fails the request without sending it.
+                ptr<rpc_client> new_cli = create_leader_client(cur_pkg->leader_id_);
+                if (new_cli) {
+                    cur_pkg->rpc_client_in_use_.erase(rpc_cli);
+                    cur_pkg->rpc_client_in_use_.insert(new_cli);
+                    rpc_cli = new_cli;
+                }
+            }
 
             rpc_handler handler = std::bind( &raft_server::auto_fwd_resp_handler,
                                              this,
