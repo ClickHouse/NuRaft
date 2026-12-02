@@ -87,6 +87,10 @@ struct resp_appendix {
     static ptr<resp_appendix> deserialize(buffer& buf) {
         buffer_serializer bs(buf);
         ptr<resp_appendix> res = cs_new<resp_appendix>();
+        if (buf.size() < sizeof(uint8_t) + sizeof(res->extra_order_)) {
+            // Too short for the version and the order.
+            return res;
+        }
 
         uint8_t cur_ver = bs.get_u8();
         if (cur_ver != 0) {
@@ -342,6 +346,16 @@ bool raft_server::request_append_entries(ptr<peer> p) {
                  last_streamed_log_idx);
             last_streamed_log_idx = 0;
             p->reset_stream();
+        } else if (last_streamed_log_idx > 0) {
+            ulong log_start_idx = log_store_->start_index();
+            if (last_streamed_log_idx + 1 < log_start_idx) {
+                // The next streamed entry is compacted: use the peer's next log index.
+                p_in("stop stream mode for peer %d at idx: %" PRIu64 ", "
+                     "log start idx: %" PRIu64 "",
+                     p->get_id(), last_streamed_log_idx, log_start_idx);
+                last_streamed_log_idx = 0;
+                p->reset_stream();
+            }
         }
         bool streaming = last_streamed_log_idx > 0;
 
@@ -402,8 +416,20 @@ bool raft_server::request_append_entries(ptr<peer> p) {
     int32 last_ts_ms = p->get_ls_timer_us() / 1000;
     if ( last_ts_ms > params->heart_beat_interval_ ) {
         // Waiting time becomes longer than HB interval, warning.
-        p->inc_long_pause_warnings();
-        if (p->get_long_puase_warnings() < raft_server::raft_limits_.warning_limit_) {
+        // At most `warning_limit_` lines are logged per window.
+        uint64_t cur_us = timer_helper::get_timeofday_us();
+        uint64_t window_ms =
+            raft_server::raft_limits_.warning_rearm_interval_ms_;
+        if ( window_ms > 0 &&
+             ( cur_us - p->get_long_pause_window_start_us() ) / 1000 >=
+                 window_ms ) {
+            // A new window: a fresh budget, the `suppressed` flag stays.
+            p->reset_long_pause_warnings();
+            p->set_long_pause_window_start_us(cur_us);
+        }
+        int32 warnings = p->get_long_puase_warnings();
+        int32 limit = raft_server::raft_limits_.warning_limit_;
+        if ( warnings < limit ) {
             p_wn("skipped sending msg to %d too long time, "
                  "last streamed idx: %" PRIu64 ", "
                  "next log idx: %" PRIu64 ", "
@@ -411,8 +437,14 @@ bool raft_server::request_append_entries(ptr<peer> p) {
                  "last msg sent %d ms ago",
                  p->get_id(), p->get_last_streamed_log_idx(),
                  p->get_next_log_idx(), p->get_bytes_in_flight(), last_ts_ms);
-        } else if ( p->get_long_puase_warnings() ==
-                        raft_server::raft_limits_.warning_limit_ ) {
+            p->inc_long_pause_warnings();
+        } else if ( limit > 0 &&
+                    !p->is_long_pause_suppressed() &&
+                    p->get_long_pause_suppressed_since_us() <=
+                        p->get_long_pause_window_start_us() ) {
+            // Reported once per window: a new episode in the same
+            // window has no budget left and stays silent.
+            p->set_long_pause_suppressed(cur_us);
             p_wn("long pause warning to %d is too verbose, "
                  "will suppress it from now", p->get_id());
         }
@@ -424,35 +456,6 @@ bool raft_server::send_request(ptr<peer>& p,
                                ptr<req_msg>& msg,
                                rpc_handler& m_handler,
                                bool streaming) {
-    if (!p->is_manual_free()) {
-        // Actual recovery.
-        if ( p->get_long_puase_warnings() >=
-                    raft_server::raft_limits_.warning_limit_ ) {
-            int32 last_ts_ms = p->get_ls_timer_us() / 1000;
-            p->inc_recovery_cnt();
-            p_wn( "recovered from long pause to peer %d, %d warnings, "
-                    "%d ms, %d times",
-                    p->get_id(),
-                    p->get_long_puase_warnings(),
-                    last_ts_ms,
-                    p->get_recovery_cnt() );
-
-            if (p->get_recovery_cnt() >= 10) {
-                // Re-connect client, just in case.
-                //reconnect_client(*p);
-                p->reset_recovery_cnt();
-            }
-        }
-        p->reset_long_pause_warnings();
-
-    } else {
-        // FIXME: `manual_free` is deprecated, need to get rid of it.
-
-        // It means that this is not an actual recovery,
-        // but just temporarily freed busy flag.
-        p->reset_manual_free();
-    }
-
     p->send_req(p, msg, m_handler, streaming);
     p->reset_ls_timer();
 
@@ -803,6 +806,39 @@ static void deny_not_rewind(resp_msg& resp) {
     resp.set_next_batch_size_hint_in_bytes(-1);
 }
 
+void raft_server::fail_pending_follower_resps() {
+    auto_lock(pending_follower_resps_lock_);
+    if (!pending_follower_resps_.empty()) {
+        p_in( "rollback: discarding %zu pending pipelined responses",
+            pending_follower_resps_.size() );
+        for (pending_follower_resp& resp: pending_follower_resps_) {
+            ptr<buffer> empty_buf;
+            ptr<std::exception> no_err;
+            resp.promise->set_result(empty_buf, no_err, cmd_result_code::TERM_MISMATCH);
+        }
+        pending_follower_resps_.clear();
+    }
+}
+
+void raft_server::rollback_log_entry(ulong idx, const ptr<log_entry>& entry) {
+    ptr<buffer> buf = entry->get_buf_ptr();
+    if (entry->get_val_type() == log_val_type::app_log) {
+        buf->pos(0);
+        state_machine_->rollback_ext
+            ( state_machine::ext_op_params( idx, buf, entry ) );
+        p_in( "rollback log %" PRIu64 ", term %" PRIu64,
+              idx, entry->get_term() );
+
+    } else if (entry->get_val_type() == log_val_type::conf) {
+        ptr<cluster_config> conf_to_rollback =
+            cluster_config::deserialize(*buf);
+        state_machine_->rollback_config(idx, conf_to_rollback);
+        p_in( "revert from a prev config change to config at %" PRIu64,
+              get_config()->get_log_idx() );
+        config_changing_ = false;
+    }
+}
+
 ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
 {
     ptr<raft_params> params = ctx_->get_params();
@@ -861,6 +897,16 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
         std::atomic<bool>* val;
     } _s_req(&serving_req_);
     timer_helper tt;
+
+    uint64_t log_write_time_us = 0;
+    struct LogWriteTimer {
+        LogWriteTimer(uint64_t* total_us)
+            : total_us_(total_us)
+            , start_us_(timer_helper::get_timeofday_us()) {}
+        ~LogWriteTimer() { *total_us_ += timer_helper::get_timeofday_us() - start_us_; }
+        uint64_t* total_us_;
+        uint64_t start_us_;
+    };
 
     p_ts("from peer %d, req type: %d, req term: %" PRIu64 ", "
          "req l idx: %" PRIu64 " (%zu), req c idx: %" PRIu64 ", "
@@ -1175,39 +1221,12 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
 
             // Fail any pending async append_entries requests: any entries they refer to
             // are likely being rolled back, and leader term has changed.
-            {
-                auto_lock(pending_follower_resps_lock_);
-                if (!pending_follower_resps_.empty()) {
-                    p_in( "rollback: discarding %zu pending pipelined responses",
-                        pending_follower_resps_.size() );
-                    for (pending_follower_resp& resp: pending_follower_resps_) {
-                        ptr<buffer> empty_buf;
-                        ptr<std::exception> no_err;
-                        resp.promise->set_result(empty_buf, no_err, cmd_result_code::TERM_MISMATCH);
-                    }
-                    pending_follower_resps_.clear();
-                }
-            }
+            fail_pending_follower_resps();
 
             for ( uint64_t ii = 0; ii < my_last_log_idx - log_idx + 1; ++ii ) {
                 uint64_t idx = my_last_log_idx - ii;
                 ptr<log_entry> old_entry = log_store_->entry_at(idx);
-                ptr<buffer> buf = old_entry->get_buf_ptr();
-                if (old_entry->get_val_type() == log_val_type::app_log) {
-                    buf->pos(0);
-                    state_machine_->rollback_ext
-                        ( state_machine::ext_op_params( idx, buf, old_entry ) );
-                    p_in( "rollback log %" PRIu64 ", term %" PRIu64,
-                          idx, old_entry->get_term() );
-
-                } else if (old_entry->get_val_type() == log_val_type::conf) {
-                    ptr<cluster_config> conf_to_rollback =
-                        cluster_config::deserialize(*buf);
-                    state_machine_->rollback_config(idx, conf_to_rollback);
-                    p_in( "revert from a prev config change to config at %" PRIu64,
-                          get_config()->get_log_idx() );
-                    config_changing_ = false;
-                }
+                rollback_log_entry(idx, old_entry);
             }
         }
 
@@ -1224,7 +1243,10 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
             p_in("overwrite at %" PRIu64 ", term %" PRIu64 ", timestamp %" PRIu64 "\n",
 
                  log_idx, entry->get_term(), entry->get_timestamp());
-            store_log_entry(entry, log_idx);
+            {
+                LogWriteTimer lw_tm(&log_write_time_us);
+                store_log_entry(entry, log_idx);
+            }
 
             if (entry->get_val_type() == log_val_type::app_log) {
                 ptr<buffer> buf = entry->get_buf_ptr();
@@ -1259,7 +1281,11 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
 
             p_tr("append at %" PRIu64 ", term %" PRIu64 "\n",
                  log_store_->next_slot(), entry->get_term());
-            ulong idx_for_entry = store_log_entry(entry);
+            ulong idx_for_entry;
+            {
+                LogWriteTimer lw_tm(&log_write_time_us);
+                idx_for_entry = store_log_entry(entry);
+            }
             if (entry->get_val_type() == log_val_type::conf) {
                 p_in( "receive a config change from leader at %" PRIu64,
                       idx_for_entry );
@@ -1276,8 +1302,11 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
         }
 
         // End of batch.
-        log_store_->end_of_append_batch( req.get_last_log_idx() + 1,
-                                         req.log_entries().size() );
+        {
+            LogWriteTimer lw_tm(&log_write_time_us);
+            log_store_->end_of_append_batch( req.get_last_log_idx() + 1,
+                                             req.log_entries().size() );
+        }
 
         if (params->parallel_log_appending_) {
             ulong required_durable =
@@ -1307,6 +1336,7 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
                     resp->set_async_cb([promise]() { return promise; });
                 }
             } else {
+                LogWriteTimer lw_tm(&log_write_time_us);
                 uint64_t last_durable_index = log_store_->last_durable_index();
                 while ( last_durable_index < required_durable ) {
                     if (stopping_) return resp;
@@ -1401,11 +1431,18 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
     int32 time_ms = tt.get_us() / 1000;
     if (time_ms >= ctx_->get_params()->heart_beat_interval_) {
         // Append entries took longer than HB interval. Warning.
-        p_wn("appending entries from peer %d took long time (%d ms)\n"
+        // log_write: time in store_log_entry (append or write_at, plus the
+        // flush of a conf entry), end_of_append_batch and the blocking wait
+        // for durability. Log store reads are not counted. In pipelined mode
+        // the durability wait happens after this handler returns, so it is
+        // not in this value or in the total.
+        p_wn("appending entries from peer %d took long time (%d ms), "
+             "log_write %d ms\n"
              "req type: %d, req term: %" PRIu64 ", "
              "req l idx: %" PRIu64 " (%zu), req c idx: %" PRIu64 ", "
              "my term: %" PRIu64 ", my role: %d",
-             req.get_src(), time_ms, (int)req.get_type(), req.get_term(),
+             req.get_src(), time_ms, (int32)(log_write_time_us / 1000),
+             (int)req.get_type(), req.get_term(),
              req.get_last_log_idx(), req.log_entries().size(), req.get_commit_idx(),
              state_->get_term(), (int)role_);
     }

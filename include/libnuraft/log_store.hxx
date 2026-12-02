@@ -217,6 +217,38 @@ public:
     }
 
     /**
+     * Purge all log entries, so that both `start_index` and `next_slot`
+     * return `last_log_index + 1`.
+     *
+     * Called instead of `compact` when a snapshot received from the leader
+     * is installed while the local log entry at `last_log_index` has a
+     * different term than the snapshot. The removed entries belong to
+     * another history. Before this call, the server rolls back the entries
+     * above `last_log_index` on the state machine; after it returns `true`,
+     * the server applies the snapshot. The snapshot is already saved
+     * (`save_logical_snp_obj`) when this is called.
+     *
+     * It is called with the server lock held and the state machine commit
+     * paused, so no other call changes the log at the same time. Writes
+     * queued by earlier calls can still be in progress.
+     *
+     * On success, the implementation must make sure that:
+     *   - the purge is durable before the call returns: a restart must
+     *     not bring back any removed entry;
+     *   - `last_durable_index` returns at most `last_log_index` right
+     *     after the call;
+     *   - a queued or background write of a removed entry never
+     *     completes after the call: it must not bring the entry back or
+     *     raise `last_durable_index`.
+     *
+     * If the purge fails, return `false` or throw: the server then exits.
+     *
+     * @param last_log_index Last log index of the installed snapshot.
+     * @return `true` on success.
+     */
+    virtual bool discard_all(ulong last_log_index) = 0;
+
+    /**
      * Synchronously flush all log entries in this log store to the backing storage
      * so that all log entries are guaranteed to be durable upon process crash.
      *
