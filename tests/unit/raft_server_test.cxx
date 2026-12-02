@@ -1764,7 +1764,6 @@ int auto_forwarding_to_leader_missing_from_config_test() {
     custom_params.election_timeout_lower_bound_ = 0;
     custom_params.election_timeout_upper_bound_ = 1000;
     custom_params.heart_beat_interval_ = 500;
-    custom_params.snapshot_distance_ = 100;
     CHK_Z( launch_servers( pkgs, &custom_params ) );
     CHK_Z( make_group( pkgs ) );
 
