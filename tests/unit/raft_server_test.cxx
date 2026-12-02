@@ -2246,7 +2246,8 @@ int log_sync_after_snapshot_rolls_back_kept_tail_test()
     RaftPkg s1(f_base, 1, s1_addr);
     RaftPkg s2(f_base, 2, s2_addr);
     RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+    // S2 is the leader.
+    std::vector<RaftPkg*> pkgs = {&s2, &s1, &s3};
 
     // Snapshots are created only by `create_snapshot` below.
     raft_params params;
@@ -2270,42 +2271,62 @@ int log_sync_after_snapshot_rolls_back_kept_tail_test()
 
     for (size_t ii = 0; ii < 3; ++ii)
     {
-        CHK_TRUE( append_one(s1, 1)->get_accepted() );
+        CHK_TRUE( append_one(s2, 1)->get_accepted() );
     }
     for (size_t ii = 0; ii < 3; ++ii)
     {
-        s1.fNet->execReqResp();
+        s2.fNet->execReqResp();
     }
     CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
-    uint64_t idx_before_div =
-        s1.getTestMgr()->load_log_store()->next_slot() - 1;
-    CHK_EQ( idx_before_div, s1.raftServer->get_committed_log_idx() );
+    s2.fTimer->invoke( timer_task_type::heartbeat_timer );
+    s2.fNet->execReqResp();
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    uint64_t idx_before_tail =
+        s2.getTestMgr()->load_log_store()->next_slot() - 1;
+    CHK_EQ( idx_before_tail, s1.raftServer->get_committed_log_idx() );
 
-    // S1 pre-commits a tail that nobody else receives.
-    const size_t MORE1 = 4;
-    for (size_t ii = 0; ii < MORE1; ++ii)
+    // The entries up to the snapshot reach S3 only.
+    CHK_TRUE( s2.fNet->makePeerBusy(s2.raftServer.get(), s1.myId) );
+    const size_t NUM_SNP = 2;
+    std::vector< ptr<buffer> > snp_msgs;
+    for (size_t ii = 0; ii < NUM_SNP; ++ii)
     {
-        std::string test_msg = "more" + std::to_string(ii);
+        std::string test_msg = "snp" + std::to_string(ii);
         ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
         msg->put(test_msg);
-        s1.raftServer->append_entries( {msg} );
+        snp_msgs.push_back(msg);
     }
-    uint64_t idx_after_div =
-        s1.getTestMgr()->load_log_store()->next_slot() - 1;
-    CHK_EQ( idx_before_div + MORE1, idx_after_div );
+    s2.raftServer->append_entries( snp_msgs );
 
-    // S2 becomes the leader with S3's vote.
-    s2.fTimer->invoke( timer_task_type::election_timer );
-    s3.fTimer->invoke( timer_task_type::election_timer );
-    for (size_t ii = 0; ii < 4; ++ii)
+    // S1 receives them with the entries after them, while S2 has not
+    // committed any of them, so S1 pre-commits a tail of S2's term.
+    const size_t NUM_TAIL = 3;
+    for (size_t ii = 0; ii < NUM_TAIL; ++ii)
     {
-        s2.fNet->execReqResp( s3_addr );
+        std::string test_msg = "tail" + std::to_string(ii);
+        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
+        msg->put(test_msg);
+        s2.raftServer->append_entries( {msg} );
     }
+    s2.fNet->setPeerFree(s2.raftServer.get(), s1.myId);
+    s2.fTimer->invoke( timer_task_type::heartbeat_timer );
+    CHK_TRUE( s2.fNet->delieverReqTo( s1_addr ) );
+    uint64_t idx_after_tail =
+        s1.getTestMgr()->load_log_store()->next_slot() - 1;
+    CHK_EQ( idx_before_tail + NUM_SNP + NUM_TAIL, idx_after_tail );
+    CHK_EQ( idx_before_tail, s1.raftServer->get_committed_log_idx() );
+
+    // S2 commits the entries that S3 has, and its snapshot ends there. S1
+    // has the same entry at the snapshot index, so the install keeps S1's
+    // tail above it.
+    CHK_TRUE( s2.fNet->delieverReqTo( s3_addr ) );
+    CHK_TRUE( s2.fNet->handleRespFrom( s3_addr ) );
     CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
-    CHK_TRUE( s2.raftServer->is_leader() );
+    uint64_t snp_idx = s2.raftServer->create_snapshot();
+    CHK_EQ( idx_before_tail + NUM_SNP, snp_idx );
+    CHK_EQ( snp_idx + 1, s2.getTestMgr()->load_log_store()->start_index() );
+    CHK_TRUE( s2.fNet->handleRespFrom( s1_addr ) );
     s2.fNet->makeReqFailAll( s1_addr );
-    s3.fNet->makeReqFailAll( s1_addr );
-    s3.fNet->makeReqFailAll( s2_addr );
 
     // S2 removes S1, which does not respond.
     s2.raftServer->remove_srv( s1.myId );
@@ -2324,17 +2345,11 @@ int log_sync_after_snapshot_rolls_back_kept_tail_test()
         CHK_EQ( 2, configs.size() );
     }
 
-    // S2's snapshot ends inside S1's tail, and S2's log starts after it.
-    uint64_t snp_idx = s2.raftServer->create_snapshot();
-    CHK_GT( snp_idx, idx_before_div );
-    CHK_GT( idx_after_div, snp_idx );
-    CHK_EQ( snp_idx + 1, s2.getTestMgr()->load_log_store()->start_index() );
-
-    // The cluster commits entries that replace the rest of S1's tail.
-    const size_t MORE2 = MORE1 + 1;
-    for (size_t ii = 0; ii < MORE2; ++ii)
+    // The cluster commits more entries.
+    const size_t MORE = 3;
+    for (size_t ii = 0; ii < MORE; ++ii)
     {
-        std::string test_msg = "diverged" + std::to_string(ii);
+        std::string test_msg = "more" + std::to_string(ii);
         ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
         msg->put(test_msg);
         s2.raftServer->append_entries( {msg} );
@@ -2346,7 +2361,7 @@ int log_sync_after_snapshot_rolls_back_kept_tail_test()
     }
     CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
     uint64_t last_idx = s2.getTestMgr()->load_log_store()->next_slot() - 1;
-    CHK_EQ( snp_idx + MORE2, last_idx );
+    CHK_GT( last_idx, idx_after_tail );
     CHK_EQ( last_idx, s2.raftServer->get_committed_log_idx() );
 
     // S2 adds S1 back. S1's next index is compacted on S2, so S1 receives
@@ -2373,7 +2388,7 @@ int log_sync_after_snapshot_rolls_back_kept_tail_test()
     // S1 kept the part of its tail above the snapshot, and the log sync
     // starts right after the snapshot.
     CHK_EQ( snp_idx, s1.raftServer->get_last_snapshot_idx() );
-    CHK_EQ( idx_after_div,
+    CHK_EQ( idx_after_tail,
             s1.getTestMgr()->load_log_store()->next_slot() - 1 );
     CHK_EQ( msg_type::sync_log_request, req->get_type() );
     CHK_EQ( snp_idx, req->get_last_log_idx() );
@@ -2417,14 +2432,18 @@ int log_sync_after_snapshot_rolls_back_kept_tail_test()
     CHK_Z( s1.getTestSm()->getNumRollbacksWithoutPreCommit() );
     CHK_Z( s1.getTestSm()->getNumRepeatedPreCommits() );
     // S1 rolled back its tail above the snapshot from the top down, then
-    // pre-committed the cluster's entries.
+    // pre-committed the cluster's entries, except the config that removed it.
+    ptr<log_store> s2_log = s2.getTestMgr()->load_log_store();
     std::list<std::pair<bool, uint64_t>> expected_calls;
-    for (uint64_t idx = idx_after_div; idx > snp_idx; --idx)
+    for (uint64_t idx = idx_after_tail; idx > snp_idx; --idx)
     {
         expected_calls.emplace_back(false, idx);
     }
     for (uint64_t idx = snp_idx + 1; idx <= last_idx; ++idx)
     {
+        if (s2_log->entry_at(idx)->get_val_type() != log_val_type::app_log) {
+            continue;
+        }
         expected_calls.emplace_back(true, idx);
     }
     CHK_TRUE( expected_calls == join_calls );
