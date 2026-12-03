@@ -1286,7 +1286,7 @@ int stale_prevote_resp_test(bool same_term) {
         s3.fNet->delieverReqTo(s2_addr);
         CHK_EQ( term + 1, s2.raftServer->get_term() );
 
-        // The new leader's first message is late: S2 times out again
+        // Before S3 learns that it has won, S2 times out again
         // and sends a pre-vote of `term + 1`.
         s2.fTimer->invoke( timer_task_type::election_timer );
         s2.fNet->makeReqFailAll(s1_addr);
@@ -1303,12 +1303,12 @@ int stale_prevote_resp_test(bool same_term) {
     }
 
     // The answer to S2's (now outdated) pre-vote arrives.
-    s2.fNet->handleRespFrom(s3_addr);
+    CHK_TRUE( s2.fNet->handleRespFrom(s3_addr) );
 
     // S2 must not have started an election.
     CHK_EQ( term + 1, s2.raftServer->get_term() );
-    s2.fNet->makeReqFailAll(s1_addr);
-    s2.fNet->execReqResp(s3_addr);
+    CHK_Z( s2.fNet->getNumPendingReqs(s1_addr) );
+    CHK_Z( s2.fNet->getNumPendingReqs(s3_addr) );
     CHK_TRUE( s3.raftServer->is_leader() );
 
     s1.raftServer->shutdown();
@@ -1362,7 +1362,7 @@ int prevote_resp_during_forced_vote_test() {
     CHK_FALSE( s2.raftServer->is_leader() );
 
     // The answer to S2's pre-vote of `term` arrives.
-    s2.fNet->handleRespFrom(s3_addr);
+    CHK_TRUE( s2.fNet->handleRespFrom(s3_addr) );
 
     // S2 must not have started another election.
     CHK_EQ( term + 1, s2.raftServer->get_term() );
