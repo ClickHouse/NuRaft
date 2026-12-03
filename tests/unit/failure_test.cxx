@@ -580,6 +580,7 @@ int remove_server_on_pending_configs_test() {
 
     // Wait for bg commit for configuration change.
     CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    CHK_EQ( std::string("aa"), s1.raftServer->get_user_ctx() );
 
     // Adding server should succeed without error about duplicate ID.
     ptr< cmd_result< ptr<buffer> > > ret =
