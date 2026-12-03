@@ -1430,8 +1430,8 @@ int deferred_follower_response_after_becoming_leader_test() {
     }
     CHK_EQ( b, s1.raftServer->get_committed_log_idx() );
 
-    // S1 lets S2 pipeline its requests, and S2's entries become durable
-    // 1 second after they are appended.
+    // S1 lets S2 pipeline its requests, and S2's log store reports nothing
+    // durable on its own during the test.
     {
         raft_params param = s1.raftServer->get_current_params();
         param.max_log_gap_in_stream_ = 100;
@@ -1443,7 +1443,7 @@ int deferred_follower_response_after_becoming_leader_test() {
         s2.raftServer->update_params(param);
     }
     ptr<log_store> s2_ls = s2.getTestMgr()->load_log_store();
-    s2.getTestMgr()->set_disk_delay(s2.raftServer.get(), 1000);
+    s2.getTestMgr()->set_disk_delay(s2.raftServer.get(), 3600 * 1000);
     s2_ls->flush();
     CHK_EQ( b, s2_ls->last_durable_index() );
 
@@ -1462,8 +1462,8 @@ int deferred_follower_response_after_becoming_leader_test() {
     CHK_EQ( b, s2_ls->last_durable_index() );
     CHK_FALSE( deferred->has_result() );
 
-    // S2 is elected with S3's vote before `b + 1` is durable. S3's own
-    // election timeout first marks S1's heartbeat dead.
+    // S2 is elected with S3's vote while the acknowledgement is deferred.
+    // S3's own election timeout first marks S1's heartbeat dead.
     s1.fNet->makeReqFailAll(s2_addr);
     s1.fNet->makeReqFailAll(s3_addr);
     s3.fTimer->invoke( timer_task_type::election_timer );
@@ -1482,9 +1482,8 @@ int deferred_follower_response_after_becoming_leader_test() {
     CHK_FALSE( deferred->has_result() );
 
     // The next completion report sends the acknowledgement, whatever S2's role.
-    for (size_t ii = 0; ii < 300 && !deferred->has_result(); ++ii) {
-        TestSuite::sleep_ms(10);
-    }
+    s2_ls->flush();
+    s2.raftServer->notify_log_append_completion(true);
     mm << "S2 durable " << s2_ls->last_durable_index()
        << ", deferred response done " << deferred->has_result() << std::endl;
     CHK_TRUE( deferred->has_result() );
