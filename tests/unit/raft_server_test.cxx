@@ -3226,6 +3226,83 @@ int auto_forwarding_client_creation_failure_test() {
     return 0;
 }
 
+int follower_with_zero_commit_quorum_test(bool use_bg_thread) {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    for (auto& pp: pkgs) {
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        pp->raftServer->update_params(param);
+    }
+
+    // Only S2 has a commit quorum of 0, so S1 still needs an ack to commit.
+    {
+        raft_params param = s2.raftServer->get_current_params();
+        param.custom_commit_quorum_size_ = 1;
+        param.use_bg_thread_for_urgent_commit_ = use_bg_thread;
+        s2.raftServer->update_params(param);
+    }
+
+    // S2 appends a new entry; S1 does not get S2's ack yet.
+    CHK_TRUE( append_one(s1, 8)->get_accepted() );
+    uint64_t idx = s1.raftServer->get_last_log_idx();
+    CHK_TRUE( s1.fNet->delieverReqTo("S2") );
+    CHK_FALSE( s2.raftServer->is_leader() );
+    CHK_EQ( idx, s2.raftServer->get_last_log_idx() );
+    CHK_GT( idx, s1.raftServer->get_committed_log_idx() );
+    CHK_GT( idx, s2.raftServer->get_target_committed_log_idx() );
+
+    // A client request reaches S2, as a forwarded one does.
+    ptr<req_msg> req = cs_new<req_msg>( 0, msg_type::client_request, 0, 0,
+                                        (ulong)0, (ulong)0, (ulong)0 );
+    req->log_entries().push_back
+        ( cs_new<log_entry>(0, make_buffer(8), log_val_type::app_log) );
+    ptr<resp_msg> resp = s2.fNet->gotMsg(req);
+    CHK_NONNULL( resp.get() );
+    CHK_EQ( cmd_result_code::NOT_LEADER, resp->get_result_code() );
+
+    if (use_bg_thread) {
+        // Give the background append thread time to run.
+        for (size_t ii = 0; ii < 100; ++ii) {
+            if (s2.raftServer->get_target_committed_log_idx() >= idx) break;
+            TestSuite::sleep_ms(10);
+        }
+    }
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+
+    // S2 does not apply an entry the leader has not committed.
+    CHK_NULL( s2.getTestSm()->getData(idx).get() );
+    CHK_GT( idx, s2.raftServer->get_target_committed_log_idx() );
+
+    // The entry is committed everywhere once S1 gets S2's ack.
+    CHK_TRUE( s1.fNet->handleRespFrom("S2") );
+    s1.fNet->execReqResp();
+    s1.fNet->execReqResp();
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    CHK_EQ( idx, s1.raftServer->get_committed_log_idx() );
+    CHK_EQ( idx, s2.raftServer->get_committed_log_idx() );
+    CHK_NONNULL( s2.getTestSm()->getData(idx).get() );
+    CHK_OK( s2.getTestSm()->isSame( *s1.getTestSm() ) );
+    CHK_OK( s3.getTestSm()->isSame( *s1.getTestSm() ) );
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
 int priority_broadcast_with_live_leader_test() {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -4598,6 +4675,10 @@ int main(int argc, char** argv) {
 
     ts.doTest( "auto forwarding client creation failure test",
                auto_forwarding_client_creation_failure_test );
+
+    ts.doTest( "follower with zero commit quorum test",
+               follower_with_zero_commit_quorum_test,
+               TestRange<bool>({false, true}) );
 
 #ifdef ENABLE_RAFT_STATS
     _msg("raft stats: ENABLED\n");
