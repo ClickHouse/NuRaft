@@ -115,6 +115,7 @@ public:
         limits()
             : pre_vote_rejection_limit_(20)
             , warning_limit_(20)
+            , warning_rearm_interval_ms_(60000)
             , response_limit_(20)
             , leadership_limit_(20)
             , reconnect_limit_(50)
@@ -132,6 +133,7 @@ public:
         limits& operator=(const limits& src) {
             pre_vote_rejection_limit_ = src.pre_vote_rejection_limit_.load();
             warning_limit_ = src.warning_limit_.load();
+            warning_rearm_interval_ms_ = src.warning_rearm_interval_ms_.load();
             response_limit_ = src.response_limit_.load();
             leadership_limit_  = src.leadership_limit_.load();
             reconnect_limit_ = src.reconnect_limit_.load();
@@ -153,6 +155,12 @@ public:
          * Max number of warnings before suppressing it.
          */
         std::atomic<int32> warning_limit_;
+
+        /**
+         * At most `warning_limit_` "skipped sending" warnings per peer per
+         * this interval. 0: never refilled, one burst per leadership.
+         */
+        std::atomic<uint64_t> warning_rearm_interval_ms_;
 
         /**
          * If a node is not responding more than this limit,
@@ -291,7 +299,9 @@ public:
      *
      * @param srv_id ID of the server to set as a learner.
      * @param to If `true`, set the server as a learner, otherwise, clear learner flag.
-     * @return `ret->get_result_code()` will be OK on success.
+     * @return `ret->get_result_code()` is OK and `ret->get_accepted()` is `true`
+     *         on success, also when the flag already has this value (then no
+     *         entry is appended).
      */
     ptr<cmd_result<ptr<buffer>>> flip_learner_flag(int32 srv_id, bool to);
 
@@ -500,6 +510,9 @@ public:
     /**
      * Set custom context to Raft cluster config.
      * It will create a new configuration log and replicate it.
+     * On a server that is not the leader, or during a graceful leadership
+     * handoff, the call is ignored and an error is logged. The caller cannot
+     * see this, so call it on the leader.
      *
      * @param ctx Custom context.
      */
@@ -698,9 +711,13 @@ public:
      * Change on endpoint will not be accepted (should be removed and then re-added).
      * If the server is in new joiner state, it will be rejected.
      * If the server ID does not exist, it will also be rejected.
+     * It is also rejected during a graceful leadership handoff, and while
+     * a previous config change is not committed yet, except a change from
+     * `set_user_ctx`.
      *
      * @param new_config Server configuration to update.
-     * @return `true` on success, `false` if rejected.
+     * @return `true` if the change is accepted for replication
+     *         (not yet committed), `false` if rejected.
      */
     bool update_srv_config(const srv_config& new_config);
 
@@ -1151,6 +1168,9 @@ protected:
     bool handle_snapshot_sync_req(snapshot_sync_req& req,
                                   std::unique_lock<std::recursive_mutex>& guard);
 
+    void fail_pending_follower_resps();
+    void rollback_log_entry(ulong idx, const ptr<log_entry>& entry);
+
     bool check_cond_for_zp_election();
     void request_prevote();
     void initiate_vote(bool force_vote = false);
@@ -1242,6 +1262,9 @@ protected:
 
     bool reset_sm_commit_notifier_target_idx(uint64_t expected);
 
+    // nullptr if the leader is not in the committed config or the client cannot be created.
+    ptr<rpc_client> create_leader_client(int32 leader_id);
+
     ptr< cmd_result< ptr<buffer> > >
         send_msg_to_leader(ptr<req_msg>& req,
                            const req_ext_params& ext_params = req_ext_params());
@@ -1260,6 +1283,10 @@ protected:
     void set_config(const ptr<cluster_config>& new_config);
     ptr<snapshot> get_last_snapshot() const;
     void set_last_snapshot(const ptr<snapshot>& new_snapshot);
+
+    // A copy of `uncommitted_config_` if set, else of the committed config.
+    // Caller must hold `lock_`.
+    ptr<cluster_config> clone_latest_config() const;
 
     ulong store_log_entry(ptr<log_entry>& entry, ulong index = 0);
     bool should_reject_client_request_by_uncommitted_log_entries(const std::vector<ptr<log_entry>>& entries,
@@ -1426,8 +1453,9 @@ protected:
     bool election_completed_;
 
     /**
-     * `true` if there is uncommitted config, which will
-     * reject the configuration change.
+     * `true` while a config change that rejects other config changes
+     * is pending. `set_user_ctx` does not set it, so `uncommitted_config_`
+     * can be set while this is `false`.
      * Protected by `lock_`.
      */
     bool config_changing_;

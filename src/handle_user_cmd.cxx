@@ -113,6 +113,7 @@ ptr< cmd_result< ptr<buffer> > > raft_server::append_entries_ext
 
 ptr< cmd_result< ptr<buffer> > > raft_server::flip_learner_flag(int32 srv_id, bool to)
 {
+    recur_lock(lock_);
     ptr<cmd_result<ptr<buffer>>> ret = cs_new<cmd_result<ptr<buffer>>>(nullptr);
     if (role_ != srv_role::leader || write_paused_) {
         p_er("this is not a leader, cannot handle flip_learner_flag");
@@ -125,9 +126,7 @@ ptr< cmd_result< ptr<buffer> > > raft_server::flip_learner_flag(int32 srv_id, bo
         return ret;
     }
 
-    ptr<cluster_config> cur_conf = get_config();
-    ptr<buffer> enc_conf_buf = cur_conf->serialize();
-    ptr<cluster_config> new_conf = cluster_config::deserialize(*enc_conf_buf);
+    ptr<cluster_config> new_conf = clone_latest_config();
     new_conf->set_log_idx(log_store_->next_slot());
 
     bool found = false;
@@ -140,6 +139,7 @@ ptr< cmd_result< ptr<buffer> > > raft_server::flip_learner_flag(int32 srv_id, bo
             p_in("server %d already has learner flag set to %s\n",
                  srv_id,
                  to ? "true" : "false");
+            ret->accept();
             ret->set_result_code(cmd_result_code::OK);
             return ret;
         }
@@ -164,8 +164,29 @@ ptr< cmd_result< ptr<buffer> > > raft_server::flip_learner_flag(int32 srv_id, bo
     uncommitted_config_ = new_conf;
     p_in("request append entries");
     request_append_entries();
+    ret->accept();
     ret->set_result_code(OK);
     return ret;
+}
+
+ptr<rpc_client> raft_server::create_leader_client(int32 leader_id) {
+    static timer_helper log_timer(1000 * 1000, true);
+
+    ptr<srv_config> srv_conf = get_config()->get_server(leader_id);
+    if (!srv_conf) {
+        int log_lv = log_timer.timeout_and_reset() ? L_WARN : L_TRACE;
+        p_lv(log_lv, "leader %d not in cluster config", leader_id);
+        return nullptr;
+    }
+
+    ptr<rpc_client> rpc_cli =
+        ctx_->rpc_cli_factory_->create_client(srv_conf->get_endpoint());
+    if (!rpc_cli) {
+        int log_lv = log_timer.timeout_and_reset() ? L_WARN : L_TRACE;
+        p_lv(log_lv, "rpc_client creation failed for %s",
+             srv_conf->get_endpoint().c_str());
+    }
+    return rpc_cli;
 }
 
 ptr< cmd_result< ptr<buffer> > > raft_server::send_msg_to_leader
@@ -233,7 +254,6 @@ ptr< cmd_result< ptr<buffer> > > raft_server::send_msg_to_leader
         std::max(1, params->auto_forwarding_max_connections_);
     bool is_blocking_mode = (params->return_method_ == raft_params::blocking);
 
-    ptr<cluster_config> c_conf = get_config();
     ptr<rpc_client> rpc_cli;
     ptr<auto_fwd_pkg> cur_pkg = nullptr;
     {
@@ -252,6 +272,8 @@ ptr< cmd_result< ptr<buffer> > > raft_server::send_msg_to_leader
     // Find available `rpc_cli`.
     do {
         std::unique_lock<std::mutex> l(cur_pkg->lock_);
+        cur_pkg->rpc_client_idle_.remove_if(
+            [](const ptr<rpc_client>& cli) { return cli->is_abandoned(); } );
         // Get an idle connection.
         auto e_rpc = cur_pkg->rpc_client_idle_.begin();
         if (e_rpc == cur_pkg->rpc_client_idle_.end()) {
@@ -264,9 +286,8 @@ ptr< cmd_result< ptr<buffer> > > raft_server::send_msg_to_leader
             if ( cur_pkg->rpc_client_idle_.size() +
                  cur_pkg->rpc_client_in_use_.size() < max_conns ) {
                 // We can create more connections.
-                ptr<srv_config> srv_conf = c_conf->get_server(leader_id);
-                rpc_cli = ctx_->rpc_cli_factory_->create_client
-                          ( srv_conf->get_endpoint() );
+                rpc_cli = create_leader_client(leader_id);
+                if (!rpc_cli) break;
                 cur_pkg->rpc_client_in_use_.insert(rpc_cli);
                 p_tr("created a new connection %" PRIu64, rpc_cli->get_id());
 
@@ -297,12 +318,6 @@ ptr< cmd_result< ptr<buffer> > > raft_server::send_msg_to_leader
         } else {
             // Put the idle connection to in-use list.
             rpc_cli = *e_rpc;
-            if (rpc_cli->is_abandoned()) {
-                // Abandoned connection, need to reconnect.
-                ptr<srv_config> srv_conf = c_conf->get_server(leader_id);
-                rpc_cli = ctx_->rpc_cli_factory_->create_client
-                          ( srv_conf->get_endpoint() );
-            }
             cur_pkg->rpc_client_idle_.pop_front();
             cur_pkg->rpc_client_in_use_.insert(rpc_cli);
             p_ts("idle connection %" PRIu64, rpc_cli->get_id());
@@ -311,7 +326,7 @@ ptr< cmd_result< ptr<buffer> > > raft_server::send_msg_to_leader
     } while(true);
 
     if (!rpc_cli) {
-        return cs_new< cmd_result< ptr<buffer> > >(result);
+        return cs_new< cmd_result< ptr<buffer> > >(result, cmd_result_code::NOT_LEADER);
     }
 
     ptr< cmd_result< ptr<buffer> > >
@@ -458,18 +473,8 @@ ptr<client_req_stream> raft_server::open_client_req_stream(
                                          send_timeout_ms);
     }
 
-    ptr<cluster_config> c_conf = get_config();
-    ptr<srv_config> srv_cfg = c_conf->get_server(leader);
-    if (!srv_cfg) {
-        p_wn("open_client_req_stream: leader %d not in cluster config", leader);
-        return nullptr;
-    }
-
-    ptr<rpc_client> rpc =
-        ctx_->rpc_cli_factory_->create_client(srv_cfg->get_endpoint());
+    ptr<rpc_client> rpc = create_leader_client(leader);
     if (!rpc) {
-        p_wn("open_client_req_stream: rpc_client creation failed for %s",
-             srv_cfg->get_endpoint().c_str());
         return nullptr;
     }
 
