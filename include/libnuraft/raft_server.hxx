@@ -1253,6 +1253,9 @@ protected:
 
     bool reset_sm_commit_notifier_target_idx(uint64_t expected);
 
+    // nullptr if the leader is not in the committed config or the client cannot be created.
+    ptr<rpc_client> create_leader_client(int32 leader_id);
+
     ptr< cmd_result< ptr<buffer> > >
         send_msg_to_leader(ptr<req_msg>& req,
                            const req_ext_params& ext_params = req_ext_params());

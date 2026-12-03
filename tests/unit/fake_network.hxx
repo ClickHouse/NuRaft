@@ -559,10 +559,13 @@ public:
 
     bool is_abandoned() const;
 
+    void setAbandoned(bool to) { abandoned = to; }
+
 private:
     uint64_t myId;
     FakeNetwork* motherNet;
     FakeNetwork* dstNet;
+    bool abandoned;
     std::list<FakeNetwork::ReqPkg> pendingReqs;
     std::list<FakeNetwork::RespPkg> pendingResps;
 };

@@ -394,6 +394,7 @@ FakeClient::FakeClient(FakeNetwork* mother,
     : myId(fake_client_id_counter.fetch_add(1))
     , motherNet(mother)
     , dstNet(dst)
+    , abandoned(false)
 {}
 
 FakeClient::~FakeClient() {}
@@ -425,7 +426,7 @@ uint64_t FakeClient::get_id() const {
 }
 
 bool FakeClient::is_abandoned() const {
-    return false;
+    return abandoned;
 }
 
 
