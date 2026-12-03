@@ -299,7 +299,9 @@ public:
      *
      * @param srv_id ID of the server to set as a learner.
      * @param to If `true`, set the server as a learner, otherwise, clear learner flag.
-     * @return `ret->get_result_code()` will be OK on success.
+     * @return `ret->get_result_code()` is OK and `ret->get_accepted()` is `true`
+     *         on success, also when the flag already has this value (then no
+     *         entry is appended).
      */
     ptr<cmd_result<ptr<buffer>>> flip_learner_flag(int32 srv_id, bool to);
 
@@ -508,6 +510,9 @@ public:
     /**
      * Set custom context to Raft cluster config.
      * It will create a new configuration log and replicate it.
+     * On a server that is not the leader, or during a graceful leadership
+     * handoff, the call is ignored and an error is logged. The caller cannot
+     * see this, so call it on the leader.
      *
      * @param ctx Custom context.
      */
@@ -706,9 +711,13 @@ public:
      * Change on endpoint will not be accepted (should be removed and then re-added).
      * If the server is in new joiner state, it will be rejected.
      * If the server ID does not exist, it will also be rejected.
+     * It is also rejected during a graceful leadership handoff, and while
+     * a previous config change is not committed yet, except a change from
+     * `set_user_ctx`.
      *
      * @param new_config Server configuration to update.
-     * @return `true` on success, `false` if rejected.
+     * @return `true` if the change is accepted for replication
+     *         (not yet committed), `false` if rejected.
      */
     bool update_srv_config(const srv_config& new_config);
 
@@ -1275,6 +1284,10 @@ protected:
     ptr<snapshot> get_last_snapshot() const;
     void set_last_snapshot(const ptr<snapshot>& new_snapshot);
 
+    // A copy of `uncommitted_config_` if set, else of the committed config.
+    // Caller must hold `lock_`.
+    ptr<cluster_config> clone_latest_config() const;
+
     ulong store_log_entry(ptr<log_entry>& entry, ulong index = 0);
     bool should_reject_client_request_by_uncommitted_log_entries(const std::vector<ptr<log_entry>>& entries,
                                                                  uint64_t configured_max_entries,
@@ -1440,8 +1453,9 @@ protected:
     bool election_completed_;
 
     /**
-     * `true` if there is uncommitted config, which will
-     * reject the configuration change.
+     * `true` while a config change that rejects other config changes
+     * is pending. `set_user_ctx` does not set it, so `uncommitted_config_`
+     * can be set while this is `false`.
      * Protected by `lock_`.
      */
     bool config_changing_;

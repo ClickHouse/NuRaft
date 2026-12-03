@@ -1843,25 +1843,20 @@ void raft_server::handle_append_entries_resp(resp_msg& resp) {
             params->log_sync_stop_gap_ ? params->log_sync_stop_gap_ : 1;
         uint64_t matched_idx = p->get_matched_idx();
         uint64_t next_slot = log_store_->next_slot();
+        ptr<cluster_config> new_conf;
+        ptr<srv_config> joiner;
         if (matched_idx + log_sync_stop_gap >= next_slot) {
+            new_conf = clone_latest_config();
+            joiner = new_conf->get_server(p->get_id());
+        }
+        if (joiner && joiner->is_new_joiner()) {
             p_in("peer %d is no longer a new joiner, matched index: %" PRIu64 ", "
                  "next slot: %" PRIu64 ", sync stop gap: %" PRIu64
                  ", set new joiner flag to false",
                  p->get_id(), matched_idx, next_slot, log_sync_stop_gap);
 
-            // Clone the current cluster config.
-            ptr<cluster_config> cur_conf = get_config();
-            ptr<buffer> enc_conf_buf = cur_conf->serialize();
-            ptr<cluster_config> new_conf = cluster_config::deserialize(*enc_conf_buf);
             new_conf->set_log_idx(log_store_->next_slot());
-
-            // Remove new joiner flag.
-            for (auto& ss: new_conf->get_servers()) {
-                if (ss->get_id() == p->get_id()) {
-                    ss->set_new_joiner(false);
-                    break;
-                }
-            }
+            joiner->set_new_joiner(false);
 
             ptr<buffer> new_conf_buf(new_conf->serialize());
             ptr<log_entry> entry( cs_new<log_entry>( state_->get_term(),
