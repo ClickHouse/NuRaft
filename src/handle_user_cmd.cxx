@@ -125,6 +125,10 @@ ptr< cmd_result< ptr<buffer> > > raft_server::flip_learner_flag(int32 srv_id, bo
         ret->set_result_code(cmd_result_code::CONFIG_CHANGING);
         return ret;
     }
+    if (check_join_in_progress()) {
+        ret->set_result_code(cmd_result_code::SERVER_IS_JOINING);
+        return ret;
+    }
 
     ptr<cluster_config> new_conf = clone_latest_config();
     new_conf->set_log_idx(log_store_->next_slot());

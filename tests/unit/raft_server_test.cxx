@@ -3589,6 +3589,125 @@ int config_change_refused_during_handoff_test() {
     return 0;
 }
 
+// Runs once, from the next `ServerJoinFailed` callback on S1.
+static std::function<void()> on_join_failed;
+static std::atomic<int> join_failed_count(0);
+
+static cb_func::ReturnCode join_failed_cb(cb_func::Type type, cb_func::Param* param) {
+    if (type == cb_func::Type::ServerJoinFailed && param && param->myId == 1) {
+        ++join_failed_count;
+        std::function<void()> action;
+        std::swap(action, on_join_failed);
+        if (action) action();
+    }
+    return cb_default(type, param);
+}
+
+int membership_change_while_joining_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+    std::string s4_addr = "S4";
+    std::string s5_addr = "S5";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    RaftPkg s4(f_base, 4, s4_addr);
+    RaftPkg s5(f_base, 5, s5_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3, &s4, &s5};
+
+    on_join_failed = nullptr;
+    join_failed_count = 0;
+    CHK_Z( launch_servers( pkgs, nullptr, false, join_failed_cb ) );
+    CHK_Z( make_group( {&s1, &s2} ) );
+
+    raft_params param = s1.raftServer->get_current_params();
+    param.return_method_ = raft_params::async_handler;
+    s1.raftServer->update_params(param);
+    CHK_TRUE( append_one(s1, 8)->get_accepted() );
+    CHK_Z( commit_all(s1, {&s1, &s2}) );
+
+    // S3's join is accepted and its log sync is in flight.
+    ptr<raft_result> ret = s1.raftServer->add_srv(*s3.getTestMgr()->get_srv_config());
+    CHK_TRUE( ret->get_accepted() );
+    s1.fNet->execReqResp(s3_addr);
+    CHK_EQ( 1, s1.fNet->getNumPendingReqs(s3_addr) );
+    CHK_EQ( msg_type::sync_log_request,
+            s1.fNet->getFirstPendingReq(s3_addr)->get_type() );
+
+    ulong last_idx = s1.raftServer->get_last_log_idx();
+    CHK_EQ( cmd_result_code::SERVER_IS_JOINING,
+            s1.raftServer->remove_srv(s2.myId)->get_result_code() );
+    CHK_FALSE( s1.raftServer->update_srv_config(*srv_config_with_aux(s1, 2, "a2")) );
+    CHK_EQ( cmd_result_code::SERVER_IS_JOINING,
+            s1.raftServer->flip_learner_flag(2, true)->get_result_code() );
+    CHK_EQ( last_idx, s1.raftServer->get_last_log_idx() );
+
+    // Once S3 has joined, the same changes are accepted one at a time.
+    std::vector<RaftPkg*> members = {&s1, &s2, &s3};
+    CHK_Z( drain_and_commit(s1, members) );
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    CHK_Z( commit_all(s1, members) );
+    CHK_NONNULL( s1.raftServer->get_config()->get_server(3).get() );
+
+    CHK_TRUE( s1.raftServer->update_srv_config(*srv_config_with_aux(s1, 2, "a2")) );
+    CHK_Z( commit_all(s1, members) );
+    CHK_EQ( cmd_result_code::OK,
+            s1.raftServer->flip_learner_flag(2, true)->get_result_code() );
+    CHK_Z( commit_all(s1, members) );
+
+    // A join with no activity within the sync timeout is abandoned. Its
+    // `ServerJoinFailed` callback starts S5's join, which blocks the change again.
+    raft_server* leader = s1.raftServer.get();
+    ptr<srv_config> s5_conf = s5.getTestMgr()->get_srv_config();
+    on_join_failed = [leader, s5_conf]() { leader->add_srv(*s5_conf); };
+    ret = s1.raftServer->add_srv(*s4.getTestMgr()->get_srv_config());
+    CHK_TRUE( ret->get_accepted() );
+    int64_t sync_timeout_ms =
+        (int64_t)raft_server::get_raft_limits().response_limit_ *
+        s1.raftServer->get_current_params().heart_beat_interval_;
+    s1.fNet->ageServerToJoinActivity(s1.raftServer.get(), sync_timeout_ms + 1);
+    CHK_FALSE( s1.raftServer->update_srv_config(*srv_config_with_aux(s1, 2, "b2")) );
+    CHK_EQ( 1, join_failed_count.load() );
+    ptr<peer> joiner = s1.fNet->getServerToJoin(s1.raftServer.get());
+    CHK_NONNULL( joiner.get() );
+    CHK_EQ( s5.myId, joiner->get_id() );
+    joiner.reset();
+
+    // When that callback appends a config entry instead, the change is refused too.
+    ptr<srv_config> c2_conf = srv_config_with_aux(s1, 2, "c2");
+    on_join_failed = [leader, c2_conf]() { leader->update_srv_config(*c2_conf); };
+    last_idx = s1.raftServer->get_last_log_idx();
+    s1.fNet->ageServerToJoinActivity(s1.raftServer.get(), sync_timeout_ms + 1);
+    CHK_FALSE( s1.raftServer->update_srv_config(*srv_config_with_aux(s1, 2, "b2")) );
+    CHK_EQ( 2, join_failed_count.load() );
+    CHK_NULL( s1.fNet->getServerToJoin(s1.raftServer.get()).get() );
+    CHK_EQ( last_idx + 1, s1.raftServer->get_last_log_idx() );
+    CHK_Z( commit_all(s1, members) );
+    CHK_EQ( std::string("c2"),
+            s1.raftServer->get_config()->get_server(2)->get_aux() );
+
+    CHK_TRUE( s1.raftServer->update_srv_config(*srv_config_with_aux(s1, 2, "b2")) );
+    CHK_Z( commit_all(s1, members) );
+    CHK_TRUE( s1.raftServer->remove_srv(s2.myId)->get_accepted() );
+
+    print_stats(pkgs);
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+    s4.raftServer->shutdown();
+    s5.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
 int follower_reconnect_test() {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -4842,6 +4961,9 @@ int main(int argc, char** argv) {
 
     ts.doTest( "config change refused during handoff test",
                config_change_refused_during_handoff_test );
+
+    ts.doTest( "membership change while joining test",
+               membership_change_while_joining_test );
 
     ts.doTest( "follower reconnect test",
                follower_reconnect_test );

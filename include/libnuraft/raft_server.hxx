@@ -268,6 +268,7 @@ public:
     /**
      * Remove a server from the current cluster.
      * Only leader will accept this operation.
+     * It is rejected with `SERVER_IS_JOINING` while a server is joining the cluster.
      * The same as `add_srv`, this is also an asynchronous task.
      *
      * @param srv_id ID of server to remove.
@@ -295,6 +296,7 @@ public:
      * Flip learner flag of given server.
      * Learner will be excluded from the quorum.
      * Only leader will accept this operation.
+     * It is rejected with `SERVER_IS_JOINING` while a server is joining the cluster.
      * This is also an asynchronous task.
      *
      * @param srv_id ID of the server to set as a learner.
@@ -714,6 +716,7 @@ public:
      * It is also rejected during a graceful leadership handoff, and while
      * a previous config change is not committed yet, except a change from
      * `set_user_ctx`.
+     * It is also rejected while a server is joining the cluster.
      *
      * @param new_config Server configuration to update.
      * @return `true` if the change is accepted for replication
@@ -1223,6 +1226,9 @@ protected:
     void become_leader();
     void become_follower();
     void check_srv_to_leave_timeout();
+    // `true` while a join is active. An inactive join is abandoned, and `true` is
+    // returned if its callback starts a join or a config change. Caller holds `lock_`.
+    bool check_join_in_progress();
     void enable_hb_for_peer(peer& p);
     void stop_election_timer();
     void handle_hb_timeout(int32 srv_id);

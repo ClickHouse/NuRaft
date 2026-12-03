@@ -2189,6 +2189,11 @@ bool raft_server::update_srv_config(const srv_config& new_config) {
         return false;
     }
 
+    if (check_join_in_progress()) {
+        p_wn("cannot update server config: a server is joining");
+        return false;
+    }
+
     ptr<cluster_config> cloned_config = clone_latest_config();
 
     // Create a log for new configuration, it should be replicated.

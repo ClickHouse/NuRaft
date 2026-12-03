@@ -82,37 +82,9 @@ ptr<resp_msg> raft_server::handle_add_srv_req(req_msg& req) {
         return resp;
     }
 
-    if (srv_to_join_) {
-        // Adding server is already in progress.
-
-        // Check the last active time of that server.
-        ulong last_active_ms = srv_to_join_->get_active_timer_us() / 1000;
-        p_wn("previous adding server (%d) is in progress, "
-             "last activity: %" PRIu64 " ms ago",
-             srv_to_join_->get_id(),
-             last_active_ms);
-
-        // NOTE:
-        //   If snapshot transmission was in progress, we will follow the
-        //   snapshot timeout. Otherwise, we will follow the response timeout.
-        ulong sync_timeout = (ulong)raft_limits_.response_limit_ *
-                             ctx_->get_params()->heart_beat_interval_;
-        if (srv_to_join_->get_snapshot_sync_ctx()) {
-            sync_timeout = (ulong)get_snapshot_sync_ctx_timeout();
-        }
-
-        if (last_active_ms <= sync_timeout) {
-            resp->set_result_code(cmd_result_code::SERVER_IS_JOINING);
-            return resp;
-        }
-        // Otherwise: activity timeout, reset the server.
-        p_wn("activity timeout (last activity %" PRIu64 " ms ago), start over",
-             last_active_ms);
-
-        cb_func::Param param(id_, leader_, srv_to_join_->get_id());
-        invoke_callback(cb_func::ServerJoinFailed, &param);
-
-        reset_srv_to_join();
+    if (check_join_in_progress()) {
+        resp->set_result_code(cmd_result_code::SERVER_IS_JOINING);
+        return resp;
     }
 
     conf_to_add_ = std::move(srv_conf);
@@ -130,6 +102,41 @@ ptr<resp_msg> raft_server::handle_add_srv_req(req_msg& req) {
     invite_srv_to_join_cluster();
     resp->accept(log_store_->next_slot());
     return resp;
+}
+
+bool raft_server::check_join_in_progress() {
+    if (!srv_to_join_) return false;
+
+    // Check the last active time of that server.
+    ulong last_active_ms = srv_to_join_->get_active_timer_us() / 1000;
+    p_wn("previous adding server (%d) is in progress, "
+         "last activity: %" PRIu64 " ms ago",
+         srv_to_join_->get_id(),
+         last_active_ms);
+
+    // NOTE:
+    //   If snapshot transmission was in progress, we will follow the
+    //   snapshot timeout. Otherwise, we will follow the response timeout.
+    ulong sync_timeout = (ulong)raft_limits_.response_limit_ *
+                         ctx_->get_params()->heart_beat_interval_;
+    if (srv_to_join_->get_snapshot_sync_ctx()) {
+        sync_timeout = (ulong)get_snapshot_sync_ctx_timeout();
+    }
+
+    if (last_active_ms <= sync_timeout) return true;
+
+    // Otherwise: activity timeout, reset the server.
+    p_wn("activity timeout (last activity %" PRIu64 " ms ago), start over",
+         last_active_ms);
+
+    int32 joiner_id = srv_to_join_->get_id();
+    reset_srv_to_join();
+
+    cb_func::Param param(id_, leader_, joiner_id);
+    invoke_callback(cb_func::ServerJoinFailed, &param);
+
+    // The callback may have started another join or config change.
+    return srv_to_join_ || config_changing_;
 }
 
 void raft_server::invite_srv_to_join_cluster() {
@@ -552,6 +559,11 @@ ptr<resp_msg> raft_server::handle_rm_srv_req(req_msg& req) {
         // the previous config has not committed yet
         p_wn("previous config has not committed yet");
         resp->set_result_code(cmd_result_code::CONFIG_CHANGING);
+        return resp;
+    }
+
+    if (check_join_in_progress()) {
+        resp->set_result_code(cmd_result_code::SERVER_IS_JOINING);
         return resp;
     }
 
