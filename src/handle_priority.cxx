@@ -121,19 +121,11 @@ bool raft_server::set_priority_v2(const int srv_id,
             }
         }
 
-        // Create a log for new configuration, it should be replicated.
-        cloned_config->set_log_idx(log_store_->next_slot());
-        ptr<buffer> new_conf_buf(cloned_config->serialize());
-        ptr<log_entry> entry( cs_new<log_entry>
-                              ( state_->get_term(),
-                                new_conf_buf,
-                                log_val_type::conf,
-                                timer_helper::get_timeofday_us() ) );
-
         config_changing_ = true;
         uncommitted_config_ = cloned_config;
 
-        store_log_entry(entry);
+        // Create a log for new configuration, it should be replicated.
+        store_config_entry(cloned_config);
         request_append_entries();
 
         return true;
@@ -200,19 +192,11 @@ raft_server::set_priority(const int srv_id,
         }
     }
 
-    // Create a log for new configuration, it should be replicated.
-    cloned_config->set_log_idx(log_store_->next_slot());
-    ptr<buffer> new_conf_buf(cloned_config->serialize());
-    ptr<log_entry> entry( cs_new<log_entry>
-                          ( state_->get_term(),
-                            new_conf_buf,
-                            log_val_type::conf,
-                            timer_helper::get_timeofday_us() ) );
-
     config_changing_ = true;
     uncommitted_config_ = cloned_config;
 
-    store_log_entry(entry);
+    // Create a log for new configuration, it should be replicated.
+    store_config_entry(cloned_config);
     request_append_entries();
     return PrioritySetResult::SET;
 }
@@ -386,19 +370,11 @@ ptr<resp_msg> raft_server::handle_priority_change_req_v2(req_msg& req) {
         }
     }
 
-    // Create a log for new configuration, it should be replicated.
-    cloned_config->set_log_idx(log_store_->next_slot());
-    ptr<buffer> new_conf_buf(cloned_config->serialize());
-    ptr<log_entry> entry( cs_new<log_entry>
-                          ( state_->get_term(),
-                            new_conf_buf,
-                            log_val_type::conf,
-                            timer_helper::get_timeofday_us() ) );
-
     config_changing_ = true;
     uncommitted_config_ = cloned_config;
 
-    store_log_entry(entry);
+    // Create a log for new configuration, it should be replicated.
+    store_config_entry(cloned_config);
     request_append_entries();
 
     return resp;

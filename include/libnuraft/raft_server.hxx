@@ -1289,6 +1289,8 @@ protected:
     ptr<cluster_config> clone_latest_config() const;
 
     ulong store_log_entry(ptr<log_entry>& entry, ulong index = 0);
+    // Stores `conf` at the next slot under `cli_lock_`; its old log index becomes its previous one.
+    ulong store_config_entry(ptr<cluster_config>& conf);
     bool should_reject_client_request_by_uncommitted_log_entries(const std::vector<ptr<log_entry>>& entries,
                                                                  uint64_t configured_max_entries,
                                                                  uint64_t& current_entries,

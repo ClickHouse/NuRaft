@@ -54,6 +54,11 @@ struct raft_params {
         /**
          * `append_entries()` and background worker threads will
          * use separate mutexes.
+         *
+         * The callbacks and the state machine and log store calls that
+         * `append_entries()` makes on the leader run under its mutex. They
+         * must not call a function that takes the mutex of the background
+         * threads, such as a config change, or they may deadlock.
          */
         dual_mutex = 0x1,
 

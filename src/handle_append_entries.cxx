@@ -1843,15 +1843,9 @@ void raft_server::handle_append_entries_resp(resp_msg& resp) {
                  ", set new joiner flag to false",
                  p->get_id(), matched_idx, next_slot, log_sync_stop_gap);
 
-            new_conf->set_log_idx(log_store_->next_slot());
             joiner->set_new_joiner(false);
 
-            ptr<buffer> new_conf_buf(new_conf->serialize());
-            ptr<log_entry> entry( cs_new<log_entry>( state_->get_term(),
-                                                     new_conf_buf,
-                                                     log_val_type::conf,
-                                                     timer_helper::get_timeofday_us() ) );
-            store_log_entry(entry);
+            store_config_entry(new_conf);
             config_changing_ = true;
             uncommitted_config_ = new_conf;
             request_append_entries();
