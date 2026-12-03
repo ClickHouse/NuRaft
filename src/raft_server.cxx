@@ -1773,6 +1773,27 @@ void raft_server::become_follower() {
                  sync_ctx->is_async_snapshot_transfer_started() ) {
                 clear_snapshot_sync_ctx(*it->second);
             }
+
+            // A leave request belongs to the leadership that sent it.
+            it->second->reset_leave_flag();
+            it->second->reset_hb_cnt_since_leave();
+            ptr<req_msg> rsv_msg = it->second->get_rsv_msg();
+            if ( rsv_msg &&
+                 rsv_msg->get_type() == msg_type::leave_cluster_request ) {
+                it->second->set_rsv_msg(nullptr, nullptr);
+            }
+        }
+
+        if (srv_to_leave_) {
+            if (get_config()->get_server(srv_to_leave_->get_id())) {
+                p_in("server %d is still a member, clearing srv_to_leave_",
+                     srv_to_leave_->get_id());
+                srv_to_leave_.reset();
+                srv_to_leave_target_idx_ = 0;
+            } else {
+                remove_peer_from_peers(srv_to_leave_);
+                reset_srv_to_leave();
+            }
         }
 
         if (srv_to_join_)
@@ -2017,6 +2038,13 @@ void raft_server::handle_ext_resp_err(rpc_exception& err) {
 void raft_server::on_retryable_req_err(ptr<peer>& p, ptr<req_msg>& req) {
     p_db( "retry the request %s for %d",
           msg_type_to_string(req->get_type()).c_str(), p->get_id() );
+    // Same as in `handle_leave_cluster_resp`.
+    if ( req->get_type() == msg_type::leave_cluster_request &&
+         !p->is_leave_flag_set() ) {
+        p_in("no leave request of this leadership to server %d, "
+             "do not retry it", p->get_id());
+        return;
+    }
     if (p->make_busy()) {
         p->send_req(p, req, ex_resp_handler_);
     } else {

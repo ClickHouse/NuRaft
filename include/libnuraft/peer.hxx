@@ -321,9 +321,11 @@ public:
     bool is_stepping_down() const   { return stepping_down_.load(); }
 
     void set_leave_flag()           { leave_requested_= true; }
+    void reset_leave_flag()         { leave_requested_ = false; }
     bool is_leave_flag_set() const  { return leave_requested_.load(); }
 
     void inc_hb_cnt_since_leave()           { hb_cnt_since_leave_.fetch_add(1); }
+    void reset_hb_cnt_since_leave()         { hb_cnt_since_leave_ = 0; }
     int32 get_hb_cnt_since_leave() const    { return hb_cnt_since_leave_; }
 
     void schedule_reconnection() {

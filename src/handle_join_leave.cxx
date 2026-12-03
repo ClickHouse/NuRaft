@@ -557,9 +557,12 @@ ptr<resp_msg> raft_server::handle_leave_cluster_req(req_msg& req) {
 }
 
 void raft_server::handle_leave_cluster_resp(resp_msg& resp) {
-    if (role_ != srv_role::leader) {
-        p_wn("not a leader any more, ignore leave cluster response from peer %d",
-             resp.get_src());
+    // `become_follower` clears the leave flag, so only the leadership
+    // that sent the leave request acts on its result.
+    peer_itor pit = peers_.find(resp.get_src());
+    if (pit == peers_.end() || !pit->second->is_leave_flag_set()) {
+        p_wn("no leave request of this leadership to server %d, "
+             "ignore its leave response", resp.get_src());
         return;
     }
 
@@ -634,9 +637,10 @@ void raft_server::rm_srv_from_cluster(int32 srv_id) {
 
 void raft_server::handle_join_leave_rpc_err(msg_type t_msg, ptr<peer> p) {
     if (t_msg == msg_type::leave_cluster_request) {
-        if (role_ != srv_role::leader) {
-            p_wn("not a leader any more, ignore rpc failure for removing server (%d)",
-                 p->get_id());
+        // Same as in `handle_leave_cluster_resp`.
+        if (!p->is_leave_flag_set()) {
+            p_wn("no leave request of this leadership to server %d, "
+                 "do not remove it", p->get_id());
             return;
         }
 

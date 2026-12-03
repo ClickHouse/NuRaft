@@ -788,6 +788,246 @@ int deposed_leader_ignores_leave_rpc_error_test(bool heartbeat_error) {
     return 0;
 }
 
+// S1 resigns after storing the entry that removes S3.
+int deposed_leader_ends_its_removal_test(bool removal_committed) {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    uint64_t b = 0;
+    CHK_Z( start_group_for_leave_test(pkgs, b) );
+
+    CHK_TRUE( s1.raftServer->remove_srv(3)->get_accepted() );
+    CHK_TRUE( s1.fNet->delieverReqTo(s3.myEndpoint) );
+    CHK_TRUE( s1.fNet->handleRespFrom(s3.myEndpoint) );
+    CHK_EQ( b + 1, s1.raftServer->get_last_log_idx() );
+    ptr<peer> p3 = s1.fNet->getPeer(s1.raftServer.get(), 3);
+    CHK_NONNULL( p3.get() );
+    CHK_TRUE( p3 == s1.fNet->getSrvToLeave(s1.raftServer.get()) );
+
+    if (removal_committed) {
+        // S2 accepts the entry. S1 keeps S3 until S3 learns the commit.
+        CHK_TRUE( s1.fNet->execReqResp(s2.myEndpoint) );
+        CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+        CHK_EQ( b + 1, s1.raftServer->get_committed_log_idx() );
+        CHK_NULL( s1.raftServer->get_config()->get_server(3).get() );
+        CHK_TRUE( p3 == s1.fNet->getPeer(s1.raftServer.get(), 3) );
+    }
+
+    s1.raftServer->yield_leadership(true);
+    CHK_FALSE( s1.raftServer->is_leader() );
+    CHK_NULL( s1.fNet->getSrvToLeave(s1.raftServer.get()).get() );
+    if (removal_committed) {
+        CHK_NULL( s1.fNet->getPeer(s1.raftServer.get(), 3).get() );
+        CHK_EQ( 2, s1.fNet->getNumVotingMembers(s1.raftServer.get()) );
+    } else {
+        CHK_TRUE( p3 == s1.fNet->getPeer(s1.raftServer.get(), 3) );
+        CHK_EQ( 3, s1.fNet->getNumVotingMembers(s1.raftServer.get()) );
+    }
+
+    print_stats(pkgs);
+
+    fail_pending_requests(pkgs);
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+// S1 asks S3 to leave, resigns, S2 leads term 2, and S1 is elected in term 3.
+int reelected_leader_ignores_old_leave_test(bool reserved) {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    uint64_t b = 0;
+    CHK_Z( start_group_for_leave_test(pkgs, b) );
+    int32 leave_limit = raft_server::get_raft_limits().leave_limit_;
+
+    if (reserved) {
+        // The leave request waits behind this heartbeat.
+        s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    }
+    CHK_TRUE( s1.raftServer->remove_srv(3)->get_accepted() );
+    ptr<peer> p3 = s1.fNet->getPeer(s1.raftServer.get(), 3);
+    CHK_NONNULL( p3.get() );
+    CHK_TRUE( p3->is_leave_flag_set() );
+    CHK_EQ( reserved, (bool)p3->get_rsv_msg() );
+
+    // S3 does not answer: the heartbeats since the leave request add up.
+    for (int32 ii = 0; ii < leave_limit - 1; ++ii) {
+        s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    }
+    CHK_EQ( leave_limit - 1, p3->get_hb_cnt_since_leave() );
+    CHK_EQ( b, s1.raftServer->get_last_log_idx() );
+
+    CHK_Z( elect_s2_without_s3(s1, s2, s3, b, true) );
+    // Committing a config marks the leader alive on S2: finish it before S2 resigns.
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    s1.fNet->makeReqFailAll(s2.myEndpoint);
+    s1.fNet->makeReqFailAll(s3.myEndpoint);
+    CHK_FALSE( p3->is_leave_flag_set() );
+    CHK_EQ( 0, p3->get_hb_cnt_since_leave() );
+    CHK_FALSE( (bool)p3->get_rsv_msg() );
+
+    uint64_t t2 = s2.raftServer->get_term();
+    s2.raftServer->yield_leadership(true);
+    CHK_FALSE( s2.raftServer->is_leader() );
+    s1.fTimer->invoke( timer_task_type::election_timer );
+    // Pre-vote, then vote, to S2.
+    for (size_t ii = 0; ii < 5 && !s1.raftServer->is_leader(); ++ii) {
+        s1.fNet->makeReqFailAll(s3.myEndpoint);
+        s1.fNet->execReqResp(s2.myEndpoint);
+    }
+    CHK_TRUE( s1.raftServer->is_leader() );
+    CHK_GT( s1.raftServer->get_term(), t2 );
+    CHK_EQ( b + 2, s1.raftServer->get_last_log_idx() );
+
+    // No leave request reaches S3 in this term.
+    if (!s1.fNet->getNumPendingReqs(s3.myEndpoint)) {
+        s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    }
+    ptr<req_msg> first = s1.fNet->getFirstPendingReq(s3.myEndpoint);
+    CHK_NONNULL( first.get() );
+    CHK_EQ( (int)msg_type::append_entries_request, (int)first->get_type() );
+
+    // Nor do the heartbeats of this term remove S3.
+    for (int32 ii = 0; ii < 2 * leave_limit; ++ii) {
+        s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+        s1.fNet->execReqResp();
+    }
+    CHK_TRUE( s1.raftServer->is_leader() );
+    CHK_EQ( b + 2, s1.raftServer->get_last_log_idx() );
+    CHK_NONNULL( s1.raftServer->get_config()->get_server(3).get() );
+    CHK_TRUE( p3 == s1.fNet->getPeer(s1.raftServer.get(), 3) );
+    CHK_EQ( 3, s1.fNet->getNumVotingMembers(s1.raftServer.get()) );
+
+    // This leadership can remove S3, and counts its heartbeats from zero.
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    CHK_TRUE( s1.raftServer->remove_srv(3)->get_accepted() );
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    CHK_EQ( 1, p3->get_hb_cnt_since_leave() );
+    CHK_EQ( b + 2, s1.raftServer->get_last_log_idx() );
+
+    print_stats(pkgs);
+
+    fail_pending_requests(pkgs);
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+// S1's leave request to S3 fails, and its retry is due after S1 resigns.
+int deposed_leader_drops_leave_retry_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    uint64_t b = 0;
+    CHK_Z( start_group_for_leave_test(pkgs, b) );
+
+    // A failed leave request is retried while the heartbeat interval of
+    // its peer is below `max_hb_interval()`, as with the default settings.
+    raft_params param = s1.raftServer->get_current_params();
+    param.election_timeout_lower_bound_ = 4 * param.heart_beat_interval_;
+    param.election_timeout_upper_bound_ = 5 * param.heart_beat_interval_;
+    s1.raftServer->update_params(param);
+    CHK_GT( param.max_hb_interval(), param.heart_beat_interval_ );
+
+    size_t num_tasks = s1.fTimer->getNumPendingTasks(0);
+    CHK_TRUE( s1.raftServer->remove_srv(3)->get_accepted() );
+    CHK_TRUE( s1.fNet->makeReqFail(s3.myEndpoint) );
+    CHK_EQ( num_tasks + 1, s1.fTimer->getNumPendingTasks(0) );
+    CHK_EQ( b, s1.raftServer->get_last_log_idx() );
+
+    CHK_Z( elect_s2_without_s3(s1, s2, s3, b, true) );
+    CHK_EQ( 0, s1.fNet->getNumPendingReqs(s3.myEndpoint) );
+
+    // A new connection to S3, as the next pre-vote of S1 makes.
+    CHK_TRUE( s1.fNet->forceRecreatePeerRpc(s1.raftServer.get(), 3) );
+    s1.fTimer->invoke( 0 );
+    CHK_EQ( num_tasks, s1.fTimer->getNumPendingTasks(0) );
+    CHK_EQ( 0, s1.fNet->getNumPendingReqs(s3.myEndpoint) );
+
+    print_stats(pkgs);
+
+    fail_pending_requests(pkgs);
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+// S1 asks S2 to leave, resigns, and S2 wins term 2 with S1's vote.
+int two_node_deposed_leader_ignores_leave_rpc_error_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2};
+
+    uint64_t b = 0;
+    CHK_Z( start_group_for_leave_test(pkgs, b) );
+
+    CHK_TRUE( s1.raftServer->remove_srv(2)->get_accepted() );
+    ptr<req_msg> leave_req = s1.fNet->getFirstPendingReq(s2.myEndpoint);
+    CHK_NONNULL( leave_req.get() );
+    CHK_EQ( (int)msg_type::leave_cluster_request, (int)leave_req->get_type() );
+
+    uint64_t t1 = s1.raftServer->get_term();
+    s1.raftServer->yield_leadership(true);
+    CHK_FALSE( s1.raftServer->is_leader() );
+    s2.fTimer->invoke( timer_task_type::election_timer );
+    for (size_t ii = 0; ii < 5 && !s2.raftServer->is_leader(); ++ii) {
+        s2.fNet->execReqResp(s1.myEndpoint);
+    }
+    CHK_TRUE( s2.raftServer->is_leader() );
+    CHK_GT( s2.raftServer->get_term(), t1 );
+    CHK_EQ( s2.raftServer->get_term(), s1.raftServer->get_term() );
+    CHK_EQ( b, s1.raftServer->get_last_log_idx() );
+
+    CHK_TRUE( s1.fNet->makeReqFail(s2.myEndpoint) );
+    CHK_NONNULL( s1.fNet->getPeer(s1.raftServer.get(), 2).get() );
+    CHK_EQ( b, s1.raftServer->get_last_log_idx() );
+
+    // S1 needs S2's vote.
+    s1.fTimer->invoke( timer_task_type::election_timer );
+    CHK_FALSE( s1.raftServer->is_leader() );
+
+    print_stats(pkgs);
+
+    fail_pending_requests(pkgs);
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
 int remove_server_on_pending_configs_test() {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -867,6 +1107,20 @@ int main(int argc, char** argv) {
     ts.doTest( "deposed leader ignores leave rpc error test",
                deposed_leader_ignores_leave_rpc_error_test,
                TestRange<bool>({false, true}) );
+
+    ts.doTest( "deposed leader ends its removal test",
+               deposed_leader_ends_its_removal_test,
+               TestRange<bool>({false, true}) );
+
+    ts.doTest( "reelected leader ignores old leave test",
+               reelected_leader_ignores_old_leave_test,
+               TestRange<bool>({false, true}) );
+
+    ts.doTest( "deposed leader drops leave retry test",
+               deposed_leader_drops_leave_retry_test );
+
+    ts.doTest( "two node deposed leader ignores leave rpc error test",
+               two_node_deposed_leader_ignores_leave_rpc_error_test );
 
     ts.doTest( "remove server on pending configs test",
                remove_server_on_pending_configs_test );
