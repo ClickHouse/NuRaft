@@ -1102,7 +1102,8 @@ void raft_server::handle_peer_resp(ptr<resp_msg>& resp, ptr<rpc_exception>& err)
         if (update_term_succ) return;
     }
 
-    // ignore the response that with lower term for safety
+    // A higher term steps this server down above. A response of an earlier
+    // term is passed on, and each handler decides whether it may act on it.
     switch (resp->get_type())
     {
     case msg_type::pre_vote_response:

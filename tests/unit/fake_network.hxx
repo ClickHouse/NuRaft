@@ -98,6 +98,8 @@ public:
 
     ptr<req_msg> getFirstPendingReq(const std::string& endpoint);
 
+    ptr<resp_msg> getFirstPendingResp(const std::string& endpoint);
+
     void goesOffline() { online = false; }
 
     void goesOnline() { online =  true; }

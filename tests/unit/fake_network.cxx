@@ -370,6 +370,12 @@ ptr<req_msg> FakeNetwork::getFirstPendingReq(const std::string& endpoint) {
     return conn->pendingReqs.begin()->req;
 }
 
+ptr<resp_msg> FakeNetwork::getFirstPendingResp(const std::string& endpoint) {
+    ptr<FakeClient> conn = findClient(endpoint);
+    if (!conn || conn->pendingResps.empty()) return nullptr;
+    return conn->pendingResps.begin()->resp;
+}
+
 void FakeNetwork::stop() {
     handler = nullptr;
 }
