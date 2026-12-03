@@ -350,6 +350,18 @@ ptr<resp_msg> raft_server::handle_install_snapshot_req(req_msg& req, std::unique
     if (req.get_term() == state_->get_term() && !state_->is_catching_up()) {
         if (role_ == srv_role::candidate) {
             become_follower();
+            // The pre-vote has ended: reset it and drop its answers still in flight.
+            // Every peer: a client is freed before the server handles its answer.
+            pre_vote_.reset(state_->get_term());
+            ptr<cluster_config> c_config = get_config();
+            for (auto& entry: peers_) {
+                ptr<peer> pp = entry.second;
+                if (!is_regular_member(pp)) continue;
+                ptr<srv_config> s_config = c_config->get_server(pp->get_id());
+                if (!s_config) continue;
+                p_in("reset RPC client for peer %d, as the pre-vote has ended", pp->get_id());
+                pp->recreate_rpc(s_config, *ctx_, true);
+            }
 
         } else if (role_ == srv_role::leader) {
             // LCOV_EXCL_START
