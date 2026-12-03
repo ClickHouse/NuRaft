@@ -596,6 +596,190 @@ int remove_server_on_pending_configs_test() {
     return 0;
 }
 
+static bool got_removed_from_cluster(int srv_id) {
+    for (int removed_id: removed_servers) {
+        if (removed_id == srv_id) return true;
+    }
+    return false;
+}
+
+int leaving_server_rejects_removal_commit_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    // S3 declines the first request whose commit index reaches `reject_from`.
+    std::atomic<ulong> reject_from(std::numeric_limits<ulong>::max());
+    std::atomic<bool> rejected(false);
+    auto cb = [&](cb_func::Type type, cb_func::Param* param) -> cb_func::ReturnCode {
+        if ( type == cb_func::Type::GotAppendEntryReqFromLeader &&
+             param->myId == 3 ) {
+            req_msg* req = (req_msg*)param->ctx;
+            bool exp = false;
+            if ( req->get_commit_idx() >= reject_from &&
+                 rejected.compare_exchange_strong(exp, true) ) {
+                return cb_func::ReturnCode::ReturnNull;
+            }
+        }
+        return cb_default(type, param);
+    };
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    removed_servers.clear();
+    CHK_Z( launch_servers( pkgs, nullptr, false, cb ) );
+    CHK_Z( make_group( pkgs ) );
+
+    // The config that removes S3 goes to this index.
+    ulong target_idx = s1.getTestMgr()->get_inmem_log_store()->next_slot();
+    reject_from = target_idx;
+    s1.raftServer->remove_srv(3);
+
+    // Leave req/resp, then the config goes to S2 and S3.
+    s1.fNet->execReqResp();
+    // S2 accepts it and S1 commits it, while the request to S3 is pending.
+    s1.fNet->execReqResp(s2_addr);
+    CHK_Z( wait_for_sm_exec({&s1}, COMMIT_TIMEOUT_SEC) );
+
+    // S3 accepts the config without its commit, then S1 sends the commit.
+    s1.fNet->execReqResp(s3_addr);
+    CHK_GT( target_idx, s3.raftServer->get_target_committed_log_idx() );
+
+    // S3 declines the request with the commit, its response is past the config.
+    s1.fNet->execReqResp(s3_addr);
+    CHK_TRUE( rejected );
+    bool kept_after_reject =
+        s1.fNet->getSrvToLeave(s1.raftServer.get()) != nullptr;
+
+    // The next heartbeat delivers the commit to S3.
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    s1.fNet->execReqResp(s3_addr);
+    s1.fNet->execReqResp(s2_addr);
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+
+    // S3 has applied the config that removes it.
+    std::vector< ptr<srv_config> > s3_configs;
+    s3.raftServer->get_srv_config_all(s3_configs);
+    CHK_EQ( 2, s3_configs.size() );
+    CHK_TRUE( got_removed_from_cluster(s3.myId) );
+    CHK_TRUE( kept_after_reject );
+    CHK_NULL( s1.fNet->getSrvToLeave(s1.raftServer.get()).get() );
+    CHK_NULL( s1.fNet->getPeer(s1.raftServer.get(), 3).get() );
+    for (RaftPkg* pkg: {&s1, &s2}) {
+        std::vector< ptr<srv_config> > configs;
+        pkg->raftServer->get_srv_config_all(configs);
+        TestSuite::setInfo("id = %d", pkg->myId);
+        CHK_EQ(2, configs.size());
+    }
+
+    print_stats(pkgs);
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+static int drain_peer(RaftPkg& leader, const std::string& ep, size_t max_steps) {
+    for (size_t steps = 0; steps < max_steps; ++steps) {
+        bool delivered = leader.fNet->delieverReqTo(ep);
+        bool handled = leader.fNet->handleRespFrom(ep);
+        if (!delivered && !handled) return (int)steps;
+    }
+    return -1;
+}
+
+int leaving_server_early_ack_in_stream_mode_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    removed_servers.clear();
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    for (RaftPkg* pp: pkgs) {
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        if (pp->myId == 1) {
+            param.max_log_gap_in_stream_ = 3;
+        }
+        pp->raftServer->update_params(param);
+    }
+
+    // S3 is replicated in stream mode.
+    std::string test_msg = "test";
+    ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
+    msg->put(test_msg);
+    s1.raftServer->append_entries( {msg} );
+    CHK_GT( drain_peer(s1, s2_addr, 100), -1 );
+    CHK_GT( drain_peer(s1, s3_addr, 100), -1 );
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    CHK_GT( s1.fNet->getPeer(s1.raftServer.get(), 3)->get_last_streamed_log_idx(),
+            0 );
+    CHK_FALSE( s1.fNet->isPeerBusy(s1.raftServer.get(), 3) );
+
+    // The config that removes S3 goes to this index.
+    ulong target_idx = s1.getTestMgr()->get_inmem_log_store()->next_slot();
+    s1.raftServer->remove_srv(3);
+
+    // Leave req/resp, then the config goes to S2 and S3.
+    s1.fNet->execReqResp(s3_addr);
+    // S2 accepts it, S1 commits it and streams the commit to S3.
+    s1.fNet->execReqResp(s2_addr);
+    CHK_Z( wait_for_sm_exec({&s1}, COMMIT_TIMEOUT_SEC) );
+
+    // Two requests to S3 are in flight, the first one without the commit.
+    CHK_EQ( 2, s1.fNet->getNumPendingReqs(s3_addr) );
+    CHK_GT( target_idx, s1.fNet->getFirstPendingReq(s3_addr)->get_commit_idx() );
+
+    // S3 acknowledges the first one: it does not have the commit yet.
+    s1.fNet->delieverReqTo(s3_addr);
+    s1.fNet->handleRespFrom(s3_addr);
+    CHK_GT( target_idx, s3.raftServer->get_target_committed_log_idx() );
+    CHK_NONNULL( s1.fNet->getSrvToLeave(s1.raftServer.get()).get() );
+    CHK_NONNULL( s1.fNet->getPeer(s1.raftServer.get(), 3).get() );
+
+    // S3 acknowledges the commit.
+    s1.fNet->execReqResp(s3_addr);
+    CHK_GT( drain_peer(s1, s2_addr, 100), -1 );
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+
+    CHK_NULL( s1.fNet->getSrvToLeave(s1.raftServer.get()).get() );
+    CHK_NULL( s1.fNet->getPeer(s1.raftServer.get(), 3).get() );
+    std::vector< ptr<srv_config> > s3_configs;
+    s3.raftServer->get_srv_config_all(s3_configs);
+    CHK_EQ( 2, s3_configs.size() );
+    CHK_TRUE( got_removed_from_cluster(s3.myId) );
+
+    print_stats(pkgs);
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
 static int wait_for_join(RaftPkg& s1,
                          RaftPkg& s2,
                          const std::vector<RaftPkg*>& pkgs)
@@ -932,6 +1116,12 @@ int main(int argc, char** argv) {
 
     ts.doTest( "remove server on pending configs test",
                remove_server_on_pending_configs_test );
+
+    ts.doTest( "leaving server rejects removal commit test",
+               leaving_server_rejects_removal_commit_test );
+
+    ts.doTest( "leaving server early ack in stream mode test",
+               leaving_server_early_ack_in_stream_mode_test );
 
     ts.doTest( "retry join after rpc error test",
                retry_join_after_rpc_error_test,
