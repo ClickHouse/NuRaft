@@ -438,11 +438,18 @@ FakeTimer::FakeTimer(const std::string& endpoint,
     {}
 
 void FakeTimer::schedule(ptr<delayed_task>& task, int32 milliseconds) {
-    std::lock_guard<std::mutex> l(tasksLock);
-    _log_info( myLog, " --- schedule timer for %s %d %p ---",
-               myEndpoint.c_str(), task->get_type(), task.get() );
-    task->reset();
-    tasks.push_back(task);
+    {   std::lock_guard<std::mutex> l(tasksLock);
+        _log_info( myLog, " --- schedule timer for %s %d %p ---",
+                   myEndpoint.c_str(), task->get_type(), task.get() );
+        task->reset();
+        lastScheduleDelay = milliseconds;
+        if (task->get_type() != invokeOnScheduleType) {
+            tasks.push_back(task);
+            return;
+        }
+        invokeOnScheduleType = -1;
+    }
+    task->execute();
 }
 
 void FakeTimer::cancel(ptr<delayed_task>& task) {
