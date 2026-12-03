@@ -1067,14 +1067,17 @@ int deposed_leader_ignores_append_entries_response_test() {
     s1.raftServer->yield_leadership(true);
     CHK_FALSE( s1.raftServer->is_leader() );
     CHK_EQ( t3, s1.raftServer->get_term() );
+    uint64_t matched_before = s1.fNet->getPeerMatchedIdx(s1.raftServer.get(), 2);
     CHK_TRUE( s1.fNet->handleRespFrom(s2.myEndpoint) );
 
     TestSuite::Msg mm;
     mm << "S1 term " << s1.raftServer->get_term()
-       << ", matched S2 "
+       << ", matched S2 " << matched_before << " -> "
        << s1.fNet->getPeerMatchedIdx(s1.raftServer.get(), 2)
        << ", S1 commit " << s1.raftServer->get_target_committed_log_idx()
        << std::endl;
+    // A follower takes no replication credit.
+    CHK_EQ( matched_before, s1.fNet->getPeerMatchedIdx(s1.raftServer.get(), 2) );
     // `b + 1` onwards are of T1, and S3 can still overwrite them with S2's vote.
     CHK_EQ( b, s1.raftServer->get_target_committed_log_idx() );
     TestSuite::sleep_ms(500);
@@ -1165,6 +1168,15 @@ int leader_ignores_append_entries_response_of_earlier_term_test() {
     CHK_EQ( ta, s1.raftServer->get_last_log_term() );
     CHK_EQ( b + 2, s3.raftServer->get_target_committed_log_idx() );
     CHK_EQ( 1, s1.fNet->getNumPendingResps(s2_addr) );
+
+    // `yield_leadership` reads the config without `lock_`, so let S3's commit
+    // thread apply its config first.
+    for ( size_t ii = 0;
+          ii < 300 && s3.raftServer->get_committed_log_idx() < b + 2;
+          ++ii ) {
+        TestSuite::sleep_ms(10);
+    }
+    CHK_EQ( b + 2, s3.raftServer->get_committed_log_idx() );
 
     // S1's takeover vote must reach S3 on a free, live client.
     s1.fNet->makeReqFailAll(s3_addr);
@@ -1374,6 +1386,122 @@ int log_append_completion_after_step_down_test() {
     return 0;
 }
 
+int deferred_follower_response_after_becoming_leader_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+    const std::string& s1_addr = s1.myEndpoint;
+    const std::string& s2_addr = s2.myEndpoint;
+    const std::string& s3_addr = s3.myEndpoint;
+
+    raft_params custom_params;
+    custom_params.election_timeout_lower_bound_ = 0;
+    custom_params.election_timeout_upper_bound_ = 1000;
+    custom_params.heart_beat_interval_ = 500;
+    custom_params.snapshot_distance_ = 100;
+    CHK_Z( launch_servers( pkgs, &custom_params ) );
+    CHK_Z( make_group( pkgs ) );
+
+    for (auto& entry: pkgs) {
+        RaftPkg* pp = entry;
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        pp->raftServer->update_params(param);
+    }
+
+    auto append_msg = [](RaftPkg& pkg, const std::string& str) {
+        ptr<buffer> msg = buffer::alloc(str.size() + 1);
+        msg->put(str);
+        pkg.raftServer->append_entries( {msg} );
+    };
+    for (size_t ii = 0; ii < 5; ++ii) {
+        append_msg(s1, "base" + std::to_string(ii));
+    }
+    uint64_t b = s1.raftServer->get_last_log_idx();
+    for (size_t ii = 0; ii < 5; ++ii) {
+        s1.fNet->execReqResp();
+        CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+        if ( s2.raftServer->get_committed_log_idx() == b &&
+             s3.raftServer->get_committed_log_idx() == b ) break;
+    }
+    CHK_EQ( b, s1.raftServer->get_committed_log_idx() );
+
+    // S1 lets S2 pipeline its requests, and S2's entries become durable
+    // 1 second after they are appended.
+    {
+        raft_params param = s1.raftServer->get_current_params();
+        param.max_log_gap_in_stream_ = 100;
+        s1.raftServer->update_params(param);
+    }
+    {
+        raft_params param = s2.raftServer->get_current_params();
+        param.parallel_log_appending_ = true;
+        s2.raftServer->update_params(param);
+    }
+    ptr<log_store> s2_ls = s2.getTestMgr()->load_log_store();
+    s2.getTestMgr()->set_disk_delay(s2.raftServer.get(), 1000);
+    s2_ls->flush();
+    CHK_EQ( b, s2_ls->last_durable_index() );
+
+    // S2 stores `b + 1` and defers its acknowledgement until it is durable.
+    append_msg(s1, "x");
+    ptr<req_msg> req = s1.fNet->getFirstPendingReq(s2_addr);
+    CHK_NONNULL( req.get() );
+    CHK_EQ( b, req->get_last_log_idx() );
+    CHK_EQ( 1, req->log_entries().size() );
+    CHK_TRUE( s1.fNet->delieverReqTo(s2_addr) );
+    ptr<resp_msg> resp = s1.fNet->getFirstPendingResp(s2_addr);
+    CHK_NONNULL( resp.get() );
+    CHK_TRUE( resp->has_async_cb() );
+    ptr< cmd_result< ptr<buffer> > > deferred = resp->call_async_cb();
+    CHK_EQ( b + 1, s2.raftServer->get_last_log_idx() );
+    CHK_EQ( b, s2_ls->last_durable_index() );
+    CHK_FALSE( deferred->has_result() );
+
+    // S2 is elected with S3's vote before `b + 1` is durable. S3's own
+    // election timeout first marks S1's heartbeat dead.
+    s1.fNet->makeReqFailAll(s2_addr);
+    s1.fNet->makeReqFailAll(s3_addr);
+    s3.fTimer->invoke( timer_task_type::election_timer );
+    s3.fNet->makeReqFailAll(s1_addr);
+    s3.fNet->makeReqFailAll(s2_addr);
+    s2.fTimer->invoke( timer_task_type::election_timer );
+    s2.fNet->makeReqFailAll(s1_addr);
+    for (size_t ii = 0; ii < 5 && !s2.raftServer->is_leader(); ++ii) {
+        s2.fNet->execReqResp(s3_addr);
+    }
+    TestSuite::Msg mm;
+    mm << "S2 leader " << s2.raftServer->is_leader()
+       << ", S2 durable " << s2_ls->last_durable_index()
+       << ", deferred response done " << deferred->has_result() << std::endl;
+    CHK_TRUE( s2.raftServer->is_leader() );
+    CHK_FALSE( deferred->has_result() );
+
+    // The next completion report sends the acknowledgement, whatever S2's role.
+    for (size_t ii = 0; ii < 300 && !deferred->has_result(); ++ii) {
+        TestSuite::sleep_ms(10);
+    }
+    mm << "S2 durable " << s2_ls->last_durable_index()
+       << ", deferred response done " << deferred->has_result() << std::endl;
+    CHK_TRUE( deferred->has_result() );
+    CHK_EQ( cmd_result_code::OK, deferred->get_result_code() );
+
+    print_stats(pkgs);
+
+    fail_all_requests(pkgs);
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
 }  // namespace failure_test;
 using namespace failure_test;
 
@@ -1425,6 +1553,9 @@ int main(int argc, char** argv) {
 
     ts.doTest( "log append completion after step down test",
                log_append_completion_after_step_down_test );
+
+    ts.doTest( "deferred follower response after becoming leader test",
+               deferred_follower_response_after_becoming_leader_test );
 
     return 0;
 }
