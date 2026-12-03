@@ -115,6 +115,7 @@ public:
         limits()
             : pre_vote_rejection_limit_(20)
             , warning_limit_(20)
+            , warning_rearm_interval_ms_(60000)
             , response_limit_(20)
             , leadership_limit_(20)
             , reconnect_limit_(50)
@@ -132,6 +133,7 @@ public:
         limits& operator=(const limits& src) {
             pre_vote_rejection_limit_ = src.pre_vote_rejection_limit_.load();
             warning_limit_ = src.warning_limit_.load();
+            warning_rearm_interval_ms_ = src.warning_rearm_interval_ms_.load();
             response_limit_ = src.response_limit_.load();
             leadership_limit_  = src.leadership_limit_.load();
             reconnect_limit_ = src.reconnect_limit_.load();
@@ -153,6 +155,12 @@ public:
          * Max number of warnings before suppressing it.
          */
         std::atomic<int32> warning_limit_;
+
+        /**
+         * At most `warning_limit_` "skipped sending" warnings per peer per
+         * this interval. 0: never refilled, one burst per leadership.
+         */
+        std::atomic<uint64_t> warning_rearm_interval_ms_;
 
         /**
          * If a node is not responding more than this limit,
@@ -1151,6 +1159,9 @@ protected:
     bool handle_snapshot_sync_req(snapshot_sync_req& req,
                                   std::unique_lock<std::recursive_mutex>& guard);
 
+    void fail_pending_follower_resps();
+    void rollback_log_entry(ulong idx, const ptr<log_entry>& entry);
+
     bool check_cond_for_zp_election();
     void request_prevote();
     void initiate_vote(bool force_vote = false);
@@ -1241,6 +1252,9 @@ protected:
     uint64_t update_sm_commit_notifier_target_idx(uint64_t to);
 
     bool reset_sm_commit_notifier_target_idx(uint64_t expected);
+
+    // nullptr if the leader is not in the committed config or the client cannot be created.
+    ptr<rpc_client> create_leader_client(int32 leader_id);
 
     ptr< cmd_result< ptr<buffer> > >
         send_msg_to_leader(ptr<req_msg>& req,

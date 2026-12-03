@@ -1071,6 +1071,27 @@ void raft_server::handle_peer_resp(ptr<resp_msg>& resp, ptr<rpc_exception>& err)
             pp->set_recovered();
             pp->reset_rpc_errs();
             pp->reset_resp_timer();
+
+            // A fast reply clears `suppressed` with a single line.
+            // It does not refill the budget of the current window.
+            if ( resp->get_type() == msg_type::append_entries_response &&
+                 pp->is_long_pause_suppressed() ) {
+                uint64_t cur_us = timer_helper::get_timeofday_us();
+                uint64_t latency_us = cur_us - resp->get_req_send_time_us();
+                if ( latency_us <= (uint64_t)ctx_->get_params()
+                                        ->heart_beat_interval_ * 1000 ) {
+                    pp->reset_long_pause_suppressed();
+                    p_wn( "recovered from long pause to peer %d, "
+                          "suppressed %d ms, %d warnings this window, "
+                          "response in %d ms",
+                          resp->get_src(),
+                          (int32)( ( cur_us -
+                                     pp->get_long_pause_suppressed_since_us() )
+                                   / 1000 ),
+                          pp->get_long_puase_warnings(),
+                          (int32)( latency_us / 1000 ) );
+                }
+            }
         }
     }
 
@@ -1242,6 +1263,7 @@ void raft_server::become_leader() {
              precommit_index_.load(),
              log_store_->next_slot() - 1);
         ptr<snapshot> nil_snp;
+        uint64_t cur_us = timer_helper::get_timeofday_us();
         for (peer_itor it = peers_.begin(); it != peers_.end(); ++it) {
             ptr<peer> pp = it->second;
             clear_snapshot_sync_ctx(*pp);
@@ -1254,6 +1276,12 @@ void raft_server::become_leader() {
 
             pp->set_next_log_idx(log_store_->next_slot());
             pp->set_next_log_idx_floor(0);
+            // Count a peer only for what it acknowledges in this term.
+            pp->set_matched_idx(0);
+            // A new term starts with a fresh budget of the warnings.
+            pp->reset_long_pause_warnings();
+            pp->set_long_pause_window_start_us(cur_us);
+            pp->reset_long_pause_suppressed();
             pp->reset_stream();
             enable_hb_for_peer(*pp);
             pp->set_recovered();
@@ -1265,25 +1293,25 @@ void raft_server::become_leader() {
             }
         }
 
-        // If there are uncommitted logs, search if conf log exists.
+        // Search the entries that the state machine has not applied yet
+        // (some of them can be committed already) for a newer config.
+        // The current config can be ahead of the state machine: after a
+        // restart, on a server that has just joined, or after force
+        // recovery. So the scan starts after it, and an entry with the
+        // same index does not replace it, as in `commit_conf`.
         ptr<cluster_config> last_config = get_config();
 
-        ulong s_idx = sm_commit_index_ + 1;
+        ulong s_idx = std::max( std::max( sm_commit_index_ + 1,
+                                          log_store_->start_index() ),
+                                last_config->get_log_idx() + 1 );
         ulong e_idx = log_store_->next_slot();
         for (ulong ii = s_idx; ii < e_idx; ++ii) {
             if (!log_store_->is_conf(ii))
                 continue;
 
+            assert(last_config->get_log_idx() < ii);
             ptr<log_entry> le = log_store_->entry_at(ii);
-            if (last_config->get_log_idx() > ii)
-            {
-                p_in("Currently assigned config is newer than some "
-                     "uncomitted config. This can only happen during startup or "
-                     "force recovery. If that is not the case, this is a bug.");
-                break;
-            }
-
-            p_in("found uncommitted config at %" PRIu64 ", size %zu",
+            p_in("found unapplied config at %" PRIu64 ", size %zu",
                  ii, le->get_buf().size());
             last_config = cluster_config::deserialize(le->get_buf());
         }
@@ -1303,6 +1331,7 @@ void raft_server::become_leader() {
         p_in("[BECOME LEADER] appended new config at %" PRIu64,
              index_at_becoming_leader_.load());
         config_changing_ = true;
+        uncommitted_config_ = last_config_cloned;
     }
 
     // The slow member backpressure lasts for one leadership, so a server that
@@ -1429,7 +1458,7 @@ void raft_server::check_leadership_transfer() {
         ptr<peer> peer_elem = entry.second;
         const srv_config& s_conf = peer_elem->get_config();
         int32 cur_priority = s_conf.get_priority();
-        if (cur_priority > max_priority) {
+        if (cur_priority > max_priority && is_regular_member(peer_elem)) {
             max_priority = cur_priority;
             successor_id = s_conf.get_id();
         }
@@ -1519,7 +1548,7 @@ void raft_server::yield_leadership(bool immediate_yield,
     if (successor_id >= 0) {
         // If successor is given, find that one.
         auto entry = peers_.find(successor_id);
-        if (entry != peers_.end()) {
+        if (entry != peers_.end() && is_regular_member(entry->second)) {
             int32 srv_id = entry->first;
             ptr<peer>& pp = entry->second;
             max_priority = pp->get_config().get_priority();
@@ -1538,6 +1567,7 @@ void raft_server::yield_leadership(bool immediate_yield,
             uint64_t pp_last_resp_ms = pp->get_resp_timer_us() / 1000;
 
             if ( srv_id != id_ &&
+                 is_regular_member(pp) &&
                  pp_last_resp_ms <= hb_interval_ms &&
                  pp->get_config().get_priority() > max_priority ) {
                 max_priority = pp->get_config().get_priority();
@@ -2013,8 +2043,22 @@ void raft_server::handle_ext_resp_err(rpc_exception& err) {
 }
 
 void raft_server::on_retryable_req_err(ptr<peer>& p, ptr<req_msg>& req) {
+    recur_lock(lock_);
     p_db( "retry the request %s for %d",
           msg_type_to_string(req->get_type()).c_str(), p->get_id() );
+    if (p == srv_to_join_) {
+        if (stopping_) return;
+        // The failed client may not be dropped yet, and nothing else
+        // reconnects the server being added.
+        ptr<srv_config> s_config =
+            srv_config::deserialize( *p->get_config().serialize() );
+        if ( !p->recreate_rpc(s_config, *ctx_, true) ||
+             p->need_to_reconnect() ) {
+            p_wn("cannot connect to the new coming server (%d)", p->get_id());
+            handle_join_leave_rpc_err(req->get_type(), p);
+            return;
+        }
+    }
     if (p->make_busy()) {
         p->send_req(p, req, ex_resp_handler_);
     } else {

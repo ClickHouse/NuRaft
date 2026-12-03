@@ -166,6 +166,17 @@ ptr<resp_msg> raft_server::handle_join_cluster_req(req_msg& req) {
         return resp;
     }
 
+    // A server alone in its configuration forms its own cluster:
+    // its term is unrelated to the sender's.
+    ptr<cluster_config> my_conf = get_config();
+    bool own_cluster = my_conf->get_servers().size() == 1 && my_conf->get_server(id_);
+    if (!own_cluster && req.get_term() < state_->get_term()) {
+        p_wn("ignore join cluster request from %d with stale term %" PRIu64
+             ", my term %" PRIu64,
+             req.get_src(), req.get_term(), state_->get_term());
+        return resp;
+    }
+
     // Handle Race Condition: Simultaneous Add Server
     // Problem: Two single-node clusters try to add each other at the same time.
     // Both set srv_to_join_ (busy state) and send JoinRequests.
@@ -418,16 +429,66 @@ ptr<resp_msg> raft_server::handle_log_sync_req(req_msg& req) {
         return resp;
     }
 
+    if (req.get_term() < state_->get_term()) {
+        p_wn("ignore log sync request from %d with stale term %" PRIu64
+             ", my term %" PRIu64,
+             req.get_src(), req.get_term(), state_->get_term());
+        return resp;
+    }
+
     if (!state_->is_catching_up()) {
         p_wn("This server is ready for cluster, ignore the request, "
              "my next log idx %" PRIu64 "", resp->get_next_idx());
         return resp;
     }
 
-    log_store_->apply_pack(req.get_last_log_idx() + 1, entries[0]->get_buf());
-    p_db("last log %" PRIu64, log_store_->next_slot() - 1);
-    precommit_index_ = log_store_->next_slot() - 1;
-    commit(log_store_->next_slot() - 1);
+    ulong first_idx = req.get_last_log_idx() + 1;
+    if (first_idx <= quick_commit_index_) {
+        // Resent or late copy: this server already has the pack's start
+        // committed. Do not apply it again.
+        p_in("ignore a log sync pack starting at %" PRIu64
+             ", commit idx %" PRIu64,
+             first_idx, quick_commit_index_.load());
+        resp->accept(quick_commit_index_ + 1);
+        return resp;
+    }
+
+    // The pack replaces or removes every pre-committed entry from its
+    // start, so roll those back first, from the last one down.
+    ulong rollback_to = log_store_->next_slot() - 1;
+    for (ulong idx = rollback_to; idx >= first_idx; --idx) {
+        ptr<log_entry> old_entry = log_store_->entry_at(idx);
+        ptr<buffer> buf = old_entry->get_buf_ptr();
+        if (old_entry->get_val_type() == log_val_type::app_log) {
+            buf->pos(0);
+            state_machine_->rollback_ext
+                ( state_machine::ext_op_params( idx, buf, old_entry ) );
+            p_in( "rollback log %" PRIu64 ", term %" PRIu64,
+                  idx, old_entry->get_term() );
+
+        } else if (old_entry->get_val_type() == log_val_type::conf) {
+            ptr<cluster_config> conf_to_rollback =
+                cluster_config::deserialize(*buf);
+            state_machine_->rollback_config(idx, conf_to_rollback);
+            p_in( "revert from a prev config change to config at %" PRIu64,
+                  get_config()->get_log_idx() );
+            config_changing_ = false;
+        }
+    }
+
+    log_store_->apply_pack(first_idx, entries[0]->get_buf());
+    ulong last_idx = log_store_->next_slot() - 1;
+    p_db("last log %" PRIu64, last_idx);
+    for (ulong idx = first_idx; idx <= last_idx; ++idx) {
+        ptr<log_entry> entry = log_store_->entry_at(idx);
+        if (entry->get_val_type() != log_val_type::app_log) continue;
+        ptr<buffer> buf = entry->get_buf_ptr();
+        buf->pos(0);
+        state_machine_->pre_commit_ext
+            ( state_machine::ext_op_params( idx, buf, entry ) );
+    }
+    precommit_index_ = last_idx;
+    commit(last_idx);
     resp->accept(log_store_->next_slot());
     return resp;
 }
@@ -539,6 +600,13 @@ ptr<resp_msg> raft_server::handle_leave_cluster_req(req_msg& req) {
                             msg_type::leave_cluster_response,
                             id_,
                             req.get_src() ) );
+    if (req.get_term() < state_->get_term()) {
+        p_wn("ignore leave cluster request from %d with stale term %" PRIu64
+             ", my term %" PRIu64,
+             req.get_src(), req.get_term(), state_->get_term());
+        return resp;
+    }
+
     if (!config_changing_) {
         p_db("leave cluster, set steps to down to 2");
         // NOTE: We don't call `RemovedFromCluster` callback here,
@@ -681,7 +749,6 @@ void raft_server::handle_join_leave_rpc_err(msg_type t_msg, ptr<peer> p) {
         p_in( "rpc failed again for the new coming server (%d), "
               "will stop retry for this server",
               p->get_id() );
-        config_changing_ = false;
         reset_srv_to_join();
 
         cb_func::Param param(id_, leader_, p->get_id());
