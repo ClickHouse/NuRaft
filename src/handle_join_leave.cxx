@@ -386,6 +386,8 @@ ptr<resp_msg> raft_server::handle_join_cluster_req(req_msg& req) {
     config_changing_ = false;
     uncommitted_config_.reset();
     reconfigure(c_config);
+    // The join request comes from the leader.
+    hb_alive_ = true;
 
     // Replace every retained peer at the membership boundary. In addition to
     // RPC state, a peer contains leave flags, replication cursors, snapshot
