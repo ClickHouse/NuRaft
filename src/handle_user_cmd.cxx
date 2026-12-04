@@ -33,6 +33,13 @@ limitations under the License.
 namespace nuraft {
 
 struct raft_server::auto_fwd_pkg {
+    explicit auto_fwd_pkg(int32 leader_id) : leader_id_(leader_id) {}
+
+    /**
+     * ID of the leader that the clients connect to.
+     */
+    const int32 leader_id_;
+
     /**
      * Available RPC clients.
      */
@@ -172,6 +179,15 @@ ptr< cmd_result< ptr<buffer> > > raft_server::flip_learner_flag(int32 srv_id, bo
 ptr<rpc_client> raft_server::create_leader_client(int32 leader_id) {
     static timer_helper log_timer(1000 * 1000, true);
 
+    ptr<rpc_client_factory> factory;
+    {   std::lock_guard<std::mutex> l(ctx_->ctx_lock_);
+        factory = ctx_->rpc_cli_factory_;
+    }
+    if (!factory) {
+        p_tr("client factory is empty");
+        return nullptr;
+    }
+
     ptr<srv_config> srv_conf = get_config()->get_server(leader_id);
     if (!srv_conf) {
         int log_lv = log_timer.timeout_and_reset() ? L_WARN : L_TRACE;
@@ -180,7 +196,7 @@ ptr<rpc_client> raft_server::create_leader_client(int32 leader_id) {
     }
 
     ptr<rpc_client> rpc_cli =
-        ctx_->rpc_cli_factory_->create_client(srv_conf->get_endpoint());
+        factory->create_client(srv_conf->get_endpoint());
     if (!rpc_cli) {
         int log_lv = log_timer.timeout_and_reset() ? L_WARN : L_TRACE;
         p_lv(log_lv, "rpc_client creation failed for %s",
@@ -260,7 +276,7 @@ ptr< cmd_result< ptr<buffer> > > raft_server::send_msg_to_leader
         auto_lock(rpc_clients_lock_);
         auto entry = auto_fwd_pkgs_.find(leader_id);
         if (entry == auto_fwd_pkgs_.end()) {
-            cur_pkg = cs_new<auto_fwd_pkg>();
+            cur_pkg = cs_new<auto_fwd_pkg>(leader_id);
             auto_fwd_pkgs_[leader_id] = cur_pkg;
             p_tr("auto forwarding pkg for leader %d not found, created", leader_id);
         } else {
@@ -348,6 +364,9 @@ ptr< cmd_result< ptr<buffer> > > raft_server::send_msg_to_leader
     return presult;
 }
 
+// The new client whose first `send` in `auto_fwd_release_rpc_cli` runs on this thread.
+static thread_local const rpc_client* replacement_in_send = nullptr;
+
 void raft_server::auto_fwd_release_rpc_cli( ptr<auto_fwd_pkg> cur_pkg,
                                             ptr<rpc_client> rpc_cli )
 {
@@ -375,6 +394,41 @@ void raft_server::auto_fwd_release_rpc_cli( ptr<auto_fwd_pkg> cur_pkg,
 
     } else {
         // Async mode, send the request in the queue.
+        bool failed_in_send = (rpc_cli.get() == replacement_in_send);
+        bool replaced = false;
+        if (failed_in_send || rpc_cli->is_abandoned()) {
+            // An abandoned client fails a request without sending it: replace it.
+            cur_pkg->rpc_client_in_use_.erase(rpc_cli);
+            rpc_cli.reset();
+            {   auto_lock(auto_fwd_reqs_lock_);
+                if (auto_fwd_reqs_.empty()) return;
+            }
+            // Replacing a replacement that failed inline would recurse once per
+            // waiting request.
+            if (!failed_in_send && leader_ == cur_pkg->leader_id_) {
+                rpc_cli = create_leader_client(cur_pkg->leader_id_);
+            }
+            if (!rpc_cli) {
+                // These requests were never sent.
+                std::list<auto_fwd_req_resp> failed_reqs;
+                {   auto_lock(auto_fwd_reqs_lock_);
+                    failed_reqs.swap(auto_fwd_reqs_);
+                }
+                l.unlock();
+                p_wn( "no client to leader %d (current leader %d), "
+                      "%zu waiting requests failed",
+                      cur_pkg->leader_id_, leader_.load(), failed_reqs.size() );
+                for (auto& ee: failed_reqs) {
+                    ptr<buffer> no_ctx;
+                    ptr<std::exception> no_err;
+                    ee.resp->set_result(no_ctx, no_err, cmd_result_code::NOT_LEADER);
+                }
+                return;
+            }
+            cur_pkg->rpc_client_in_use_.insert(rpc_cli);
+            replaced = true;
+        }
+
         std::unique_lock<std::mutex> ll(auto_fwd_reqs_lock_);
         if (!auto_fwd_reqs_.empty()) {
             auto_fwd_req_resp entry = *auto_fwd_reqs_.begin();
@@ -394,6 +448,12 @@ void raft_server::auto_fwd_release_rpc_cli( ptr<auto_fwd_pkg> cur_pkg,
             // Should be unlocked before calling `send`, as resp handler can be
             // invoked in the same thread in case of error.
             l.unlock();
+            struct send_marker {
+                explicit send_marker(const rpc_client* cli)
+                    : prev_(replacement_in_send) { replacement_in_send = cli; }
+                ~send_marker() { replacement_in_send = prev_; }
+                const rpc_client* prev_;
+            } marker(replaced ? rpc_cli.get() : replacement_in_send);
             rpc_cli->send(entry.req, handler, params->auto_forwarding_req_timeout_);
 
         } else {
