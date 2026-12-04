@@ -1260,6 +1260,7 @@ int leaving_server_rejects_removal_commit_test() {
     std::string s3_addr = "S3";
 
     // S3 declines the first request whose commit index reaches `reject_from`.
+    // The decline stands in for any rejection whose tail is past the config.
     std::atomic<ulong> reject_from(std::numeric_limits<ulong>::max());
     std::atomic<bool> rejected(false);
     auto cb = [&](cb_func::Type type, cb_func::Param* param) -> cb_func::ReturnCode {
@@ -1406,15 +1407,6 @@ int leaving_server_rejects_after_resp_timeout_test() {
     return 0;
 }
 
-static int drain_peer(RaftPkg& leader, const std::string& ep, size_t max_steps) {
-    for (size_t steps = 0; steps < max_steps; ++steps) {
-        bool delivered = leader.fNet->delieverReqTo(ep);
-        bool handled = leader.fNet->handleRespFrom(ep);
-        if (!delivered && !handled) return (int)steps;
-    }
-    return -1;
-}
-
 int leaving_server_early_ack_in_stream_mode_test() {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -1467,9 +1459,10 @@ int leaving_server_early_ack_in_stream_mode_test() {
     CHK_EQ( 2, s1.fNet->getNumPendingReqs(s3_addr) );
     CHK_GT( target_idx, s1.fNet->getFirstPendingReq(s3_addr)->get_commit_idx() );
 
-    // S3 acknowledges the first one: it does not have the commit yet.
-    s1.fNet->delieverReqTo(s3_addr);
-    s1.fNet->handleRespFrom(s3_addr);
+    // S3 acknowledges the first one before it has the commit. The leader
+    // finishes the removal only when S3 acknowledges the commit.
+    CHK_TRUE( s1.fNet->delieverReqTo(s3_addr) );
+    CHK_TRUE( s1.fNet->handleRespFrom(s3_addr) );
     CHK_GT( target_idx, s3.raftServer->get_target_committed_log_idx() );
     CHK_NONNULL( s1.fNet->getSrvToLeave(s1.raftServer.get()).get() );
     CHK_NONNULL( s1.fNet->getPeer(s1.raftServer.get(), 3).get() );

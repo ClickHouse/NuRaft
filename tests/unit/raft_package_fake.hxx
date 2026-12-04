@@ -313,6 +313,19 @@ static INT_UNUSED make_group(const std::vector<RaftPkg*>& pkgs) {
     return 0;
 }
 
+// Delivers the requests to `ep` and handles the responses until both queues
+// are empty. Returns the number of steps, or -1 if `max_steps` is reached.
+static INT_UNUSED drain_peer(RaftPkg& leader,
+                             const std::string& ep,
+                             size_t max_steps) {
+    for (size_t steps = 0; steps < max_steps; ++steps) {
+        bool delivered = leader.fNet->delieverReqTo(ep);
+        bool handled = leader.fNet->handleRespFrom(ep);
+        if (!delivered && !handled) return (int)steps;
+    }
+    return -1;
+}
+
 static VOID_UNUSED print_stats(const std::vector<RaftPkg*>& pkgs) {
     for (auto& entry: pkgs) {
         RaftPkg* pkg = entry;
