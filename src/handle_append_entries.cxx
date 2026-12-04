@@ -950,8 +950,6 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
     if (req.get_term() == state_->get_term()) {
         if (role_ == srv_role::candidate) {
             become_follower();
-            // As for a follower: the leader is alive and the pre-vote has ended.
-            update_target_priority();
         } else if (role_ == srv_role::leader) {
             p_wn( "Receive AppendEntriesRequest from another leader (%d) "
                   "with same term, there must be a bug. Invoking the callback.",

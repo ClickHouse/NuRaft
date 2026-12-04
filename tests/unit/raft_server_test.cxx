@@ -1840,8 +1840,19 @@ int removed_peer_response_during_rejoin_test()
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
 
+    // Remove S2, then S3, so S1's active configuration becomes {S1} while
+    // S2 retains its old peer object for S3.
+    s1.raftServer->remove_srv(s2.myId);
+    for (size_t ii = 0; ii < 3; ++ii)
+    {
+        s1.fNet->execReqResp();
+    }
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+
     // Keep an accepted pre-vote response from S3 in flight on S2's original
-    // peer object. S3 will later be removed from S2's configuration.
+    // peer object. S3 will later be removed from S2's configuration. S2 is
+    // out of the configuration of S1 now, so no request of S1 ends this
+    // pre-vote.
     ulong stale_prevote_term = s2.raftServer->get_term();
     s2.fNet->requestPreVote(s2.raftServer.get());
     CHK_TRUE( s2.fNet->delieverReqTo(s3.myEndpoint) );
@@ -1853,15 +1864,6 @@ int removed_peer_response_during_rejoin_test()
     stale_prevote_resp->accept(1);
     CHK_TRUE( s2.fNet->replaceLastPendingResp(
         s3.myEndpoint, stale_prevote_resp) );
-
-    // Remove S2, then S3, so S1's active configuration becomes {S1} while
-    // S2 retains its old peer object for S3.
-    s1.raftServer->remove_srv(s2.myId);
-    for (size_t ii = 0; ii < 3; ++ii)
-    {
-        s1.fNet->execReqResp();
-    }
-    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
 
     s1.raftServer->remove_srv(s3.myId);
     for (size_t ii = 0; ii < 3; ++ii)

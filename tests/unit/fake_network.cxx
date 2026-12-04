@@ -192,7 +192,7 @@ bool FakeNetwork::delieverReqTo(const std::string& endpoint,
     return true;
 }
 
-bool FakeNetwork::delieverStaleReqTo(const std::string& endpoint)
+bool FakeNetwork::delieverStaleReqTo(const std::string& endpoint, bool keep_resp)
 {
     SimpleLogger* ll = base->getLogger();
 
@@ -201,7 +201,8 @@ bool FakeNetwork::delieverStaleReqTo(const std::string& endpoint)
 
     ptr<FakeClient> conn = nullptr;
     for (auto& entry: staleClients) {
-        if (entry->dstNet->getEndpoint() == endpoint && entry->isDstOnline()) {
+        if (entry->dstNet->getEndpoint() == endpoint && entry->isDstOnline() &&
+            !entry->pendingReqs.empty()) {
             conn = entry;
             break;
         }
@@ -224,7 +225,10 @@ bool FakeNetwork::delieverStaleReqTo(const std::string& endpoint)
               myEndpoint.c_str(), endpoint.c_str(),
               msg_type_to_string( pkg.req->get_type() ).c_str() );
 
-    // Ignore the response, just remove the request.
+    // Unless asked to keep it for `handleStaleRespFrom`, ignore the response.
+    if (keep_resp) {
+        conn->pendingResps.push_back( FakeNetwork::RespPkg(resp, pkg.whenDone) );
+    }
     conn->pendingReqs.erase(pkg_entry);
     return true;
 }

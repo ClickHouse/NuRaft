@@ -1081,14 +1081,16 @@ int learner_flipped_during_pre_vote_test() {
     CHK_FALSE( s2.raftServer->is_leader_alive() );
     CHK_FALSE( s4.raftServer->is_leader_alive() );
 
-    // S2 and S4 grant the pre-vote of S3, which does not start a vote.
-    CHK_TRUE( s3.fNet->delieverReqTo(s2.myEndpoint) );
-    CHK_TRUE( s3.fNet->handleRespFrom(s2.myEndpoint) );
-    CHK_TRUE( s3.fNet->delieverReqTo(s4.myEndpoint) );
-    CHK_TRUE( s3.fNet->handleRespFrom(s4.myEndpoint) );
+    // S2 and S4 grant the pre-vote of S3, which does not start a vote:
+    // S3 ended it when it got the appends of the leader as a candidate,
+    // so the grants arrive on replaced clients.
+    CHK_TRUE( s3.fNet->delieverStaleReqTo(s2.myEndpoint, true) );
+    CHK_TRUE( s3.fNet->handleStaleRespFrom(s2.myEndpoint) );
+    CHK_TRUE( s3.fNet->delieverStaleReqTo(s4.myEndpoint, true) );
+    CHK_TRUE( s3.fNet->handleStaleRespFrom(s4.myEndpoint) );
 
     CHK_EQ( term, s3.raftServer->get_term() );
-    CHK_EQ( 1, s3.fNet->getNumPendingReqs(s1.myEndpoint) );
+    CHK_Z( s3.fNet->getNumPendingReqs(s1.myEndpoint) );
     CHK_Z( s3.fNet->getNumPendingReqs(s2.myEndpoint) );
     CHK_Z( s3.fNet->getNumPendingReqs(s4.myEndpoint) );
     CHK_FALSE( s3.raftServer->is_leader() );
@@ -1339,175 +1341,71 @@ int temporary_leader_test() {
     return 0;
 }
 
-int pending_prevote_grant_after_accepting_leader_test() {
-    // A grant to a pre-vote that ended when the server accepted the leader
-    // must not count in its next pre-vote of the same term.
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
-
-    std::string s1_addr = "S1";
-    std::string s2_addr = "S2";
-    std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
-
-    CHK_Z( launch_servers( pkgs ) );
-    CHK_Z( make_group( pkgs ) );
-
-    const uint64_t term = s2.raftServer->get_term();
-
-    // S3 stops hearing the leader, so it grants pre-votes.
-    s3.fTimer->invoke( timer_task_type::election_timer );
-    s3.fNet->makeReqFailAll(s1_addr);
-    s3.fNet->makeReqFailAll(s2_addr);
-
-    // S2 pre-votes: S1 denies, the grant of S3 stays in flight.
-    s2.fTimer->invoke( timer_task_type::election_timer );
-    CHK_TRUE( s2.fNet->execReqResp(s1_addr) );
-    CHK_TRUE( s2.fNet->delieverReqTo(s3_addr) );
-    CHK_EQ( 1, s2.fNet->getNumPendingResps(s3_addr) );
-    CHK_EQ( term, s2.raftServer->get_term() );
-
-    // S2 and S3 accept one append of S1.
+// S2 falls behind the log start of S1: S1 compacts its log while only S3
+// gets its appends, then S2, still a follower, rejects the probe of S1,
+// which then queues a snapshot for S2.
+static int fall_behind_log_start(RaftPkg& s1, RaftPkg& s2, RaftPkg& s3) {
+    const size_t NUM = 10;
+    for (size_t ii = 0; ii < NUM; ++ii) {
+        std::string next_msg = "test" + std::to_string(ii);
+        ptr<buffer> next = buffer::alloc(next_msg.size() + 1);
+        next->put(next_msg);
+        s1.raftServer->append_entries( {next} );
+        s1.fNet->execReqResp(s3.myEndpoint);
+        s1.fNet->execReqResp(s3.myEndpoint);
+        CHK_Z( wait_for_sm_exec({&s1, &s3}, COMMIT_TIMEOUT_SEC) );
+    }
+    s1.fNet->makeReqFailAll(s2.myEndpoint);
     s1.fTimer->invoke( timer_task_type::heartbeat_timer );
-    CHK_TRUE( s1.fNet->execReqResp(s2_addr) );
-    CHK_TRUE( s1.fNet->execReqResp(s3_addr) );
-    CHK_EQ( 1, s2.raftServer->get_leader() );
-    CHK_EQ( 1, s3.raftServer->get_leader() );
-    CHK_EQ( term, s2.raftServer->get_term() );
-
-    // S2 times out before the next append. Its new pre-vote reaches every peer.
-    s2.fTimer->invoke( timer_task_type::election_timer );
-    CHK_EQ( 1, s2.fNet->getNumPendingReqs(s1_addr) );
-    CHK_EQ( 1, s2.fNet->getNumPendingReqs(s3_addr) );
-
-    // The grant of the ended pre-vote arrives and does not start a vote.
-    CHK_TRUE( s2.fNet->handleStaleRespFrom(s3_addr) );
-    CHK_EQ( term, s2.raftServer->get_term() );
-    CHK_EQ( 1, s2.fNet->getNumPendingReqs(s1_addr) );
-    CHK_TRUE( s2.fNet->getFirstPendingReq(s1_addr)->get_type() ==
-              msg_type::pre_vote_request );
-    CHK_EQ( 1, s2.fNet->getNumPendingReqs(s3_addr) );
-    CHK_TRUE( s2.fNet->getFirstPendingReq(s3_addr)->get_type() ==
-              msg_type::pre_vote_request );
-
-    // S1 and S3 hear the leader and deny the new pre-vote.
-    CHK_TRUE( s2.fNet->execReqResp(s1_addr) );
-    CHK_TRUE( s2.fNet->execReqResp(s3_addr) );
-    CHK_EQ( term, s2.raftServer->get_term() );
-    CHK_TRUE( s1.raftServer->is_leader() );
-
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
+    CHK_TRUE( s1.fNet->execReqResp(s2.myEndpoint) );
+    CHK_TRUE( s1.fNet->execReqResp(s3.myEndpoint) );
     return 0;
 }
 
-int grace_period_prevote_after_accepting_leader_test() {
-    // A pre-vote that succeeded while the grace period of a lagging state
-    // machine held the vote back ends when the server accepts the leader:
-    // a later election timeout of the same term pre-votes again.
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
-
-    std::string s1_addr = "S1";
-    std::string s2_addr = "S2";
-    std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
-
-    CHK_Z( launch_servers( pkgs ) );
-    CHK_Z( make_group( pkgs ) );
-
-    {   raft_params param = s1.raftServer->get_current_params();
-        param.return_method_ = raft_params::async_handler;
-        s1.raftServer->update_params(param);
-    }
-    {   raft_params param = s2.raftServer->get_current_params();
-        param.grace_period_of_lagging_state_machine_ = 60 * 1000;
-        s2.raftServer->update_params(param);
+// S2 gets requests of S1 of the current term: one append, or a whole
+// snapshot transfer with no append before it.
+static int receive_leader_request(RaftPkg& s1, RaftPkg& s2, bool via_snapshot) {
+    const std::string& s2_addr = s2.myEndpoint;
+    if (!via_snapshot) {
+        s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+        CHK_TRUE( s1.fNet->execReqResp(s2_addr) );
+        CHK_EQ( 1, s2.raftServer->get_leader() );
+        return 0;
     }
 
-    const uint64_t term = s2.raftServer->get_term();
-
-    // The state machine of S2 lags behind the commit index.
-    s2.raftServer->pause_state_machine_execution();
-    std::string test_msg = "test";
-    ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-    msg->put(test_msg);
-    s1.raftServer->append_entries( {msg} );
-    s1.fNet->execReqResp();
-    s1.fNet->execReqResp();
-    CHK_Z( wait_for_sm_exec({&s1, &s3}, COMMIT_TIMEOUT_SEC) );
-    CHK_GT( s2.raftServer->get_target_committed_log_idx(),
-            s2.raftServer->get_committed_log_idx() );
-
-    // S3 stops hearing the leader, so it grants pre-votes.
-    s3.fTimer->invoke( timer_task_type::election_timer );
-    s3.fNet->makeReqFailAll(s1_addr);
-    s3.fNet->makeReqFailAll(s2_addr);
-
-    // The pre-vote of S2 succeeds, the grace period holds the vote back.
-    s2.fTimer->invoke( timer_task_type::election_timer );
-    CHK_TRUE( s2.fNet->execReqResp(s1_addr) );
-    CHK_TRUE( s2.fNet->execReqResp(s3_addr) );
-    CHK_EQ( term, s2.raftServer->get_term() );
-    CHK_Z( s2.fNet->getNumPendingReqs(s1_addr) );
-    CHK_Z( s2.fNet->getNumPendingReqs(s3_addr) );
-    CHK_FALSE( s2.raftServer->is_leader() );
-
-    // S2 and S3 accept one append of S1.
+    CHK_SM( s2.raftServer->get_committed_log_idx(),
+            s1.raftServer->get_last_snapshot_idx() );
     s1.fTimer->invoke( timer_task_type::heartbeat_timer );
-    CHK_TRUE( s1.fNet->execReqResp(s2_addr) );
-    CHK_TRUE( s1.fNet->execReqResp(s3_addr) );
-    CHK_EQ( 1, s2.raftServer->get_leader() );
-    CHK_EQ( 1, s3.raftServer->get_leader() );
-    CHK_EQ( term, s2.raftServer->get_term() );
-
-    // The state machine of S2 catches up.
-    s2.raftServer->resume_state_machine_execution();
-    CHK_Z( wait_for_sm_exec({&s2}, COMMIT_TIMEOUT_SEC) );
-    CHK_EQ( s2.raftServer->get_target_committed_log_idx(),
-            s2.raftServer->get_committed_log_idx() );
-
-    // S2 times out before the next append and pre-votes again.
-    s2.fTimer->invoke( timer_task_type::election_timer );
-    CHK_EQ( term, s2.raftServer->get_term() );
-    CHK_EQ( 1, s2.fNet->getNumPendingReqs(s1_addr) );
-    CHK_TRUE( s2.fNet->getFirstPendingReq(s1_addr)->get_type() ==
-              msg_type::pre_vote_request );
-
-    // S1 denies it and stays the leader.
-    CHK_TRUE( s2.fNet->execReqResp(s1_addr) );
-    CHK_EQ( term, s2.raftServer->get_term() );
-    CHK_TRUE( s1.raftServer->is_leader() );
-    s2.fNet->makeReqFailAll(s3_addr);
-
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
+    CHK_NONNULL( s1.fNet->getFirstPendingReq(s2_addr).get() );
+    CHK_TRUE( s1.fNet->getFirstPendingReq(s2_addr)->get_type() ==
+              msg_type::install_snapshot_request );
+    for (size_t steps = 0; ; ++steps) {
+        CHK_SM( steps, 100 );
+        ptr<req_msg> req = s1.fNet->getFirstPendingReq(s2_addr);
+        if (!req) {
+            s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+            continue;
+        }
+        CHK_TRUE( req->get_type() == msg_type::install_snapshot_request );
+        CHK_TRUE( s1.fNet->execReqResp(s2_addr) );
+        if (!s2.raftServer->is_receiving_snapshot()) break;
+    }
+    CHK_GTEQ( s2.raftServer->get_committed_log_idx(),
+              s1.raftServer->get_last_snapshot_idx() );
     return 0;
 }
 
-int grace_period_prevote_after_accepting_leader_snapshot_test() {
-    // As above, with the leader accepted through a snapshot transfer
-    // instead of an append.
+// The server stops hearing the leader, so it grants pre-votes.
+static void stop_hearing_leader(RaftPkg& pkg, const std::vector<RaftPkg*>& pkgs) {
+    pkg.fTimer->invoke( timer_task_type::election_timer );
+    for (RaftPkg* dst: pkgs) {
+        if (dst != &pkg) pkg.fNet->makeReqFailAll(dst->myEndpoint);
+    }
+}
+
+int pending_prevote_grant_after_leader_request_test(bool via_snapshot) {
+    // A grant to a pre-vote that ended when the server got a request of the
+    // leader must not count in its next pre-vote of the same term.
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
 
@@ -1526,191 +1424,29 @@ int grace_period_prevote_after_accepting_leader_snapshot_test() {
     for (RaftPkg* pp: pkgs) {
         raft_params param = pp->raftServer->get_current_params();
         param.return_method_ = raft_params::async_handler;
-        param.snapshot_distance_ = 5;
-        if (pp == &s2) {
-            param.grace_period_of_lagging_state_machine_ = 60 * 1000;
-        }
+        if (via_snapshot) param.snapshot_distance_ = 5;
         pp->raftServer->update_params(param);
     }
 
     const uint64_t term = s2.raftServer->get_term();
+    if (via_snapshot) CHK_Z( fall_behind_log_start(s1, s2, s3) );
 
-    // The state machine of S2 lags behind the commit index.
-    s2.raftServer->pause_state_machine_execution();
-    std::string test_msg = "test";
-    ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-    msg->put(test_msg);
-    s1.raftServer->append_entries( {msg} );
-    s1.fNet->execReqResp();
-    s1.fNet->execReqResp();
-    CHK_Z( wait_for_sm_exec({&s1, &s3}, COMMIT_TIMEOUT_SEC) );
-    CHK_GT( s2.raftServer->get_target_committed_log_idx(),
-            s2.raftServer->get_committed_log_idx() );
-
-    // The log of S2 falls behind the log start of S1.
-    const size_t NUM = 10;
-    for (size_t ii = 0; ii < NUM; ++ii) {
-        std::string next_msg = "test" + std::to_string(ii);
-        ptr<buffer> next = buffer::alloc(next_msg.size() + 1);
-        next->put(next_msg);
-        s1.raftServer->append_entries( {next} );
-        s1.fNet->execReqResp(s3_addr);
-        s1.fNet->execReqResp(s3_addr);
-        CHK_Z( wait_for_sm_exec({&s1, &s3}, COMMIT_TIMEOUT_SEC) );
-    }
-    s1.fNet->makeReqFailAll(s2_addr);
-    // S2, still a follower, rejects the probe of S1, which then
-    // queues a snapshot for S2.
-    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
-    CHK_TRUE( s1.fNet->execReqResp(s2_addr) );
-    CHK_TRUE( s1.fNet->execReqResp(s3_addr) );
-
-    // S3 stops hearing the leader, so it grants pre-votes.
-    s3.fTimer->invoke( timer_task_type::election_timer );
-    s3.fNet->makeReqFailAll(s1_addr);
-    s3.fNet->makeReqFailAll(s2_addr);
-
-    // The pre-vote of S2 succeeds, the grace period holds the vote back.
-    s2.fTimer->invoke( timer_task_type::election_timer );
-    CHK_TRUE( s2.fNet->execReqResp(s1_addr) );
-    CHK_TRUE( s2.fNet->execReqResp(s3_addr) );
-    CHK_EQ( term, s2.raftServer->get_term() );
-    CHK_Z( s2.fNet->getNumPendingReqs(s1_addr) );
-    CHK_Z( s2.fNet->getNumPendingReqs(s3_addr) );
-    CHK_FALSE( s2.raftServer->is_leader() );
-
-    // The state machine of S2 catches up.
-    s2.raftServer->resume_state_machine_execution();
-    CHK_Z( wait_for_sm_exec({&s2}, COMMIT_TIMEOUT_SEC) );
-    CHK_SM( s2.raftServer->get_committed_log_idx(),
-            s1.raftServer->get_last_snapshot_idx() );
-
-    // S1 sends a snapshot to S2, and S2 accepts no append before it.
-    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
-    CHK_NONNULL( s1.fNet->getFirstPendingReq(s2_addr).get() );
-    CHK_TRUE( s1.fNet->getFirstPendingReq(s2_addr)->get_type() ==
-              msg_type::install_snapshot_request );
-    for (size_t steps = 0; ; ++steps) {
-        CHK_SM( steps, 100 );
-        ptr<req_msg> req = s1.fNet->getFirstPendingReq(s2_addr);
-        if (!req) {
-            s1.fTimer->invoke( timer_task_type::heartbeat_timer );
-            continue;
-        }
-        CHK_TRUE( req->get_type() == msg_type::install_snapshot_request );
-        CHK_TRUE( s1.fNet->execReqResp(s2_addr) );
-        if (!s2.raftServer->is_receiving_snapshot()) break;
-    }
-    CHK_EQ( term, s2.raftServer->get_term() );
-    CHK_GTEQ( s2.raftServer->get_committed_log_idx(),
-              s1.raftServer->get_last_snapshot_idx() );
-
-    // S2 times out before any append and pre-votes again.
-    s2.fTimer->invoke( timer_task_type::election_timer );
-    CHK_EQ( term, s2.raftServer->get_term() );
-    CHK_EQ( 1, s2.fNet->getNumPendingReqs(s1_addr) );
-    CHK_TRUE( s2.fNet->getFirstPendingReq(s1_addr)->get_type() ==
-              msg_type::pre_vote_request );
-
-    // S1 denies it and stays the leader.
-    CHK_TRUE( s2.fNet->execReqResp(s1_addr) );
-    CHK_EQ( term, s2.raftServer->get_term() );
-    CHK_TRUE( s1.raftServer->is_leader() );
-    s2.fNet->makeReqFailAll(s3_addr);
-
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
-    return 0;
-}
-
-int pending_prevote_grant_after_accepting_leader_snapshot_test() {
-    // As the pending grant test, with the leader accepted through a snapshot
-    // transfer instead of an append.
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
-
-    std::string s1_addr = "S1";
-    std::string s2_addr = "S2";
-    std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
-
-    CHK_Z( launch_servers( pkgs ) );
-    CHK_Z( make_group( pkgs ) );
-
-    for (RaftPkg* pp: pkgs) {
-        raft_params param = pp->raftServer->get_current_params();
-        param.return_method_ = raft_params::async_handler;
-        param.snapshot_distance_ = 5;
-        pp->raftServer->update_params(param);
-    }
-
-    const uint64_t term = s2.raftServer->get_term();
-
-    // The log of S2 falls behind the log start of S1.
-    const size_t NUM = 10;
-    for (size_t ii = 0; ii < NUM; ++ii) {
-        std::string next_msg = "test" + std::to_string(ii);
-        ptr<buffer> next = buffer::alloc(next_msg.size() + 1);
-        next->put(next_msg);
-        s1.raftServer->append_entries( {next} );
-        s1.fNet->execReqResp(s3_addr);
-        s1.fNet->execReqResp(s3_addr);
-        CHK_Z( wait_for_sm_exec({&s1, &s3}, COMMIT_TIMEOUT_SEC) );
-    }
-    s1.fNet->makeReqFailAll(s2_addr);
-    // S2, still a follower, rejects the probe of S1, which then
-    // queues a snapshot for S2.
-    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
-    CHK_TRUE( s1.fNet->execReqResp(s2_addr) );
-    CHK_TRUE( s1.fNet->execReqResp(s3_addr) );
-
-    // S3 stops hearing the leader, so it grants pre-votes.
-    s3.fTimer->invoke( timer_task_type::election_timer );
-    s3.fNet->makeReqFailAll(s1_addr);
-    s3.fNet->makeReqFailAll(s2_addr);
+    stop_hearing_leader(s3, pkgs);
 
     // S2 pre-votes: S1 denies, the grant of S3 stays in flight.
     s2.fTimer->invoke( timer_task_type::election_timer );
     CHK_TRUE( s2.fNet->execReqResp(s1_addr) );
     CHK_TRUE( s2.fNet->delieverReqTo(s3_addr) );
     CHK_EQ( 1, s2.fNet->getNumPendingResps(s3_addr) );
+    CHK_TRUE( s2.fNet->getFirstPendingResp(s3_addr)->get_accepted() );
     CHK_EQ( term, s2.raftServer->get_term() );
-    CHK_SM( s2.raftServer->get_committed_log_idx(),
-            s1.raftServer->get_last_snapshot_idx() );
 
-    // S1 sends a snapshot to S2, and S2 accepts no append before it.
-    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
-    CHK_NONNULL( s1.fNet->getFirstPendingReq(s2_addr).get() );
-    CHK_TRUE( s1.fNet->getFirstPendingReq(s2_addr)->get_type() ==
-              msg_type::install_snapshot_request );
-    for (size_t steps = 0; ; ++steps) {
-        CHK_SM( steps, 100 );
-        ptr<req_msg> req = s1.fNet->getFirstPendingReq(s2_addr);
-        if (!req) {
-            s1.fTimer->invoke( timer_task_type::heartbeat_timer );
-            continue;
-        }
-        CHK_TRUE( req->get_type() == msg_type::install_snapshot_request );
-        CHK_TRUE( s1.fNet->execReqResp(s2_addr) );
-        if (!s2.raftServer->is_receiving_snapshot()) break;
-    }
+    CHK_Z( receive_leader_request(s1, s2, via_snapshot) );
     CHK_EQ( term, s2.raftServer->get_term() );
-    CHK_GTEQ( s2.raftServer->get_committed_log_idx(),
-              s1.raftServer->get_last_snapshot_idx() );
 
-    // S2 times out before any append. Its new pre-vote reaches every peer.
+    // S2 times out before the next request of S1.
+    // Its new pre-vote reaches every peer.
     s2.fTimer->invoke( timer_task_type::election_timer );
-    CHK_EQ( term, s2.raftServer->get_term() );
     CHK_EQ( 1, s2.fNet->getNumPendingReqs(s1_addr) );
     CHK_EQ( 1, s2.fNet->getNumPendingReqs(s3_addr) );
 
@@ -1735,6 +1471,153 @@ int pending_prevote_grant_after_accepting_leader_snapshot_test() {
     s1.raftServer->shutdown();
     s2.raftServer->shutdown();
     s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+int grace_period_prevote_after_leader_request_test(bool via_snapshot) {
+    // A pre-vote that succeeded while the grace period of a lagging state
+    // machine held the vote back ends when the server gets a request of the
+    // leader: a later election timeout of the same term pre-votes again.
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    for (RaftPkg* pp: pkgs) {
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        if (via_snapshot) param.snapshot_distance_ = 5;
+        if (pp == &s2) param.grace_period_of_lagging_state_machine_ = 60 * 1000;
+        pp->raftServer->update_params(param);
+    }
+
+    const uint64_t term = s2.raftServer->get_term();
+
+    // The state machine of S2 lags behind the commit index.
+    s2.raftServer->pause_state_machine_execution();
+    std::string test_msg = "test";
+    ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
+    msg->put(test_msg);
+    s1.raftServer->append_entries( {msg} );
+    s1.fNet->execReqResp();
+    s1.fNet->execReqResp();
+    CHK_Z( wait_for_sm_exec({&s1, &s3}, COMMIT_TIMEOUT_SEC) );
+    CHK_GT( s2.raftServer->get_target_committed_log_idx(),
+            s2.raftServer->get_committed_log_idx() );
+
+    if (via_snapshot) CHK_Z( fall_behind_log_start(s1, s2, s3) );
+
+    stop_hearing_leader(s3, pkgs);
+
+    // The pre-vote of S2 succeeds, the grace period holds the vote back.
+    s2.fTimer->invoke( timer_task_type::election_timer );
+    CHK_TRUE( s2.fNet->execReqResp(s1_addr) );
+    CHK_TRUE( s2.fNet->execReqResp(s3_addr) );
+    CHK_EQ( term, s2.raftServer->get_term() );
+    CHK_Z( s2.fNet->getNumPendingReqs(s1_addr) );
+    CHK_Z( s2.fNet->getNumPendingReqs(s3_addr) );
+    CHK_FALSE( s2.raftServer->is_leader() );
+
+    // The state machine of S2 catches up.
+    s2.raftServer->resume_state_machine_execution();
+    CHK_Z( wait_for_sm_exec({&s2}, COMMIT_TIMEOUT_SEC) );
+
+    CHK_Z( receive_leader_request(s1, s2, via_snapshot) );
+    CHK_EQ( term, s2.raftServer->get_term() );
+
+    // S2 times out before the next request of S1 and pre-votes again.
+    s2.fTimer->invoke( timer_task_type::election_timer );
+    CHK_EQ( term, s2.raftServer->get_term() );
+    CHK_EQ( 1, s2.fNet->getNumPendingReqs(s1_addr) );
+    CHK_TRUE( s2.fNet->getFirstPendingReq(s1_addr)->get_type() ==
+              msg_type::pre_vote_request );
+
+    // S1 denies it and stays the leader.
+    CHK_TRUE( s2.fNet->execReqResp(s1_addr) );
+    CHK_EQ( term, s2.raftServer->get_term() );
+    CHK_TRUE( s1.raftServer->is_leader() );
+    s2.fNet->makeReqFailAll(s3_addr);
+
+    print_stats(pkgs);
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+int late_prevote_grants_after_leader_request_test() {
+    // With five voters, the grants to a pre-vote that ended when the server
+    // got a request of the leader are a quorum on their own, and must not
+    // start a vote.
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+    std::string s4_addr = "S4";
+    std::string s5_addr = "S5";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    RaftPkg s4(f_base, 4, s4_addr);
+    RaftPkg s5(f_base, 5, s5_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3, &s4, &s5};
+    std::vector<std::string> granting = {s3_addr, s4_addr, s5_addr};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    const uint64_t term = s2.raftServer->get_term();
+
+    stop_hearing_leader(s3, pkgs);
+    stop_hearing_leader(s4, pkgs);
+    stop_hearing_leader(s5, pkgs);
+
+    // S2 pre-votes: S1 denies, the grants of S3, S4 and S5 stay in flight.
+    s2.fTimer->invoke( timer_task_type::election_timer );
+    CHK_TRUE( s2.fNet->execReqResp(s1_addr) );
+    for (const std::string& addr: granting) {
+        CHK_TRUE( s2.fNet->delieverReqTo(addr) );
+        CHK_EQ( 1, s2.fNet->getNumPendingResps(addr) );
+        CHK_TRUE( s2.fNet->getFirstPendingResp(addr)->get_accepted() );
+    }
+    CHK_EQ( term, s2.raftServer->get_term() );
+
+    CHK_Z( receive_leader_request(s1, s2, false) );
+
+    // The three grants arrive and do not start a vote.
+    for (const std::string& addr: granting) {
+        CHK_TRUE( s2.fNet->handleStaleRespFrom(addr) );
+    }
+    CHK_EQ( term, s2.raftServer->get_term() );
+    CHK_Z( s2.fNet->getNumPendingReqs(s1_addr) );
+    for (const std::string& addr: granting) {
+        CHK_Z( s2.fNet->getNumPendingReqs(addr) );
+    }
+    CHK_TRUE( s1.raftServer->is_leader() );
+
+    print_stats(pkgs);
+
+    for (RaftPkg* pp: pkgs) pp->raftServer->shutdown();
 
     f_base->destroy();
 
@@ -2028,8 +1911,13 @@ int stale_prevote_resp_test(bool same_term) {
         CHK_EQ( 3, s2.raftServer->get_leader() );
     }
 
-    // The answer to S2's (now outdated) pre-vote arrives.
-    CHK_TRUE( s2.fNet->handleRespFrom(s3_addr) );
+    // The answer to S2's (now outdated) pre-vote arrives. If S2 accepted
+    // S3 while a candidate, it arrives on a replaced client.
+    if (same_term) {
+        CHK_TRUE( s2.fNet->handleStaleRespFrom(s3_addr) );
+    } else {
+        CHK_TRUE( s2.fNet->handleRespFrom(s3_addr) );
+    }
 
     // S2 must not have started an election.
     CHK_EQ( term + 1, s2.raftServer->get_term() );
@@ -2069,19 +1957,24 @@ int prevote_resp_during_forced_vote_test() {
     s3.fNet->makeReqFailAll(s1_addr);
     s3.fNet->makeReqFailAll(s2_addr);
 
-    // S2 pre-votes in `term`. The leader S1 denies it, S3 grants it;
-    // the answer from S3 is still in flight.
-    s2.fTimer->invoke( timer_task_type::election_timer );
-    s2.fNet->execReqResp(s1_addr);
-    s2.fNet->delieverReqTo(s3_addr);
-    CHK_EQ( term, s2.raftServer->get_term() );
-
-    // S1 hands the leadership to S2: S2 accepts S1's append, S1 resigns and
-    // sends the takeover, and S2 starts a forced vote of `term + 1`.
+    // S1 hands the leadership to S2: S2 accepts S1's append, and S1 has not
+    // seen the answer yet.
     s1.raftServer->yield_leadership(false, 2);
     s1.fTimer->invoke( timer_task_type::heartbeat_timer );
     s1.fNet->makeReqFailAll(s3_addr);
-    s1.fNet->execReqResp(s2_addr);
+    CHK_TRUE( s1.fNet->delieverReqTo(s2_addr) );
+
+    // S2 pre-votes in `term`. The leader S1 denies it, S3 grants it;
+    // the answer from S3 is still in flight.
+    s2.fTimer->invoke( timer_task_type::election_timer );
+    CHK_TRUE( s2.fNet->execReqResp(s1_addr) );
+    CHK_TRUE( s2.fNet->delieverReqTo(s3_addr) );
+    CHK_TRUE( s2.fNet->getFirstPendingResp(s3_addr)->get_accepted() );
+    CHK_EQ( term, s2.raftServer->get_term() );
+
+    // S1 gets the answer, resigns and sends the takeover, and S2 starts a
+    // forced vote of `term + 1`.
+    CHK_TRUE( s1.fNet->handleRespFrom(s2_addr) );
     s1.fNet->execReqResp(s2_addr);
     CHK_EQ( term + 1, s2.raftServer->get_term() );
     CHK_FALSE( s1.raftServer->is_leader() );
@@ -2160,17 +2053,16 @@ int main(int argc, char** argv) {
     ts.doTest( "temporary leader test",
                temporary_leader_test );
 
-    ts.doTest( "pending pre-vote grant after accepting the leader test",
-               pending_prevote_grant_after_accepting_leader_test );
+    ts.doTest( "pending pre-vote grant after a leader request test",
+               pending_prevote_grant_after_leader_request_test,
+               TestRange<bool>({false, true}) );
 
-    ts.doTest( "grace period pre-vote after accepting the leader test",
-               grace_period_prevote_after_accepting_leader_test );
+    ts.doTest( "grace period pre-vote after a leader request test",
+               grace_period_prevote_after_leader_request_test,
+               TestRange<bool>({false, true}) );
 
-    ts.doTest( "grace period pre-vote after accepting the leader snapshot test",
-               grace_period_prevote_after_accepting_leader_snapshot_test );
-
-    ts.doTest( "pending pre-vote grant after accepting the leader snapshot test",
-               pending_prevote_grant_after_accepting_leader_snapshot_test );
+    ts.doTest( "late pre-vote grants after a leader request test",
+               late_prevote_grants_after_leader_request_test );
 
     ts.doTest( "new leader ignores earlier term match test",
                new_leader_ignores_earlier_term_match_test );
