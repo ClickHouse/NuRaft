@@ -960,6 +960,14 @@ void raft_server::on_log_compacted(ulong log_idx,
     // Place holder. Just move forward.
 }
 
+static bool same_members(const cluster_config& a, const cluster_config& b) {
+    if (a.get_servers().size() != b.get_servers().size()) return false;
+    for (const ptr<srv_config>& s: a.get_servers()) {
+        if (!b.get_server(s->get_id())) return false;
+    }
+    return true;
+}
+
 void raft_server::reconfigure(const ptr<cluster_config>& new_config) {
     ptr<cluster_config> cur_config = get_config();
     p_in( "new config log idx %" PRIu64 ", prev log idx %" PRIu64 ", "
@@ -1116,6 +1124,21 @@ void raft_server::reconfigure(const ptr<cluster_config>& new_config) {
             // commit index, S3 will be just force removed.
             const ptr<peer>& pp = pit->second;
 
+            if ( role_ == srv_role::leader && !srv_to_leave_ &&
+                 new_config->get_log_idx() < index_at_becoming_leader_ &&
+                 uncommitted_config_ &&
+                 same_members(*new_config, *uncommitted_config_) ) {
+                // The removal of an earlier leader that may still wait for the
+                // server: take it over, so that the server gets this commit.
+                pp->set_leave_flag();
+                pp->reset_resp_timer();
+                srv_to_leave_ = pp;
+                srv_to_leave_target_idx_ = new_config->get_log_idx();
+                p_in("server %d is removed by config %" PRIu64 " of an earlier "
+                     "leader, set srv_to_leave_",
+                     srv_removed, srv_to_leave_target_idx_);
+            }
+
             if (role_ == srv_role::leader && srv_to_leave_ &&
                 srv_to_leave_->get_id() == srv_removed) {
                 // If leader, keep the to-be-removed server in peer list
@@ -1127,9 +1150,10 @@ void raft_server::reconfigure(const ptr<cluster_config>& new_config) {
                     clear_snapshot_sync_ctx(*srv_to_leave_);
                 }
             } else {
-                // Not the leader, or `srv_to_leave_` is NULL or another
-                // server, so nothing waits for the catch-up or the leave
-                // timeout of this server. Remove it now.
+                // Not the leader, `srv_to_leave_` is another server, or this
+                // leadership does not continue a removal of an earlier one,
+                // so nothing waits for the catch-up or the leave timeout of
+                // this server. Remove it now.
                 if (!srv_to_leave_) {
                     p_in("srv_to_leave_ is currently empty "
                          "on config for removing %d",
