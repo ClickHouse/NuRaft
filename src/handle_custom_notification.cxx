@@ -309,6 +309,9 @@ ptr<resp_msg> raft_server::handle_slow_member_backpressure_request
         return resp;
     }
 
+    ptr<slow_member_backpressure_msg> bp_msg =
+        slow_member_backpressure_msg::deserialize(*msg->ctx_);
+
     if (req.get_term() < state_->get_term()) {
         // An old term means the sender is behind, so its view of who leads
         // is not to be trusted either. Only the leader applies the setting,
@@ -320,13 +323,10 @@ ptr<resp_msg> raft_server::handle_slow_member_backpressure_request
     }
 
     // A newer term proves that this server is behind, and that it is not the
-    // leader any more even if it still thinks so. Step down before looking at
+    // leader any more even if it still thinks so. Step down before acting on
     // the request, so that a deposed leader does not apply a setting only a
     // leader may hold.
     update_term(req.get_term());
-
-    ptr<slow_member_backpressure_msg> bp_msg =
-        slow_member_backpressure_msg::deserialize(*msg->ctx_);
 
     if (is_leader()) {
         // A follower asks this leader to change the setting. Only the leader
