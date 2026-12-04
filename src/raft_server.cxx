@@ -1788,6 +1788,7 @@ void raft_server::become_follower() {
     // stop hb for all peers
     p_in("[BECOME FOLLOWER] term %" PRIu64 "", state_->get_term());
     ptr<raft_params> params = ctx_->get_params();
+    const bool was_candidate = role_ == srv_role::candidate;
 
     // Only a leader acts on the slow member backpressure, so a server that is
     // no longer the leader must not keep reporting it as on. Together with the
@@ -1870,6 +1871,21 @@ void raft_server::become_follower() {
 
         // NOTE: sm watchers are not reset here, as state machine commit can be
         //       executed regardless of the role.
+    }
+
+    if (was_candidate) {
+        // Leaving the candidate role ends the pre-vote: reset it, and drop its
+        // answers still in flight with a new client for every peer, voter or not.
+        pre_vote_.reset(state_->get_term());
+        ptr<cluster_config> c_config = get_config();
+        for (auto& entry: peers_) {
+            ptr<peer> pp = entry.second;
+            ptr<srv_config> s_config = c_config->get_server(pp->get_id());
+            if (!s_config) continue;
+            p_in("reset RPC client for peer %d, as the pre-vote has ended",
+                 pp->get_id());
+            pp->recreate_rpc(s_config, *ctx_, true);
+        }
     }
 
     restart_election_timer();
@@ -2227,8 +2243,9 @@ bool raft_server::update_srv_config(const srv_config& new_config) {
         return false;
     }
 
-    if (config_changing_) {
-        p_wn("cannot update server config: previous config has not committed yet");
+    cmd_result_code admission = admit_membership_change();
+    if (admission != cmd_result_code::OK) {
+        p_wn("cannot update server config: refused with code %d", (int)admission);
         return false;
     }
 

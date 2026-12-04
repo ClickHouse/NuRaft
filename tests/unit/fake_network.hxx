@@ -76,7 +76,7 @@ public:
 
     // Similar to `deliverReqTo`, but delivers request from the stale connections.
     // The response as a result of the request will be ignored.
-    bool delieverStaleReqTo(const std::string& endpoint);
+    bool delieverStaleReqTo(const std::string& endpoint, bool keep_resp = false);
 
     void delieverAllTo(const std::string& endpoint);
 
@@ -438,6 +438,13 @@ public:
 
     ptr<peer> getServerToJoin(raft_server* srv) {
         return get_srv_to_join(srv);
+    }
+
+    void ageServerToJoinActivity(raft_server* srv, int64_t ms) {
+        ptr<peer> joiner = get_srv_to_join(srv);
+        if (joiner) {
+            age_peer_activity(joiner, ms);
+        }
     }
 
     void handleExtendedResp(raft_server* srv, ptr<resp_msg> resp) {
