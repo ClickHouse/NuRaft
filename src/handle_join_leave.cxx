@@ -212,6 +212,8 @@ ptr<resp_msg> raft_server::handle_join_cluster_req(req_msg& req) {
         return resp;
     }
 
+    ptr<cluster_config> c_config = cluster_config::deserialize(entries[0]->get_buf());
+
     // Handle Race Condition: Simultaneous Add Server
     // Problem: Two single-node clusters try to add each other at the same time.
     // Both set srv_to_join_ (busy state) and send JoinRequests.
@@ -269,7 +271,6 @@ ptr<resp_msg> raft_server::handle_join_cluster_req(req_msg& req) {
     follower_param.ctx = &my_term;
     (void) ctx_->cb_func_.call(cb_func::BecomeFollower, &follower_param);
 
-    ptr<cluster_config> c_config = cluster_config::deserialize(entries[0]->get_buf());
     // WARNING: We should make cluster config durable here. Otherwise, if
     //          this server gets restarted before receiving the first
     //          committed config (the first config that includes this server),
