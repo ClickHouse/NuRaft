@@ -3187,10 +3187,11 @@ int priority_change_after_losing_leadership_test() {
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
+    CHK_TRUE( s1.raftServer->is_leader() );
 
-    ptr<FakeNetwork> c_net = cs_new<FakeNetwork>("client", f_base);
-    f_base->addNetwork(c_net);
-    c_net->create_client("S1");
+    raft_params param = s1.raftServer->get_current_params();
+    param.auto_forwarding_ = true;
+    s1.raftServer->update_params(param);
 
     // A vote request of a higher term makes S1 a follower, and `leader_`
     // still names S1.
@@ -3200,12 +3201,8 @@ int priority_change_after_losing_leadership_test() {
                             ( term + 1, msg_type::request_vote_request, 2, 1,
                               s1.raftServer->get_last_log_term(), last_idx,
                               s1.raftServer->get_committed_log_idx() );
-    rpc_handler ignore_resp = []( ptr<resp_msg>& resp,
-                                  ptr<rpc_exception>& err ) -> int {
-        return 0;
-    };
-    c_net->findClient("S1")->send( vote_req, ignore_resp );
-    c_net->execReqResp();
+    bool accepted = true;
+    CHK_Z( deliver_by_hand(s2, s1, vote_req, accepted) );
     CHK_EQ( term + 1, s1.raftServer->get_term() );
     CHK_FALSE( s1.raftServer->is_leader() );
 
@@ -3226,17 +3223,8 @@ int priority_change_after_losing_leadership_test() {
     ss.put_i32(10);
     prio_req->log_entries().push_back
         ( cs_new<log_entry>(term, buf, log_val_type::custom) );
-    bool invoked = false;
-    bool accepted = true;
-    rpc_handler prio_handler = [&invoked, &accepted]( ptr<resp_msg>& resp,
-                                                      ptr<rpc_exception>& err ) -> int {
-        invoked = true;
-        accepted = resp && resp->get_accepted();
-        return 0;
-    };
-    c_net->findClient("S1")->send( prio_req, prio_handler );
-    c_net->execReqResp();
-    CHK_TRUE( invoked );
+    accepted = true;
+    CHK_Z( deliver_by_hand(s3, s1, prio_req, accepted) );
     CHK_FALSE( accepted );
     CHK_EQ( last_idx, s1.raftServer->get_last_log_idx() );
 
