@@ -1706,6 +1706,69 @@ int stale_term_catch_up_requests_test()
     return 0;
 }
 
+int equal_term_join_keeps_vote_test()
+{
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    RaftPkg s4(f_base, 4, "S4");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    ulong old_term = 0;
+    ulong new_term = 0;
+    CHK_Z( hand_leadership_to_s2(pkgs, old_term, new_term) );
+
+    // S2 invites S3 again in `new_term`, as after removing it. S3 accepts
+    // the join and keeps its vote for S2.
+    bool accepted = false;
+    CHK_Z( deliver_by_hand(s2, s3, make_join_req(s2, s3, new_term), accepted) );
+    CHK_TRUE( accepted );
+    CHK_EQ( new_term, s3.getTestMgr()->read_state()->get_term() );
+    CHK_EQ( s2.myId, s3.getTestMgr()->read_state()->get_voted_for() );
+
+    // S3 cannot vote twice in `new_term`: it denies S1, then grants the same
+    // request to S2, so the denial is not the log check.
+    auto make_vote_req = [&](RaftPkg& candidate) {
+        return cs_new<req_msg>(new_term,
+                               msg_type::request_vote_request,
+                               candidate.myId,
+                               s3.myId,
+                               s3.raftServer->get_last_log_term(),
+                               s3.raftServer->get_last_log_idx(),
+                               s3.raftServer->get_committed_log_idx());
+    };
+    CHK_Z( deliver_by_hand(s1, s3, make_vote_req(s1), accepted) );
+    CHK_FALSE( accepted );
+    CHK_Z( deliver_by_hand(s2, s3, make_vote_req(s2), accepted) );
+    CHK_TRUE( accepted );
+
+    // S4 voted for itself in its own lower term. Joining S2 moves it to
+    // `new_term`, where it has not voted.
+    CHK_Z( launch_servers( {&s4} ) );
+    CHK_Z( wait_for_sm_exec( {&s4}, COMMIT_TIMEOUT_SEC ) );
+    CHK_EQ( s4.myId, s4.getTestMgr()->read_state()->get_voted_for() );
+    CHK_GT( new_term, s4.raftServer->get_term() );
+    ptr<raft_result> ret =
+        s2.raftServer->add_srv( *(s4.getTestMgr()->get_srv_config()) );
+    CHK_TRUE( ret->get_accepted() );
+    CHK_TRUE( s2.fNet->delieverReqTo(s4.myEndpoint) );
+    CHK_TRUE( s2.fNet->handleRespFrom(s4.myEndpoint) );
+    CHK_TRUE( s4.getTestMgr()->read_state()->is_catching_up() );
+    CHK_EQ( new_term, s4.getTestMgr()->read_state()->get_term() );
+    CHK_EQ( -1, s4.getTestMgr()->read_state()->get_voted_for() );
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+    s4.raftServer->shutdown();
+    f_base->destroy();
+
+    return 0;
+}
+
 int stale_term_leave_request_test()
 {
     reset_log_files();
@@ -5295,6 +5358,9 @@ int main(int argc, char** argv) {
 
     ts.doTest( "stale term catch up requests test",
                stale_term_catch_up_requests_test );
+
+    ts.doTest( "equal term join keeps vote test",
+               equal_term_join_keeps_vote_test );
 
     ts.doTest( "stale term leave request test",
                stale_term_leave_request_test );
