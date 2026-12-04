@@ -116,6 +116,13 @@ protected:
     }
 
     /**
+     * Get the role of a raft_server (for testing).
+     */
+    static srv_role get_role(raft_server* srv) {
+        return srv->role_;
+    }
+
+    /**
      * Get the last snapshot from a raft_server (for testing).
      */
     static ptr<snapshot> get_last_snapshot(raft_server* srv) {

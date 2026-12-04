@@ -1193,7 +1193,9 @@ void raft_server::reconfigure(const ptr<cluster_config>& new_config) {
          new_config->get_log_idx(), new_config->get_prev_log_idx(),
          str_buf2.str().c_str(), id_, leader_.load(), state_->get_term());
 
-    update_target_priority();
+    // A config change is not a message from the leader: only the leader
+    // itself is marked alive.
+    update_target_priority(is_leader());
 }
 
 void raft_server::remove_peer_from_peers(const ptr<peer>& pp) {

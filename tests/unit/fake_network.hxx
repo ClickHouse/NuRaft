@@ -243,6 +243,10 @@ public:
         return is_out_of_log_range(srv);
     }
 
+    srv_role getServerRole(raft_server* srv) {
+        return get_role(srv);
+    }
+
     bool hasPeerSnapshotSyncCtx(raft_server* srv, int32 peer_id) {
         auto& peers = get_peers(srv);
         auto it = peers.find(peer_id);
