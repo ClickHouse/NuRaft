@@ -1892,7 +1892,8 @@ protected:
 
     /**
      * Term whose leader is proven invalid, because it tried to roll back
-     * committed logs. All `AppendEntries` requests of this term are denied.
+     * committed logs. All `AppendEntries` and `InstallSnapshot` requests of this
+     * term are denied, except snapshots to a server catching up for a join.
      * 0 if there is none. Accessed only under `lock_`.
      */
     ulong rejected_leader_term_;
