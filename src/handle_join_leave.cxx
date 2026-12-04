@@ -194,6 +194,12 @@ ptr<resp_msg> raft_server::handle_join_cluster_req(req_msg& req) {
                            msg_type::join_cluster_response,
                            id_,
                            req.get_src() );
+    if (req.get_dst() != id_) {
+        p_wn("ignore join cluster request from %d to server %d, my id %d",
+             req.get_src(), req.get_dst(), id_);
+        return resp;
+    }
+
     if ( entries.size() != 1 ||
          entries[0]->get_val_type() != log_val_type::conf ) {
         p_in("receive an invalid JoinClusterRequest as the log entry value "

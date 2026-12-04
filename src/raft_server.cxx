@@ -1986,6 +1986,15 @@ void raft_server::handle_ext_resp(ptr<resp_msg>& resp, ptr<rpc_exception>& err) 
         }
     }
 
+    if ( resp &&
+         source_peer &&
+         source_peer == srv_to_join_ &&
+         resp->get_src() != srv_to_join_->get_id() ) {
+        p_wn("ignore extended RPC result from server %d at the endpoint of "
+             "server %d", resp->get_src(), srv_to_join_->get_id());
+        return;
+    }
+
     if (is_stale_rpc_result(resp, err)) {
         return;
     }
