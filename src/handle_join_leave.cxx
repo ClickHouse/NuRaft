@@ -682,9 +682,9 @@ void raft_server::rm_srv_from_cluster(int32 srv_id) {
     new_conf->set_async_replication
               ( cur_conf->is_async_replication() );
 
+    store_config_entry(new_conf);
     config_changing_ = true;
     uncommitted_config_ = new_conf;
-    store_config_entry(new_conf);
 
     p_in( "removed server %d from configuration and "
           "save the configuration to log store at %" PRIu64,

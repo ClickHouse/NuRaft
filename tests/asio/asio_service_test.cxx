@@ -2590,43 +2590,77 @@ int config_entry_index_race_test() {
 
     // In the default `dual_mutex` mode, client appends take only `cli_lock_`,
     // so they race with the config entries that `set_user_ctx` appends.
-    std::atomic<bool> stop(false);
+    // Each `set_user_ctx` waits for a client entry appended after the
+    // previous one.
+    const size_t NUM_APPENDS = 2000;
+    std::atomic<size_t> num_accepted(0);
+    std::atomic<size_t> num_appenders_done(0);
+    std::atomic<size_t> num_ctx_changes(0);
+    std::atomic<size_t> num_ctx_changes_at_first_done(0);
+    std::atomic<bool> ctx_thread_started(false);
+    // `1 +` the largest `num_ctx_changes` seen by an accepted append when it started.
+    std::atomic<size_t> appended_after(0);
     auto appender = [&]() {
-        for (uint64_t ii = 0; !stop; ++ii) {
+        while (!ctx_thread_started) std::this_thread::yield();
+        for (size_t ii = 0; ii < NUM_APPENDS; ++ii) {
+            size_t started_after = num_ctx_changes + 1;
             std::string test_msg = "app" + std::to_string(ii);
             ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
             msg->put(test_msg);
-            s1.raftServer->append_entries( {msg} );
+            if (!s1.raftServer->append_entries( {msg} )->get_accepted()) continue;
+            ++num_accepted;
+            size_t cur = appended_after;
+            while ( cur < started_after &&
+                    !appended_after.compare_exchange_weak(cur, started_after) ) {}
+        }
+        if (num_appenders_done++ == 0) {
+            num_ctx_changes_at_first_done = num_ctx_changes.load();
         }
     };
     std::thread t1(appender);
     std::thread t2(appender);
     std::thread t3([&]() {
-        for (uint64_t ii = 0; !stop; ++ii) {
-            s1.raftServer->set_user_ctx("ctx" + std::to_string(ii));
-            TestSuite::sleep_us(300);
+        ctx_thread_started = true;
+        while (num_appenders_done < 2) {
+            if (appended_after <= num_ctx_changes) {
+                std::this_thread::yield();
+                continue;
+            }
+            s1.raftServer->set_user_ctx("ctx" + std::to_string(num_ctx_changes.load()));
+            ++num_ctx_changes;
         }
     });
-    TestSuite::sleep_sec(2, "racing client appends with config entries");
-    stop = true;
     t1.join();
     t2.join();
     t3.join();
+    CHK_EQ( 2 * NUM_APPENDS, num_accepted.load() );
+    CHK_GT( num_ctx_changes_at_first_done.load(), 0 );
 
+    // Every config entry is stored at the index it names, links to the config
+    // entry before it, and has a client entry between them.
     ptr<log_store> ls = s1.getTestMgr()->load_log_store();
-    size_t num_confs = 0;
+    uint64_t last_conf_idx = 0;
+    size_t num_apps_since_conf = 0;
+    size_t num_ctx_confs = 0;
     for (uint64_t ii = ls->start_index(); ii < ls->next_slot(); ++ii) {
         ptr<log_entry> le = ls->entry_at(ii);
-        if (le->get_val_type() != log_val_type::conf) continue;
-        ++num_confs;
+        if (le->get_val_type() != log_val_type::conf) {
+            ++num_apps_since_conf;
+            continue;
+        }
         ptr<cluster_config> conf = cluster_config::deserialize(le->get_buf());
         CHK_EQ( ii, conf->get_log_idx() );
-        uint64_t prev = conf->get_prev_log_idx();
-        if (prev >= ls->start_index()) {
-            CHK_EQ( log_val_type::conf, ls->entry_at(prev)->get_val_type() );
+        if (last_conf_idx) {
+            CHK_EQ( last_conf_idx, conf->get_prev_log_idx() );
         }
+        if (!conf->get_user_ctx().empty()) {
+            ++num_ctx_confs;
+            CHK_GT( num_apps_since_conf, 0 );
+        }
+        last_conf_idx = ii;
+        num_apps_since_conf = 0;
     }
-    CHK_GT( num_confs, 10 );
+    CHK_EQ( num_ctx_changes.load(), num_ctx_confs );
 
     s1.raftServer->shutdown();
     s2.raftServer->shutdown();

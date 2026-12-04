@@ -41,7 +41,7 @@ bool raft_server::set_priority_v2(const int srv_id,
     p_in("set_priority_v2 called for server %d to new priority %d",
          srv_id, new_priority);
 
-    if (id_ != leader_) {
+    if (!is_leader()) {
         p_in("Got set_priority request but I'm not a leader: my ID %d, leader %d",
              id_, leader_.load());
 
@@ -106,7 +106,7 @@ raft_server::set_priority(const int srv_id,
                           bool broadcast_when_leader_exists) {
     recur_lock(lock_);
 
-    if (id_ != leader_) {
+    if (!is_leader()) {
         p_in("Got set_priority request but I'm not a leader: my ID %d, leader %d",
              id_, leader_.load());
 
@@ -152,11 +152,10 @@ bool raft_server::append_priority_change(const int srv_id,
          srv_id, s_conf->get_priority(), new_priority);
     s_conf->set_priority(new_priority);
 
-    config_changing_ = true;
-    uncommitted_config_ = cloned_config;
-
     // Create a log for new configuration, it should be replicated.
     store_config_entry(cloned_config);
+    config_changing_ = true;
+    uncommitted_config_ = cloned_config;
     request_append_entries();
     return true;
 }
@@ -270,7 +269,7 @@ ptr<resp_msg> raft_server::handle_priority_change_req_v2(req_msg& req) {
             id_,
             req.get_src() ) );
 
-    if (id_ != leader_) {
+    if (!is_leader()) {
         p_wn("not a leader, cannot handle priority change request");
         return resp;
     }

@@ -2380,6 +2380,7 @@ ulong raft_server::store_log_entry(ptr<log_entry>& entry, ulong index) {
 }
 
 ulong raft_server::store_config_entry(ptr<cluster_config>& conf) {
+    assert(role_ == srv_role::leader);
     // A client append must not take the slot between `next_slot()` and the append.
     recur_lock(cli_lock_);
     conf->set_log_idx(log_store_->next_slot());
