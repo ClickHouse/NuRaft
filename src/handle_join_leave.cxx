@@ -260,7 +260,9 @@ ptr<resp_msg> raft_server::handle_join_cluster_req(req_msg& req) {
     index_at_becoming_leader_ = 0;
     leader_ = req.get_src();
 
-    state_->set_voted_for(-1);
+    if (req.get_term() != state_->get_term()) {
+        state_->set_voted_for(-1);
+    }
     state_->set_term(req.get_term());
     ctx_->state_mgr_->save_state(*state_);
 
