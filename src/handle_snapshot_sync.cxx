@@ -404,7 +404,7 @@ ptr<resp_msg> raft_server::handle_install_snapshot_req(req_msg& req, std::unique
         done_ctx->pos(0);
         resp->set_ctx(done_ctx);
 
-    } else if (handle_snapshot_sync_req(*sync_req, req.get_term(), guard)) {
+    } else if (handle_snapshot_sync_req(*sync_req, guard)) {
         if (sync_req->get_snapshot().get_type() == snapshot::raw_binary) {
             // LCOV_EXCL_START
             // Raw binary: add received byte to offset.
@@ -421,8 +421,9 @@ ptr<resp_msg> raft_server::handle_install_snapshot_req(req_msg& req, std::unique
                                    sync_req->get_snapshot().get_last_log_idx() ) );
             }
         }
+    }
 
-    } else if (req.get_term() < state_->get_term()) {
+    if (req.get_term() < state_->get_term()) {
         // Reply at the current term, so that the deposed leader steps down.
         resp = cs_new<resp_msg>( state_->get_term(),
                                  msg_type::install_snapshot_response,
@@ -741,7 +742,7 @@ void raft_server::handle_install_snapshot_resp_new_member(resp_msg& resp) {
     sync_log_to_new_srv(srv_to_join_->get_next_log_idx());
 }
 
-bool raft_server::handle_snapshot_sync_req(snapshot_sync_req& req, ulong req_term, std::unique_lock<std::recursive_mutex>& guard) {
+bool raft_server::handle_snapshot_sync_req(snapshot_sync_req& req, std::unique_lock<std::recursive_mutex>& guard) {
  const auto handle_install_failure = [&]
  {
     ctx_->state_mgr_->system_exit(raft_err::N13_snapshot_install_failed);
@@ -823,10 +824,12 @@ bool raft_server::handle_snapshot_sync_req(snapshot_sync_req& req, ulong req_ter
     }
 
     if (is_last_obj) {
+        ulong last_obj_save = ++last_snp_obj_saves_;
+
         // let's pause committing in backgroud so it doesn't access logs
         // while they are being compacted
         guard.unlock();
-        pause_state_machine_execution();
+        snp_install_pauses_++;
         size_t wait_count = 0;
         while (!wait_for_state_machine_pause(500)) {
             p_in("waiting for state machine pause before applying snapshot: count %zu",
@@ -839,22 +842,14 @@ bool raft_server::handle_snapshot_sync_req(snapshot_sync_req& req, ulong req_ter
             explicit ExecAutoResume(std::function<void()> func) : clean_func_(func) {}
             ~ExecAutoResume() { clean_func_(); }
             std::function<void()> clean_func_;
-        } exec_auto_resume([this](){ resume_state_machine_execution(); });
+        } exec_auto_resume([this](){
+            snp_install_pauses_--;
+            wake_up_sm_commit();
+        });
 
         // `lock_` was released above, `shutdown()` may have run meanwhile.
         if (stopping_) {
             p_wn("server is shutting down, do not apply the snapshot");
-            return false;
-        }
-
-        if (req_term < state_->get_term()) {
-            p_wn( "term %" PRIu64 " is above the request's term %" PRIu64
-                  " after the commit pause, skip applying snapshot (idx %" PRIu64
-                  ", term %" PRIu64 ")",
-                  state_->get_term(),
-                  req_term,
-                  req.get_snapshot().get_last_log_idx(),
-                  req.get_snapshot().get_last_log_term() );
             return false;
         }
 
@@ -867,18 +862,18 @@ bool raft_server::handle_snapshot_sync_req(snapshot_sync_req& req, ulong req_ter
             return true;
         }
 
+        if (last_snp_obj_saves_ != last_obj_save || role_ != srv_role::follower) {
+            p_wn( "another snapshot's last object was saved after this one, or "
+                  "this server is not a follower anymore, skip applying snapshot "
+                  "(idx %" PRIu64 ", term %" PRIu64 ")",
+                  req.get_snapshot().get_last_log_idx(),
+                  req.get_snapshot().get_last_log_term() );
+            return false;
+        }
+
         state_->set_receiving_snapshot(false);
         ctx_->state_mgr_->save_state(*state_);
         p_in("clear receiving snapshot flag");
-
-        // Only follower will run this piece of code, but let's check it again
-        if (role_ != srv_role::follower) {
-            // LCOV_EXCL_START
-            p_er("bad server role for applying a snapshot, exit for debugging");
-            ctx_->state_mgr_->system_exit(raft_err::N11_not_follower_for_snapshot);
-            _sys_exit(-1);
-            // LCOV_EXCL_STOP
-        }
 
         p_in( "successfully receive a snapshot (idx %" PRIu64 " term %" PRIu64
               ") from leader",

@@ -48,7 +48,7 @@ public:
         std::unique_lock<std::recursive_mutex> guard(lock_);
         role_ = srv_role::leader;
         quick_commit_index_ = req.get_snapshot().get_last_log_idx();
-        bool ret = handle_snapshot_sync_req(req, state_->get_term(), guard);
+        bool ret = handle_snapshot_sync_req(req, guard);
         state_->set_receiving_snapshot(false);
         return ret;
     }
@@ -89,6 +89,8 @@ public:
 class LastObjectRaceSm : public raft_functional_common::TestSm
 {
 public:
+    static const size_t WAIT_LIMIT_MS = 10000;
+
     raft_server* server = nullptr;
     ulong blockIdx = 0;
     nuraft::EventAwaiter commitStarted;
@@ -98,6 +100,7 @@ public:
     std::mutex recordLock;
     ulong pendingIdx = 0;
     ulong pendingTerm = 0;
+    std::string saves;
     std::string applies;
     size_t unpausedApplies = 0;
 
@@ -106,7 +109,7 @@ public:
         if (log_idx == blockIdx)
         {
             commitStarted.invoke();
-            releaseCommit.wait();
+            releaseCommit.wait_ms(WAIT_LIMIT_MS);
         }
         return raft_functional_common::TestSm::commit(log_idx, data);
     }
@@ -122,6 +125,8 @@ public:
             std::lock_guard<std::mutex> l(recordLock);
             pendingIdx = s.get_last_log_idx();
             pendingTerm = s.get_last_log_term();
+            if (!saves.empty()) saves += ", ";
+            saves += std::to_string(pendingIdx);
         }
         raft_functional_common::TestSm::save_logical_snp_obj(
             s, obj_id, data, is_first_obj, is_last_obj);
@@ -2964,7 +2969,10 @@ static ptr<req_msg> make_install_snapshot_req(ulong term,
     return req;
 }
 
-int snapshot_last_object_from_older_term_test() {
+// The newer request is: 0 - a newer leader's transfer, 1 - the same leader's
+// transfer after a reconnect, 2 - a newer leader's transfer of a snapshot
+// above the older one, 3 - a newer leader's heartbeat, which saves nothing.
+int snapshot_last_object_saved_during_pause_test(size_t variant) {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
 
@@ -3005,46 +3013,62 @@ int snapshot_last_object_from_older_term_test() {
     s1.fNet->execReqResp();
     s1.fNet->execReqResp();
     CHK_Z( wait_for_sm_exec( {&s1, &s2}, COMMIT_TIMEOUT_SEC ) );
-    s3_sm->commitStarted.wait();
+    s3_sm->commitStarted.wait_ms(LastObjectRaceSm::WAIT_LIMIT_MS);
     CHK_EQ( k, s3.raftServer->get_target_committed_log_idx() );
 
-    // The leader of term `t1` sends a snapshot above the one of the newer
-    // leader of term `t2`, so the older one is applied in either order.
+    // In variants 0 and 1 the older snapshot is above the newer one, so it is
+    // not covered in either relock order. In variant 2 it is covered when the
+    // newer one is applied first.
+    bool same_term = variant == 1;
+    bool term_only = variant == 3;
     ulong cur = s3.raftServer->get_term();
     ulong t1 = cur + 1;
-    ulong t2 = cur + 2;
-    ulong old_idx = k + 20;
-    ulong new_idx = k + 10;
+    ulong t2 = same_term ? t1 : cur + 2;
+    int new_src = same_term ? 1 : 2;
+    ulong old_idx = variant == 2 ? k + 10 : k + 20;
+    ulong new_idx = variant == 2 ? k + 20 : k + 10;
+    ulong applied_idx = term_only ? old_idx : new_idx;
     ptr<cluster_config> conf = s3.raftServer->get_config();
     ptr<req_msg> old_req =
         make_install_snapshot_req(t1, 1, 3, old_idx, cur, conf);
-    ptr<req_msg> new_req =
-        make_install_snapshot_req(t2, 2, 3, new_idx, cur, conf);
+    ptr<req_msg> new_req = term_only
+        ? cs_new<req_msg>( t2, msg_type::append_entries_request, 2, 3,
+                           cur, k, k )
+        : make_install_snapshot_req(t2, new_src, 3, new_idx, cur, conf);
     s3_sm->saved[old_idx];
     s3_sm->saved[new_idx];
 
     // The newer snapshot's last object is saved while the older one waits.
+    // No check before the joins: the threads must not outlive the test.
     ptr<resp_msg> old_resp;
     ptr<resp_msg> new_resp;
     std::thread old_thread([&]() { old_resp = s3.fNet->gotMsg(old_req); });
-    s3_sm->saved.at(old_idx).wait();
+    s3_sm->saved.at(old_idx).wait_ms(LastObjectRaceSm::WAIT_LIMIT_MS);
     std::thread new_thread([&]() { new_resp = s3.fNet->gotMsg(new_req); });
-    s3_sm->saved.at(new_idx).wait();
+    if (term_only) {
+        new_thread.join();
+    } else {
+        s3_sm->saved.at(new_idx).wait_ms(LastObjectRaceSm::WAIT_LIMIT_MS);
+    }
     s3_sm->releaseCommit.invoke();
     old_thread.join();
-    new_thread.join();
+    if (new_thread.joinable()) new_thread.join();
 
-    _msg("applies: %s\n", s3_sm->applies.c_str());
-    CHK_EQ( "applied " + std::to_string(new_idx), s3_sm->applies );
+    _msg("saves: %s, applies: %s\n",
+         s3_sm->saves.c_str(), s3_sm->applies.c_str());
+    CHK_EQ( term_only ? std::to_string(old_idx)
+                      : std::to_string(old_idx) + ", " + std::to_string(new_idx),
+            s3_sm->saves );
+    CHK_EQ( "applied " + std::to_string(applied_idx), s3_sm->applies );
     CHK_Z( s3_sm->unpausedApplies );
     CHK_NONNULL( old_resp.get() );
     CHK_FALSE( old_resp->get_accepted() );
     CHK_EQ( t2, old_resp->get_term() );
     CHK_NONNULL( new_resp.get() );
-    CHK_TRUE( new_resp->get_accepted() );
+    if (!term_only) CHK_TRUE( new_resp->get_accepted() );
     CHK_EQ( t2, s3.raftServer->get_term() );
-    CHK_EQ( new_idx, s3.raftServer->get_last_snapshot_idx() );
-    CHK_EQ( new_idx, s3.raftServer->get_committed_log_idx() );
+    CHK_EQ( applied_idx, s3.raftServer->get_last_snapshot_idx() );
+    CHK_EQ( applied_idx, s3.raftServer->get_committed_log_idx() );
     CHK_FALSE( s3.raftServer->is_state_machine_execution_paused() );
 
     print_stats(pkgs);
@@ -5064,8 +5088,9 @@ int main(int argc, char* argv[]) {
     ts.doTest( "snapshot install past log end clears config change test",
                snapshot_install_past_log_end_clears_config_change_test );
 
-    ts.doTest( "snapshot last object from older term test",
-               snapshot_last_object_from_older_term_test );
+    ts.doTest( "snapshot last object saved during pause test",
+               snapshot_last_object_saved_during_pause_test,
+               TestRange<size_t>({0, 1, 2, 3}) );
 
     ts.doTest( "snapshot install keeps commit pause test",
                snapshot_install_keeps_commit_pause_test );
