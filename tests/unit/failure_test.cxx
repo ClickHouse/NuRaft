@@ -1512,6 +1512,203 @@ static int wait_for_join(RaftPkg& s1,
     return 0;
 }
 
+int deny_leave_from_invalid_leader_test(bool leave_first) {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    size_t num_rejections = 0;
+    auto callback = [&](cb_func::Type type, cb_func::Param* param) {
+        if ( type == cb_func::Type::RejectedCommittedLogRollback &&
+             param->myId == 2 ) {
+            num_rejections++;
+        }
+        return cb_default(type, param);
+    };
+
+    raft_params custom_params;
+    custom_params.election_timeout_lower_bound_ = 0;
+    custom_params.election_timeout_upper_bound_ = 1000;
+    custom_params.heart_beat_interval_ = 500;
+    CHK_Z( launch_servers( pkgs, &custom_params, false, callback ) );
+    CHK_Z( make_group( pkgs ) );
+
+    for (auto& entry: pkgs) {
+        RaftPkg* pp = entry;
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        pp->raftServer->update_params(param);
+    }
+
+    // S1 commits logs with S2 only.
+    uint64_t s3_last_idx = s3.raftServer->get_last_log_idx();
+    for (size_t ii = 0; ii < 5; ++ii) {
+        std::string test_msg = "test" + std::to_string(ii);
+        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
+        msg->put(test_msg);
+        CHK_TRUE( s1.raftServer->append_entries( {msg} )->get_accepted() );
+    }
+    uint64_t s1_last_idx = s1.raftServer->get_last_log_idx();
+    for (size_t ii = 0;
+         ii < 10 && s2.raftServer->get_committed_log_idx() < s1_last_idx;
+         ++ii) {
+        s1.fNet->execReqResp( s2_addr );
+        CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    }
+    s1.fNet->makeReqFailAll( s3_addr );
+    uint64_t s2_commit_idx = s2.raftServer->get_committed_log_idx();
+    CHK_EQ( s3_last_idx + 5, s2_commit_idx );
+
+    // S1 goes away, and S3 wins a new term alone, as in a force recovery.
+    s1.fNet->goesOffline();
+    {
+        raft_params param = s3.raftServer->get_current_params();
+        param.custom_commit_quorum_size_ = 1;
+        param.custom_election_quorum_size_ = 1;
+        s3.raftServer->update_params(param);
+    }
+    s3.fTimer->invoke( timer_task_type::election_timer );
+    CHK_TRUE( s3.raftServer->is_leader() );
+
+    // S3's first append would roll back S2's committed logs.
+    s3.fTimer->invoke( timer_task_type::heartbeat_timer );
+    s3.fNet->makeReqFailAll( s1_addr );
+    if (leave_first) {
+        // It does not reach S2.
+        s3.fNet->makeReqFailAll( s2_addr );
+        CHK_Z( num_rejections );
+    } else {
+        // S2 refuses it.
+        s3.fNet->execReqResp( s2_addr );
+        CHK_EQ( 1, num_rejections );
+    }
+    uint64_t rejected_term = s3.raftServer->get_term();
+
+    // S3 commits logs alone, so that it can change the configuration.
+    for (size_t ii = 0; ii < 3; ++ii) {
+        std::string test_msg = "invalid" + std::to_string(ii);
+        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
+        msg->put(test_msg);
+        CHK_TRUE( s3.raftServer->append_entries( {msg} )->get_accepted() );
+        if (leave_first) {
+            s3.fNet->makeReqFailAll( s2_addr );
+        }
+    }
+    CHK_Z( wait_for_sm_exec({&s3}, COMMIT_TIMEOUT_SEC) );
+    for (size_t ii = 0; ii < 10 && s3.fNet->getNumPendingReqs(s2_addr); ++ii) {
+        if (leave_first) {
+            s3.fNet->makeReqFailAll( s2_addr );
+        } else {
+            s3.fNet->execReqResp( s2_addr );
+        }
+    }
+    CHK_Z( s3.fNet->getNumPendingReqs(s2_addr) );
+    CHK_EQ( s2_commit_idx, s2.raftServer->get_committed_log_idx() );
+
+    // S3 removes S2.
+    if (leave_first) {
+        // The leave request waits for an append in flight, which fails, so
+        // the leave goes first on the next connection.
+        s3.fTimer->invoke( timer_task_type::heartbeat_timer );
+        s3.fNet->makeReqFailAll( s1_addr );
+        CHK_EQ( 1, s3.fNet->getNumPendingReqs(s2_addr) );
+        CHK_TRUE( s3.raftServer->remove_srv(2)->get_accepted() );
+        s3.fNet->makeReqFailAll( s2_addr );
+        s3.fTimer->invoke( timer_task_type::heartbeat_timer );
+        s3.fNet->makeReqFailAll( s1_addr );
+    } else {
+        CHK_TRUE( s3.raftServer->remove_srv(2)->get_accepted() );
+    }
+    ptr<req_msg> leave_req = s3.fNet->getFirstPendingReq( s2_addr );
+    CHK_NONNULL( leave_req.get() );
+    CHK_EQ( msg_type::leave_cluster_request, leave_req->get_type() );
+    CHK_TRUE( s3.fNet->delieverReqTo( s2_addr ) );
+    ptr<resp_msg> leave_resp = s3.fNet->getFirstPendingResp( s2_addr );
+    CHK_NONNULL( leave_resp.get() );
+    CHK_EQ( msg_type::leave_cluster_response, leave_resp->get_type() );
+    if (leave_first) {
+        // S2 has refused nothing of this term yet, so it takes the leave.
+        CHK_TRUE( leave_resp->get_accepted() );
+        CHK_TRUE( s3.fNet->handleRespFrom( s2_addr ) );
+        CHK_EQ( 2, s2.fNet->getStepsToDown(s2.raftServer.get()) );
+
+        // Then S2 refuses the append that would roll back its committed logs,
+        // which cancels the step-down.
+        for (size_t ii = 0; ii < 10 && !num_rejections; ++ii) {
+            if (!s3.fNet->getNumPendingReqs(s2_addr)) {
+                s3.fTimer->invoke( timer_task_type::heartbeat_timer );
+                s3.fNet->makeReqFailAll( s1_addr );
+            }
+            s3.fNet->execReqResp( s2_addr );
+        }
+        CHK_EQ( 1, num_rejections );
+    } else {
+        // S2 refuses the leave request of the rejected term.
+        CHK_FALSE( leave_resp->get_accepted() );
+        CHK_TRUE( s3.fNet->handleRespFrom( s2_addr ) );
+        CHK_NULL( s3.fNet->getSrvToLeave( s3.raftServer.get() ).get() );
+    }
+    CHK_EQ( rejected_term, s2.raftServer->get_term() );
+    CHK_EQ( s2_commit_idx, s2.raftServer->get_committed_log_idx() );
+    CHK_Z( s2.fNet->getStepsToDown(s2.raftServer.get()) );
+
+    // S3 drops S2 from its own config after `leave_limit_` heartbeats.
+    for (size_t ii = 0; ii < 20 && s3.raftServer->get_srv_config(2); ++ii) {
+        s3.fTimer->invoke( timer_task_type::heartbeat_timer );
+        s3.fNet->makeReqFailAll( s1_addr );
+        s3.fNet->execReqResp( s2_addr );
+        CHK_Z( wait_for_sm_exec({&s3}, COMMIT_TIMEOUT_SEC) );
+    }
+    CHK_NULL( s3.raftServer->get_srv_config(2).get() );
+
+    // Then from its peers, once S2 has not answered for `leave_limit_`
+    // heartbeat intervals, and sends nothing more to it.
+    TestSuite::sleep_ms( raft_server::get_raft_limits().leave_limit_ *
+                         custom_params.heart_beat_interval_ + 100 );
+    s3.fTimer->invoke( timer_task_type::heartbeat_timer );
+    s3.fNet->makeReqFailAll( s1_addr );
+    CHK_EQ( -1, s3.raftServer->get_peer_info(2).id_ );
+    CHK_Z( s3.fNet->getNumPendingReqs(s2_addr) );
+
+    // Past the two election timeouts that a removal waits for, S2 still
+    // starts pre-votes.
+    s2.fTimer->invoke( timer_task_type::election_timer );
+    s2.fTimer->invoke( timer_task_type::election_timer );
+    CHK_TRUE( s2.getTestMgr()->read_state()->is_election_timer_allowed() );
+    CHK_GT( s2.fNet->getNumPendingReqs(s3_addr), 0 );
+    CHK_EQ( msg_type::pre_vote_request,
+            s2.fNet->getFirstPendingReq(s3_addr)->get_type() );
+
+    // A leave request of a later term is taken.
+    ptr<req_msg> later_leave = cs_new<req_msg>( rejected_term + 1,
+                                                msg_type::leave_cluster_request,
+                                                1,
+                                                2,
+                                                0,
+                                                s2_commit_idx,
+                                                s2_commit_idx );
+    CHK_TRUE( s2.fNet->gotMsg( later_leave )->get_accepted() );
+    CHK_EQ( 2, s2.fNet->getStepsToDown(s2.raftServer.get()) );
+
+    print_stats(pkgs);
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
 int retry_join_after_rpc_error_test(bool log_sync) {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -2461,6 +2658,10 @@ int main(int argc, char** argv) {
 
     ts.doTest( "leaving server early ack in stream mode test",
                leaving_server_early_ack_in_stream_mode_test );
+
+    ts.doTest( "deny leave from invalid leader test",
+               deny_leave_from_invalid_leader_test,
+               TestRange<bool>({false, true}) );
 
     ts.doTest( "retry join after rpc error test",
                retry_join_after_rpc_error_test,

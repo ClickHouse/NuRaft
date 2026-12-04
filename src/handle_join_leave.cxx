@@ -620,6 +620,15 @@ ptr<resp_msg> raft_server::handle_leave_cluster_req(req_msg& req) {
         return resp;
     }
 
+    // A leader that tried to roll back committed logs cannot remove this server.
+    if ( rejected_leader_term_ &&
+         req.get_term() == rejected_leader_term_ ) {
+        p_wn("deny leave cluster request from invalid leader %d of term %" PRIu64
+             ", it tried to roll back committed logs",
+             req.get_src(), req.get_term());
+        return resp;
+    }
+
     if (!config_changing_) {
         p_db("leave cluster, set steps to down to 2");
         // NOTE: We don't call `RemovedFromCluster` callback here,
@@ -631,6 +640,7 @@ ptr<resp_msg> raft_server::handle_leave_cluster_req(req_msg& req) {
         //       the new leader's config log (containing this server) will clear
         //       `steps_to_down_` to 0.
         steps_to_down_ = 2;
+        accepted_leave_term_ = req.get_term();
         resp->accept(log_store_->next_slot());
     }
 
