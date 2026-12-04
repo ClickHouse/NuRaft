@@ -350,16 +350,7 @@ ptr<resp_msg> raft_server::handle_install_snapshot_req(req_msg& req, std::unique
     // A leader that tried to roll back committed logs is invalid for its term, but
     // a server catching up for a join takes its joining leader's snapshot. Next index 0
     // makes the leader probe from its own log end instead of resending the snapshot.
-    if ( rejected_leader_term_ &&
-         req.get_term() == rejected_leader_term_ &&
-         !state_->is_catching_up() ) {
-        static timer_helper invalid_leader_log_timer(1000 * 1000, true);
-        int invalid_leader_log_lv =
-            invalid_leader_log_timer.timeout_and_reset() ? L_WARN : L_TRACE;
-        p_lv( invalid_leader_log_lv,
-              "deny snapshot request from invalid leader %d of term %" PRIu64
-              ", it tried to roll back committed logs",
-              req.get_src(), req.get_term() );
+    if ( !state_->is_catching_up() && is_from_rejected_leader(req) ) {
         return cs_new<resp_msg>( state_->get_term(),
                                  msg_type::install_snapshot_response,
                                  id_,
