@@ -3615,6 +3615,391 @@ int late_snapshot_install_ack_validation_test() {
     return 0;
 }
 
+// S3 leads term `t2` and sends S1 a snapshot that S1's commit index covers, while
+// S1 holds 101 entries of an earlier term past the end of S3's log.
+static int setup_snapshot_req_to_longer_follower(RaftPkg& s1, RaftPkg& s2, RaftPkg& s3,
+                                                 uint64_t& b, uint64_t& t2) {
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+    const std::string& s1_addr = s1.myEndpoint;
+    const std::string& s2_addr = s2.myEndpoint;
+    const std::string& s3_addr = s3.myEndpoint;
+
+    raft_params custom_params;
+    custom_params.election_timeout_lower_bound_ = 0;
+    custom_params.election_timeout_upper_bound_ = 10000;
+    custom_params.heart_beat_interval_ = 5000;
+    custom_params.client_req_timeout_ = 1000000;
+    custom_params.snapshot_distance_ = 5;
+    custom_params.reserved_log_items_ = 0;
+    CHK_Z( launch_servers( pkgs, &custom_params ) );
+    CHK_Z( make_group( pkgs ) );
+
+    for (RaftPkg* pp: pkgs) {
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        param.leadership_expiry_ = -1;
+        pp->raftServer->update_params(param);
+    }
+
+    // Committed base, on every server.
+    for (size_t ii = 0; ii < 10; ++ii) {
+        s1.raftServer->append_entries( { make_test_msg("base" + std::to_string(ii)) } );
+    }
+    b = s1.raftServer->get_last_log_idx();
+    for (size_t ii = 0; ii < 10; ++ii) {
+        s1.fNet->execReqResp();
+        CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+        if ( s2.raftServer->get_committed_log_idx() == b &&
+             s3.raftServer->get_committed_log_idx() == b ) break;
+    }
+    uint64_t t1 = s1.raftServer->get_term();
+    ptr<snapshot> s3_snp = s3.fNet->getLastSnapshot(s3.raftServer.get());
+    _msg("base: last idx %zu, term %zu, S3 snapshot idx %zu\n",
+         (size_t)b, (size_t)t1, s3_snp ? (size_t)s3_snp->get_last_log_idx() : 0);
+    CHK_EQ( b, s1.raftServer->get_committed_log_idx() );
+    CHK_EQ( b, s2.raftServer->get_committed_log_idx() );
+    CHK_EQ( b, s3.raftServer->get_committed_log_idx() );
+    CHK_NONNULL( s3_snp.get() );
+    CHK_SMEQ( s3_snp->get_last_log_idx(), b );
+
+    // S1 appends more than one batch in term `t1`, replicated to nobody.
+    const size_t NUM_OLD = 101;
+    for (size_t ii = 0; ii < NUM_OLD; ++ii) {
+        s1.raftServer->append_entries( { make_test_msg("old" + std::to_string(ii)) } );
+    }
+    s1.fNet->makeReqFailAll(s2_addr);
+    s1.fNet->makeReqFailAll(s3_addr);
+    _msg("S1 last idx %zu, S2 %zu, S3 %zu\n",
+         (size_t)s1.raftServer->get_last_log_idx(),
+         (size_t)s2.raftServer->get_last_log_idx(),
+         (size_t)s3.raftServer->get_last_log_idx());
+    CHK_EQ( b + NUM_OLD, s1.raftServer->get_last_log_idx() );
+    CHK_EQ( b, s2.raftServer->get_last_log_idx() );
+    CHK_EQ( b, s3.raftServer->get_last_log_idx() );
+
+    // Term `t2`: S3 is elected with S2's vote, and its first entry stays on S3.
+    s2.fTimer->invoke( timer_task_type::election_timer );
+    s2.fNet->makeReqFailAll(s1_addr);
+    s2.fNet->makeReqFailAll(s3_addr);
+    s3.fTimer->invoke( timer_task_type::election_timer );
+    // Pre-vote, S1 then S2.
+    s3.fNet->execReqResp(s1_addr);
+    s3.fNet->execReqResp(s2_addr);
+    // Vote: S1 denies (its log is longer) but moves to `t2`, S2 grants.
+    s3.fNet->execReqResp(s1_addr);
+    s3.fNet->execReqResp(s2_addr);
+    CHK_TRUE( s3.raftServer->is_leader() );
+    s3.fNet->makeReqFailAll(s1_addr);
+    s3.fNet->makeReqFailAll(s2_addr);
+
+    t2 = s3.raftServer->get_term();
+    _msg("T2 %zu, S3 last idx %zu, S3 commit %zu, S1 last idx %zu, S1 term %zu, "
+         "S1 commit %zu, S2 last idx %zu\n",
+         (size_t)t2,
+         (size_t)s3.raftServer->get_last_log_idx(),
+         (size_t)s3.raftServer->get_target_committed_log_idx(),
+         (size_t)s1.raftServer->get_last_log_idx(),
+         (size_t)s1.raftServer->get_term(),
+         (size_t)s1.raftServer->get_target_committed_log_idx(),
+         (size_t)s2.raftServer->get_last_log_idx());
+    CHK_GT( t2, t1 );
+    CHK_EQ( b + 1, s3.raftServer->get_last_log_idx() );
+    CHK_EQ( b, s3.raftServer->get_target_committed_log_idx() );
+    CHK_FALSE( s1.raftServer->is_leader() );
+    CHK_EQ( t2, s1.raftServer->get_term() );
+    CHK_EQ( b + NUM_OLD, s1.raftServer->get_last_log_idx() );
+    CHK_EQ( b, s1.raftServer->get_target_committed_log_idx() );
+    CHK_EQ( b, s2.raftServer->get_last_log_idx() );
+
+    // S3 decides that S1 needs a snapshot, set directly as the late-ack tests do.
+    CHK_TRUE( s3.fNet->forceRecreatePeerRpc(s3.raftServer.get(), 1) );
+    set_peer_cursor(s3, 1, 1, 0, 0);
+    s3.fNet->setPeerSnapshotSyncNeeded(s3.raftServer.get(), 1, true);
+    s3.fTimer->invoke( timer_task_type::heartbeat_timer );
+    s3.fNet->makeReqFailAll(s2_addr);
+
+    ptr<req_msg> snp_req = s3.fNet->getFirstPendingReq(s1_addr);
+    CHK_NONNULL( snp_req.get() );
+    _msg("request to S1: type %s, term %zu, snapshot idx %zu\n",
+         msg_type_to_string(snp_req->get_type()).c_str(),
+         (size_t)snp_req->get_term(),
+         (size_t)snp_req->get_last_log_idx());
+    CHK_TRUE( snp_req->get_type() == msg_type::install_snapshot_request );
+    CHK_EQ( t2, snp_req->get_term() );
+    CHK_EQ( s3_snp->get_last_log_idx(), snp_req->get_last_log_idx() );
+    return 0;
+}
+
+// S3 replicates its log to S1, which drops its own tail.
+static int catch_up_with_leader(RaftPkg& s3, RaftPkg& s1, RaftPkg* s2) {
+    const std::string& s1_addr = s1.myEndpoint;
+    auto caught_up = [&]() {
+        return s1.raftServer->get_last_log_idx() == s3.raftServer->get_last_log_idx() &&
+               s1.raftServer->get_last_log_term() == s3.raftServer->get_last_log_term() &&
+               s1.raftServer->get_target_committed_log_idx() ==
+                   s3.raftServer->get_target_committed_log_idx() &&
+               s3.raftServer->get_target_committed_log_idx() ==
+                   s3.raftServer->get_last_log_idx();
+    };
+    size_t rounds = 0;
+    for (; rounds < 30 && !caught_up(); ++rounds) {
+        if (!s3.fNet->getNumPendingReqs(s1_addr)) {
+            s3.fTimer->invoke( timer_task_type::heartbeat_timer );
+        }
+        s3.fNet->execReqResp(s1_addr);
+        if (s2) s3.fNet->execReqResp(s2->myEndpoint);
+    }
+    _msg("after %zu rounds: S1 last idx %zu term %zu commit %zu, "
+         "S3 last idx %zu term %zu commit %zu\n",
+         rounds,
+         (size_t)s1.raftServer->get_last_log_idx(),
+         (size_t)s1.raftServer->get_last_log_term(),
+         (size_t)s1.raftServer->get_target_committed_log_idx(),
+         (size_t)s3.raftServer->get_last_log_idx(),
+         (size_t)s3.raftServer->get_last_log_term(),
+         (size_t)s3.raftServer->get_target_committed_log_idx());
+    CHK_EQ( s3.raftServer->get_last_log_idx(), s1.raftServer->get_last_log_idx() );
+    CHK_EQ( s3.raftServer->get_last_log_term(), s1.raftServer->get_last_log_term() );
+    CHK_EQ( s3.raftServer->get_target_committed_log_idx(),
+            s1.raftServer->get_target_committed_log_idx() );
+    CHK_EQ( s3.raftServer->get_last_log_idx(),
+            s3.raftServer->get_target_committed_log_idx() );
+    CHK_Z( wait_for_sm_exec({&s1, &s3}, COMMIT_TIMEOUT_SEC) );
+    CHK_OK( s1.getTestSm()->isSame( *s3.getTestSm() ) );
+    return 0;
+}
+
+static void fail_all_reqs(const std::vector<RaftPkg*>& pkgs) {
+    for (RaftPkg* src: pkgs) {
+        for (RaftPkg* dst: pkgs) {
+            if (src != dst) src->fNet->makeReqFailAll(dst->myEndpoint);
+        }
+    }
+}
+
+// A follower answers a snapshot its commit index covers without accepting it.
+int declined_snapshot_next_idx_past_leader_log_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+    const std::string& s1_addr = s1.myEndpoint;
+
+    uint64_t b = 0, t2 = 0;
+    CHK_Z( setup_snapshot_req_to_longer_follower(s1, s2, s3, b, t2) );
+
+    CHK_TRUE( s3.fNet->delieverReqTo(s1_addr) );
+    _msg("pending responses from S1 %zu, S1 last idx %zu\n",
+         s3.fNet->getNumPendingResps(s1_addr),
+         (size_t)s1.raftServer->get_last_log_idx());
+    CHK_EQ( 1, s3.fNet->getNumPendingResps(s1_addr) );
+    CHK_EQ( b + 101, s1.raftServer->get_last_log_idx() );
+
+    CHK_TRUE( s3.fNet->handleRespFrom(s1_addr) );
+    _msg("after the decline: next S1 %zu, matched S1 %zu, S3 last idx %zu\n",
+         (size_t)s3.fNet->getPeerNextLogIdx(s3.raftServer.get(), 1),
+         (size_t)s3.fNet->getPeerMatchedIdx(s3.raftServer.get(), 1),
+         (size_t)s3.raftServer->get_last_log_idx());
+    CHK_SMEQ( s3.fNet->getPeerNextLogIdx(s3.raftServer.get(), 1),
+              s3.raftServer->get_last_log_idx() + 1 );
+
+    CHK_Z( catch_up_with_leader(s3, s1, nullptr) );
+
+    print_stats(pkgs);
+    fail_all_reqs(pkgs);
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+    f_base->destroy();
+    return 0;
+}
+
+// A decline of an earlier term's snapshot request arrives after its sender is
+// re-elected on the same connection.
+int stale_declined_snapshot_after_reelection_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+    const std::string& s1_addr = s1.myEndpoint;
+    const std::string& s2_addr = s2.myEndpoint;
+    const std::string& s3_addr = s3.myEndpoint;
+
+    uint64_t b = 0, t2 = 0;
+    CHK_Z( setup_snapshot_req_to_longer_follower(s1, s2, s3, b, t2) );
+
+    // Term `t3`: S1 is elected with S2's vote; S3 does not hear of it.
+    s1.fTimer->invoke( timer_task_type::election_timer );
+    s1.fNet->makeReqFailAll(s3_addr);
+    // Pre-vote and vote, S2 only.
+    s1.fNet->execReqResp(s2_addr);
+    s1.fNet->execReqResp(s2_addr);
+    CHK_TRUE( s1.raftServer->is_leader() );
+    s1.fNet->makeReqFailAll(s2_addr);
+    s1.fNet->makeReqFailAll(s3_addr);
+
+    uint64_t t3 = s1.raftServer->get_term();
+    _msg("T3 %zu, S1 last idx %zu, S2 term %zu, S2 last idx %zu, "
+         "S3 term %zu, S3 leader %d\n",
+         (size_t)t3,
+         (size_t)s1.raftServer->get_last_log_idx(),
+         (size_t)s2.raftServer->get_term(),
+         (size_t)s2.raftServer->get_last_log_idx(),
+         (size_t)s3.raftServer->get_term(),
+         (int)s3.raftServer->is_leader());
+    CHK_GT( t3, t2 );
+    CHK_EQ( b + 102, s1.raftServer->get_last_log_idx() );
+    CHK_EQ( t3, s2.raftServer->get_term() );
+    CHK_EQ( b, s2.raftServer->get_last_log_idx() );
+    CHK_TRUE( s3.raftServer->is_leader() );
+    CHK_EQ( t2, s3.raftServer->get_term() );
+
+    // S1 declines the `t2` request with its own term.
+    CHK_TRUE( s3.fNet->delieverReqTo(s1_addr) );
+    CHK_EQ( 1, s3.fNet->getNumPendingResps(s1_addr) );
+    CHK_TRUE( s1.raftServer->is_leader() );
+
+    // Term `t4`: S3 resigns and is re-elected with S2's vote. S3's peer S1 is
+    // busy with the held decline, so S3 sends S1 nothing.
+    s3.raftServer->yield_leadership(true);
+    s3.fTimer->invoke( timer_task_type::election_timer );
+    // Pre-vote granted, vote denied: S2 voted for S1 in `t3`.
+    s3.fNet->execReqResp(s2_addr);
+    s3.fNet->execReqResp(s2_addr);
+    s3.fTimer->invoke( timer_task_type::election_timer );
+    // Pre-vote and vote granted.
+    s3.fNet->execReqResp(s2_addr);
+    s3.fNet->execReqResp(s2_addr);
+
+    uint64_t t4 = s3.raftServer->get_term();
+    _msg("T4 %zu, S3 leader %d, S3 last idx %zu, pending responses from S1 %zu, "
+         "S3's peer S1 busy %d\n",
+         (size_t)t4,
+         (int)s3.raftServer->is_leader(),
+         (size_t)s3.raftServer->get_last_log_idx(),
+         s3.fNet->getNumPendingResps(s1_addr),
+         (int)s3.fNet->isPeerBusy(s3.raftServer.get(), 1));
+    CHK_TRUE( s3.raftServer->is_leader() );
+    CHK_GT( t4, t3 );
+    CHK_EQ( b + 2, s3.raftServer->get_last_log_idx() );
+    CHK_EQ( 1, s3.fNet->getNumPendingResps(s1_addr) );
+    CHK_TRUE( s3.fNet->isPeerBusy(s3.raftServer.get(), 1) );
+
+    CHK_TRUE( s3.fNet->handleRespFrom(s1_addr) );
+    _msg("after the decline: next S1 %zu, matched S1 %zu, S3 last idx %zu\n",
+         (size_t)s3.fNet->getPeerNextLogIdx(s3.raftServer.get(), 1),
+         (size_t)s3.fNet->getPeerMatchedIdx(s3.raftServer.get(), 1),
+         (size_t)s3.raftServer->get_last_log_idx());
+    CHK_SMEQ( s3.fNet->getPeerNextLogIdx(s3.raftServer.get(), 1),
+              s3.raftServer->get_last_log_idx() + 1 );
+
+    CHK_Z( catch_up_with_leader(s3, s1, &s2) );
+
+    print_stats(pkgs);
+    fail_all_reqs(pkgs);
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+    f_base->destroy();
+    return 0;
+}
+
+// A joining server answers a snapshot its commit index covers without accepting it.
+int declined_snapshot_next_idx_past_leader_log_new_member_test() {
+    LateAckFixture fx;
+    CHK_Z( setup_late_ack_fixture(fx, /*use_bg_thread_for_snapshot_io=*/false) );
+    RaftPkg& s1 = *fx.s1;
+
+    RaftPkg s4(fx.f_base, 4, std::string("S4"));
+    CHK_Z( launch_servers( {&s4} ) );
+    s1.raftServer->add_srv( *(s4.getTestMgr()->get_srv_config()) );
+    s1.fNet->setServerToJoinSnapshotInSync(s1.raftServer.get(), fx.leader_snp);
+    CHK_TRUE( s1.fNet->hasServerToJoinSnapshotSyncCtx(s1.raftServer.get()) );
+
+    // S4's next slot is 100 entries past the end of S1's log.
+    ulong pc_before = s1.fNet->getPrecommitIndex(s1.raftServer.get());
+    ptr<resp_msg> resp = cs_new<resp_msg>( fx.term,
+                                           msg_type::install_snapshot_response,
+                                           4,
+                                           1,   // S1, the leader.
+                                           pc_before + 101,
+                                           false );
+    s1.fNet->handleInstallSnapshotRespNewMember(s1.raftServer.get(), *resp);
+
+    ulong joiner_next = s1.fNet->getServerToJoinNextLogIdx(s1.raftServer.get());
+    _msg("precommit before %zu, after %zu, joiner next %zu\n",
+         (size_t)pc_before,
+         (size_t)s1.fNet->getPrecommitIndex(s1.raftServer.get()),
+         (size_t)joiner_next);
+    CHK_FALSE( s1.fNet->hasServerToJoinSnapshotSyncCtx(s1.raftServer.get()) );
+    CHK_EQ( pc_before + 1, joiner_next );
+
+    // The join config commits, and S1's new peer S4 takes the joiner's index.
+    s1.fNet->execReqResp(fx.s2->myEndpoint);
+    s1.fNet->execReqResp(fx.s3->myEndpoint);
+    CHK_Z( wait_for_sm_exec(fx.pkgs, COMMIT_TIMEOUT_SEC) );
+    ulong peer_next = s1.fNet->getPeerNextLogIdx(s1.raftServer.get(), 4);
+    _msg("after the join commit: commit %zu, next S4 %zu, S1 last idx %zu\n",
+         (size_t)s1.raftServer->get_committed_log_idx(),
+         (size_t)peer_next,
+         (size_t)s1.raftServer->get_last_log_idx());
+    CHK_NULL( s1.fNet->getServerToJoin(s1.raftServer.get()).get() );
+    CHK_EQ( pc_before + 1, s1.raftServer->get_committed_log_idx() );
+    CHK_EQ( pc_before + 1, peer_next );
+
+    // The first heartbeat to S4 starts there.
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    ptr<req_msg> req = s1.fNet->getFirstPendingReq(s4.myEndpoint);
+    CHK_NONNULL( req.get() );
+    CHK_TRUE( req->get_type() == msg_type::append_entries_request );
+    CHK_EQ( pc_before, req->get_last_log_idx() );
+
+    s4.raftServer->shutdown();
+    shutdown_late_ack_fixture(fx);
+    return 0;
+}
+
+// A follower answers a custom notification with its next slot, here 100 entries
+// past the end of the leader's log.
+int custom_notification_resp_next_idx_past_leader_log_test() {
+    LateAckFixture fx;
+    CHK_Z( setup_late_ack_fixture(fx, /*use_bg_thread_for_snapshot_io=*/false) );
+    RaftPkg& s1 = *fx.s1;
+
+    reset_peer_for_arming(s1, 3, fx.safe_next_log_idx);
+    CHK_Z( arm_pending_resp(s1, "S3") );
+
+    ulong pc = s1.fNet->getPrecommitIndex(s1.raftServer.get());
+    ptr<resp_msg> resp = cs_new<resp_msg>( fx.term,
+                                           msg_type::custom_notification_response,
+                                           3,
+                                           1,   // S1, the leader.
+                                           pc + 101,
+                                           true );
+    CHK_TRUE( s1.fNet->replaceLastPendingResp("S3", resp) );
+    CHK_TRUE( s1.fNet->handleRespFrom("S3") );
+
+    ulong next = s1.fNet->getPeerNextLogIdx(s1.raftServer.get(), 3);
+    _msg("precommit %zu, next S3 %zu\n", (size_t)pc, (size_t)next);
+    CHK_EQ( pc + 1, next );
+
+    // The next heartbeat to S3 starts there.
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    ptr<req_msg> req = s1.fNet->getFirstPendingReq("S3");
+    CHK_NONNULL( req.get() );
+    CHK_TRUE( req->get_type() == msg_type::append_entries_request );
+    CHK_EQ( pc, req->get_last_log_idx() );
+
+    shutdown_late_ack_fixture(fx);
+    return 0;
+}
+
 // Case 4: an old acknowledgement must not complete a newer install.
 int late_snapshot_install_ack_wrong_snapshot_test() {
     LateAckFixture fx;
@@ -3918,6 +4303,18 @@ int main(int argc, char* argv[]) {
 
     ts.doTest( "late snapshot install ack validation test",
                late_snapshot_install_ack_validation_test );
+
+    ts.doTest( "declined snapshot next idx past leader log test",
+               declined_snapshot_next_idx_past_leader_log_test );
+
+    ts.doTest( "stale declined snapshot after reelection test",
+               stale_declined_snapshot_after_reelection_test );
+
+    ts.doTest( "declined snapshot next idx past leader log new member test",
+               declined_snapshot_next_idx_past_leader_log_new_member_test );
+
+    ts.doTest( "custom notification resp next idx past leader log test",
+               custom_notification_resp_next_idx_past_leader_log_test );
 
     ts.doTest( "late snapshot install ack wrong snapshot test",
                late_snapshot_install_ack_wrong_snapshot_test );

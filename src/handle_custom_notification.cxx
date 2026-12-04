@@ -381,8 +381,9 @@ void raft_server::handle_custom_notification_resp(resp_msg& resp) {
     //       and start the transfer from the beginning. The probe counter is
     //       reset in both cases, as it always was: the response proves that
     //       the peer can be reached.
-    if (resp.get_next_idx() > p->get_next_log_idx()) {
-        p->set_next_log_idx(resp.get_next_idx());
+    ulong next_idx = cap_peer_next_idx(resp.get_next_idx());
+    if (next_idx > p->get_next_log_idx()) {
+        p->set_next_log_idx(next_idx);
     }
     p->reset_cnt_backward_log_probe();
 }
