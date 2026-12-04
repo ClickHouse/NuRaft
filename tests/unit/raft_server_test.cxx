@@ -3319,10 +3319,27 @@ int priority_change_for_unknown_server_test() {
     s2.fNet->execReqResp();
     CHK_EQ( last_idx, s1.raftServer->get_last_log_idx() );
 
-    CHK_FALSE( s1.fNet->isConfigChanging(s1.raftServer.get()) );
-    CHK_TRUE( s1.raftServer->set_priority_v2(2, 100) );
+    // Nothing is pending, so the removal is not refused.
+    ptr<raft_result> ret = s1.raftServer->remove_srv(3);
+    CHK_EQ( cmd_result_code::OK, ret->get_result_code() );
+
+    // Leave req/resp: the leader appends the config without S3.
+    s1.fNet->execReqResp();
+    CHK_EQ( last_idx + 1, s1.raftServer->get_last_log_idx() );
+    CHK_NONNULL( s1.raftServer->get_srv_config(3).get() );
+
+    // S3 is still in the committed config, but not in the pending one.
+    last_idx = s1.raftServer->get_last_log_idx();
+    CHK_FALSE( s1.raftServer->set_priority_v2(3, 10) );
+    CHK_EQ( last_idx, s1.raftServer->get_last_log_idx() );
+
     CHK_Z( drain_and_commit(s1, pkgs) );
-    CHK_Z( check_priorities(pkgs, {50, 100, 42}) );
+    CHK_NULL( s1.raftServer->get_srv_config(3).get() );
+
+    std::vector<RaftPkg*> remaining = {&s1, &s2};
+    CHK_TRUE( s1.raftServer->set_priority_v2(2, 100) );
+    CHK_Z( drain_and_commit(s1, remaining) );
+    CHK_Z( check_priorities(remaining, {50, 100}) );
 
     print_stats(pkgs);
 
