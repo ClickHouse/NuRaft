@@ -414,8 +414,9 @@ public:
      *     priority to 0, or we're not a leader and broadcast_when_leader_exists = true.
      *     We have sent messages to other peers about priority change but haven't
      *     committed this change.
-     * @return IGNORED If we're not a leader and broadcast_when_leader_exists = false. We
-     *     ignored the request.
+     * @return IGNORED If we're not a leader and broadcast_when_leader_exists = false,
+     *     or we're a leader and `srv_id` is not in the latest config. We ignored
+     *     the request.
      */
     PrioritySetResult set_priority(const int srv_id,
                                    const int new_priority,
@@ -428,6 +429,9 @@ public:
      * - If we're not a leader and a leader exists and auto_forwarding is on -- forward request to the leader.
      * - Doesn't allow to set leader priority to 0, if you want to do it you can do request_leadership first.
      * - Don't broadcast priority change in any case.
+     * - On the leader, returns false and appends nothing if `srv_id` is not in the latest
+     *   (possibly uncommitted) config. A follower forwards the request: in blocking mode it
+     *   returns the leader's decision, in async mode it can return false before the leader answers.
      */
     bool set_priority_v2(const int srv_id,
                          const int new_priority);
@@ -1194,6 +1198,7 @@ protected:
     void handle_priority_change_resp(resp_msg& resp);
     void handle_reconnect_resp(resp_msg& resp);
     void handle_custom_notification_resp(resp_msg& resp);
+    ulong cap_peer_next_idx(ulong next_idx) const;
 
     bool try_update_precommit_index(ulong desired, const size_t MAX_ATTEMPTS = 10);
 
@@ -1293,6 +1298,11 @@ protected:
     // A copy of `uncommitted_config_` if set, else of the committed config.
     // Caller must hold `lock_`.
     ptr<cluster_config> clone_latest_config() const;
+
+    // Appends a config entry with the new priority of `srv_id`. Returns false
+    // and appends nothing if `srv_id` is not in the latest config.
+    // Caller must hold `lock_`.
+    bool append_priority_change(const int srv_id, const int new_priority);
 
     ulong store_log_entry(ptr<log_entry>& entry, ulong index = 0);
     bool should_reject_client_request_by_uncommitted_log_entries(const std::vector<ptr<log_entry>>& entries,
