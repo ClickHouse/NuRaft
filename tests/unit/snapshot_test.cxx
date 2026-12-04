@@ -188,6 +188,146 @@ int snapshot_basic_test() {
     return 0;
 }
 
+// Counts the `ServerJoinFailed` callbacks of S1.
+static std::atomic<int> s1_join_failed_count(0);
+
+static cb_func::ReturnCode s1_join_failed_cb(cb_func::Type type,
+                                             cb_func::Param* param) {
+    if (type == cb_func::Type::ServerJoinFailed && param && param->myId == 1) {
+        ++s1_join_failed_count;
+    }
+    return cb_default(type, param);
+}
+
+int stalled_join_ends_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s4_addr = "S4";
+    std::string s5_addr = "S5";
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    RaftPkg s4(f_base, 4, s4_addr);
+    RaftPkg s5(f_base, 5, s5_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    s1_join_failed_count = 0;
+    CHK_Z( launch_servers( {&s1, &s2, &s3, &s4, &s5},
+                           nullptr, false, s1_join_failed_cb ) );
+    CHK_Z( make_group( pkgs ) );
+
+    for (auto& entry: pkgs) {
+        raft_params param = entry->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        param.snapshot_distance_ = 5;
+        entry->raftServer->update_params(param);
+    }
+    CHK_Z( append_and_replicate(s1, pkgs, 0, 20) );
+    CHK_GT( s1.getTestMgr()->load_log_store()->start_index(), 1 );
+    const int64_t long_ago_ms = 3600 * 1000;
+
+    // S4 needs a snapshot. Its join is kept while the transfer advances,
+    // however long the transfer takes.
+    CHK_TRUE( s1.raftServer->add_srv(*s4.getTestMgr()->get_srv_config())
+                  ->get_accepted() );
+    for (size_t ii = 0; ii < 4; ++ii) {
+        s1.fNet->execReqResp(s4_addr);
+    }
+    CHK_TRUE( s4.raftServer->is_receiving_snapshot() );
+    s1.fNet->ageServerToJoinProgress(s1.raftServer.get(), long_ago_ms);
+    s1.fNet->execReqResp(s4_addr);
+    CHK_TRUE( s4.raftServer->is_receiving_snapshot() );
+    CHK_NONNULL( s1.fNet->getServerToJoin(s1.raftServer.get()).get() );
+    CHK_EQ( 0, s1_join_failed_count.load() );
+    for (size_t ii = 0; ii < 100 && !s1.raftServer->get_config()->get_server(4); ++ii) {
+        if (ii % 10 == 9) s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+        s1.fNet->execReqResp();
+    }
+    CHK_NONNULL( s1.raftServer->get_config()->get_server(4).get() );
+    pkgs.push_back(&s4);
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    for (size_t ii = 0; ii < 5; ++ii) {
+        s1.fNet->execReqResp();
+    }
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    CHK_EQ( 0, s1_join_failed_count.load() );
+
+    // S5 asks to restart its snapshot transfer at every object after the
+    // first, so its join keeps getting responses but does not advance.
+    s5.getTestSm()->setSnpObjRestart(1000);
+    auto start_stalled_join = [&]() {
+        CHK_TRUE( s1.raftServer->add_srv(*s5.getTestMgr()->get_srv_config())
+                      ->get_accepted() );
+        for (size_t ii = 0; ii < 10; ++ii) {
+            s1.fNet->execReqResp(s5_addr);
+        }
+        CHK_NONNULL( s1.fNet->getServerToJoin(s1.raftServer.get()).get() );
+        CHK_EQ( cmd_result_code::SERVER_IS_JOINING,
+                s1.raftServer->flip_learner_flag(2, true)->get_result_code() );
+        s1.fNet->ageServerToJoinProgress(s1.raftServer.get(), long_ago_ms);
+        return 0;
+    };
+
+    // After the sync timeout without an advance, the next membership change
+    // ends the join.
+    CHK_Z( start_stalled_join() );
+    CHK_EQ( cmd_result_code::OK,
+            s1.raftServer->flip_learner_flag(2, true)->get_result_code() );
+    CHK_EQ( 1, s1_join_failed_count.load() );
+    CHK_NULL( s1.fNet->getServerToJoin(s1.raftServer.get()).get() );
+    for (size_t ii = 0; ii < 5; ++ii) {
+        s1.fNet->execReqResp();
+    }
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+
+    // So does the next response of the joining server.
+    CHK_Z( start_stalled_join() );
+    s1.fNet->execReqResp(s5_addr);
+    CHK_EQ( 2, s1_join_failed_count.load() );
+    CHK_NULL( s1.fNet->getServerToJoin(s1.raftServer.get()).get() );
+    CHK_EQ( cmd_result_code::OK,
+            s1.raftServer->flip_learner_flag(2, false)->get_result_code() );
+    for (size_t ii = 0; ii < 5; ++ii) {
+        s1.fNet->execReqResp();
+    }
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+
+    // Also when S1 fails to read the snapshot after a few objects each
+    // time, and starts the transfer over with a new context.
+    s5.getTestSm()->setSnpObjRestart(0);
+    CHK_TRUE( s1.raftServer->add_srv(*s5.getTestMgr()->get_srv_config())
+                  ->get_accepted() );
+    auto transfer_and_fail = [&]() {
+        for (size_t ii = 0; ii < 4; ++ii) {
+            s1.fNet->execReqResp(s5_addr);
+        }
+        s1.getTestSm()->setSnpReadFailure(1);
+        s1.fNet->execReqResp(s5_addr);
+        s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    };
+    transfer_and_fail();
+    transfer_and_fail();
+    CHK_NONNULL( s1.fNet->getServerToJoin(s1.raftServer.get()).get() );
+    s1.fNet->ageServerToJoinProgress(s1.raftServer.get(), long_ago_ms);
+    transfer_and_fail();
+    CHK_EQ( 3, s1_join_failed_count.load() );
+    CHK_NULL( s1.fNet->getServerToJoin(s1.raftServer.get()).get() );
+
+    print_stats(pkgs);
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+    s4.raftServer->shutdown();
+    s5.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
 int snapshot_new_member_restart_test() {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -4749,6 +4889,9 @@ int main(int argc, char* argv[]) {
 
     ts.doTest( "snapshot new member restart test",
                snapshot_new_member_restart_test );
+
+    ts.doTest( "stalled join ends test",
+               stalled_join_ends_test );
 
     ts.doTest( "snapshot restart on last object test",
                snapshot_restart_on_last_object_test );

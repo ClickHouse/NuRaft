@@ -93,6 +93,12 @@ ptr<resp_msg> raft_server::handle_add_srv_req(req_msg& req) {
                            timer_task<int32>::executor&,
                            ptr<logger>& >
                          ( conf_to_add_, *ctx_, exec, l_ );
+    srv_to_join_log_idx_ = 0;
+    srv_to_join_snp_ctx_.reset();
+    srv_to_join_snp_offset_ = 0;
+    srv_to_join_snp_objs_ = 0;
+    srv_to_join_snp_objs_max_ = 0;
+    srv_to_join_progress_timer_.reset();
     invite_srv_to_join_cluster();
     resp->accept(log_store_->next_slot());
     return resp;
@@ -124,37 +130,73 @@ cmd_result_code raft_server::admit_membership_change() {
 
         if (!srv_to_join_) return cmd_result_code::OK;
 
-        // Check the last active time of that server.
-        ulong last_active_ms = srv_to_join_->get_active_timer_us() / 1000;
-        p_wn("previous adding server (%d) is in progress, "
-             "last activity: %" PRIu64 " ms ago",
-             srv_to_join_->get_id(),
-             last_active_ms);
-
-        // NOTE:
-        //   If snapshot transmission was in progress, we will follow the
-        //   snapshot timeout. Otherwise, we will follow the response timeout.
-        ulong sync_timeout = (ulong)raft_limits_.response_limit_ *
-                             ctx_->get_params()->heart_beat_interval_;
-        if (srv_to_join_->get_snapshot_sync_ctx()) {
-            sync_timeout = (ulong)get_snapshot_sync_ctx_timeout();
-        }
-
-        if (callback_ran || last_active_ms <= sync_timeout) {
+        p_wn("previous adding server (%d) is in progress",
+             srv_to_join_->get_id());
+        if (callback_ran || !is_join_stalled()) {
             return cmd_result_code::SERVER_IS_JOINING;
         }
 
-        // Otherwise: activity timeout, reset the server.
-        p_wn("activity timeout (last activity %" PRIu64 " ms ago), start over",
-             last_active_ms);
-
-        int32 joiner_id = srv_to_join_->get_id();
-        reset_srv_to_join();
-
-        cb_func::Param param(id_, leader_, joiner_id);
-        invoke_callback(cb_func::ServerJoinFailed, &param);
+        end_join();
         callback_ran = true;
     }
+}
+
+bool raft_server::record_join_progress(ulong start_idx) {
+    ptr<snapshot_sync_ctx> sync_ctx = srv_to_join_->get_snapshot_sync_ctx();
+    if (!sync_ctx) {
+        if (start_idx <= srv_to_join_log_idx_) return false;
+        srv_to_join_log_idx_ = start_idx;
+        // A later snapshot transfer is counted from scratch.
+        srv_to_join_snp_offset_ = 0;
+        srv_to_join_snp_objs_ = 0;
+        srv_to_join_snp_objs_max_ = 0;
+        return true;
+    }
+
+    // Object IDs need not grow, so a snapshot transfer advances only when it
+    // acknowledges more objects since it last started than before.
+    if (srv_to_join_snp_ctx_.lock() != sync_ctx) {
+        srv_to_join_snp_ctx_ = sync_ctx;
+        srv_to_join_snp_offset_ = 0;
+        srv_to_join_snp_objs_ = 0;
+    }
+    ulong offset = sync_ctx->get_offset();
+    if (offset == 0) {
+        srv_to_join_snp_objs_ = 0;
+    } else if (offset != srv_to_join_snp_offset_) {
+        ++srv_to_join_snp_objs_;
+    }
+    srv_to_join_snp_offset_ = offset;
+    if (srv_to_join_snp_objs_ <= srv_to_join_snp_objs_max_) return false;
+    srv_to_join_snp_objs_max_ = srv_to_join_snp_objs_;
+    return true;
+}
+
+bool raft_server::is_join_stalled() {
+    ulong stalled_ms = srv_to_join_progress_timer_.get_us() / 1000;
+
+    // NOTE:
+    //   If snapshot transmission was in progress, we will follow the
+    //   snapshot timeout. Otherwise, we will follow the response timeout.
+    ulong sync_timeout = (ulong)raft_limits_.response_limit_ *
+                         ctx_->get_params()->heart_beat_interval_;
+    if (srv_to_join_->get_snapshot_sync_ctx()) {
+        sync_timeout = (ulong)get_snapshot_sync_ctx_timeout();
+    }
+
+    if (stalled_ms <= sync_timeout) return false;
+    p_wn("adding server (%d) has not advanced for %" PRIu64 " ms, "
+         "sync timeout %" PRIu64 " ms, start over",
+         srv_to_join_->get_id(), stalled_ms, sync_timeout);
+    return true;
+}
+
+void raft_server::end_join() {
+    int32 joiner_id = srv_to_join_->get_id();
+    reset_srv_to_join();
+
+    cb_func::Param param(id_, leader_, joiner_id);
+    invoke_callback(cb_func::ServerJoinFailed, &param);
 }
 
 // A leave request is in flight, or the removed server has not received
@@ -338,6 +380,7 @@ void raft_server::handle_join_cluster_resp(resp_msg& resp) {
         } else {
             p_wn("new server (%d) cannot accept the invitation, give up",
                  srv_to_join_->get_id());
+            end_join();
         }
     } else {
         p_wn("no server to join, drop the message");
@@ -347,6 +390,13 @@ void raft_server::handle_join_cluster_resp(resp_msg& resp) {
 void raft_server::sync_log_to_new_srv(ulong start_idx) {
     p_db("[SYNC LOG] peer %d start idx %" PRIu64 ", my log start idx %" PRIu64,
          srv_to_join_->get_id(), start_idx, log_store_->start_index());
+
+    if (record_join_progress(start_idx)) {
+        srv_to_join_progress_timer_.reset();
+    } else if (is_join_stalled()) {
+        end_join();
+        return;
+    }
     // only sync committed logs
     ulong gap = ( quick_commit_index_ > start_idx )
                 ? ( quick_commit_index_ - start_idx )
