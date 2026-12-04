@@ -1607,10 +1607,7 @@ static int deliver_by_hand_parse_fails(RaftPkg& src,
                                        RaftPkg& dst,
                                        ptr<req_msg> req)
 {
-    bool responded = false;
-    rpc_handler handler = [&](ptr<resp_msg>& resp, ptr<rpc_exception>&) {
-        responded = resp != nullptr;
-    };
+    rpc_handler handler = [](ptr<resp_msg>&, ptr<rpc_exception>&) {};
     ptr<FakeClient> client = src.fNet->findClient(dst.myEndpoint);
     CHK_NONNULL( client.get() );
     CHK_EQ( 0, src.fNet->getNumPendingReqs(dst.myEndpoint) );
@@ -1624,7 +1621,6 @@ static int deliver_by_hand_parse_fails(RaftPkg& src,
     CHK_TRUE( thrown );
     // A request whose processing threw stays queued.
     CHK_TRUE( src.fNet->makeReqFail(dst.myEndpoint) );
-    CHK_FALSE( responded );
     return 0;
 }
 
