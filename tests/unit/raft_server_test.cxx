@@ -3541,6 +3541,64 @@ int auto_forwarding_queue_after_leader_change_test() {
     return 0;
 }
 
+int auto_forwarding_queue_at_shutdown_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    for (auto& pp: pkgs) {
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        param.auto_forwarding_ = true;
+        param.auto_forwarding_max_connections_ = 1;
+        pp->raftServer->update_params(param);
+    }
+
+    // One request in flight, three queued.
+    ptr<raft_result> ret1 = append_one(s2, 8);
+    std::vector<ptr<raft_result>> queued;
+    for (size_t ii = 0; ii < 3; ++ii) {
+        queued.push_back(append_one(s2, 8));
+    }
+    CHK_EQ( 1, s2.fNet->getNumPendingReqs("S1") );
+    CHK_FALSE( queued[0]->has_result() );
+
+    // A handler that forwards again while `shutdown` cancels the queue.
+    ptr<raft_result> retry;
+    raft_result::handler_type forward_again =
+        [&retry, &s2](ptr<buffer>&, ptr<std::exception>&) {
+            retry = append_one(s2, 8);
+        };
+    queued[0]->when_ready(forward_again);
+
+    s2.raftServer->shutdown();
+
+    for (auto& ret: queued) {
+        CHK_TRUE( ret->has_result() );
+        CHK_FALSE( ret->get_accepted() );
+        CHK_EQ( cmd_result_code::CANCELLED, ret->get_result_code() );
+    }
+    CHK_NONNULL( retry.get() );
+    CHK_TRUE( retry->has_result() );
+    CHK_EQ( cmd_result_code::NOT_LEADER, retry->get_result_code() );
+    // The queued requests were never sent.
+    CHK_EQ( 1, s2.fNet->getNumPendingReqs("S1") );
+
+    s1.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
 int follower_with_zero_commit_quorum_test(bool use_bg_thread) {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -5377,6 +5435,9 @@ int main(int argc, char** argv) {
 
     ts.doTest( "auto forwarding queue after leader change test",
                auto_forwarding_queue_after_leader_change_test );
+
+    ts.doTest( "auto forwarding queue at shutdown test",
+               auto_forwarding_queue_at_shutdown_test );
 
     ts.doTest( "follower with zero commit quorum test",
                follower_with_zero_commit_quorum_test,

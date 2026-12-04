@@ -1286,6 +1286,10 @@ protected:
                                ptr<rpc_exception>& err);
     void cleanup_auto_fwd_pkgs();
 
+    // Sets `code` as the result of every queued request and returns their number.
+    // Hold no lock: a result handler may forward again.
+    size_t fail_auto_fwd_reqs(cmd_result_code code);
+
     void set_config(const ptr<cluster_config>& new_config);
     ptr<snapshot> get_last_snapshot() const;
     void set_last_snapshot(const ptr<snapshot>& new_snapshot);

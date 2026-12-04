@@ -409,20 +409,12 @@ void raft_server::auto_fwd_release_rpc_cli( ptr<auto_fwd_pkg> cur_pkg,
                 rpc_cli = create_leader_client(cur_pkg->leader_id_);
             }
             if (!rpc_cli) {
-                // These requests were never sent.
-                std::list<auto_fwd_req_resp> failed_reqs;
-                {   auto_lock(auto_fwd_reqs_lock_);
-                    failed_reqs.swap(auto_fwd_reqs_);
-                }
                 l.unlock();
+                // These requests were never sent.
+                size_t num_failed = fail_auto_fwd_reqs(cmd_result_code::NOT_LEADER);
                 p_wn( "no client to leader %d (current leader %d), "
                       "%zu waiting requests failed",
-                      cur_pkg->leader_id_, leader_.load(), failed_reqs.size() );
-                for (auto& ee: failed_reqs) {
-                    ptr<buffer> no_ctx;
-                    ptr<std::exception> no_err;
-                    ee.resp->set_result(no_ctx, no_err, cmd_result_code::NOT_LEADER);
-                }
+                      cur_pkg->leader_id_, leader_.load(), num_failed );
                 return;
             }
             cur_pkg->rpc_client_in_use_.insert(rpc_cli);
@@ -487,6 +479,19 @@ void raft_server::auto_fwd_resp_handler( ptr<cmd_result<ptr<buffer>>> presult,
 
     presult->set_result(resp_ctx, perr, code);
     auto_fwd_release_rpc_cli(cur_pkg, rpc_cli);
+}
+
+size_t raft_server::fail_auto_fwd_reqs(cmd_result_code code) {
+    std::list<auto_fwd_req_resp> reqs;
+    {   auto_lock(auto_fwd_reqs_lock_);
+        reqs.swap(auto_fwd_reqs_);
+    }
+    for (auto& ee: reqs) {
+        ptr<buffer> no_ctx;
+        ptr<std::exception> no_err;
+        ee.resp->set_result(no_ctx, no_err, code);
+    }
+    return reqs.size();
 }
 
 void raft_server::cleanup_auto_fwd_pkgs() {
