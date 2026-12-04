@@ -1535,6 +1535,16 @@ int leaving_server_catches_up_test(bool no_progress) {
     // S3 accepts its first entry and the leave request, S1 appends the
     // config that removes S3 and commits it with S2.
     CHK_TRUE( s1.raftServer->remove_srv(3)->get_accepted() );
+    if (!no_progress) {
+        // S3 is busy catching up, the count runs.
+        for (int32 ii = 0; ii < leave_limit - 1; ++ii) {
+            s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+            drain_peer(s1, s2.myEndpoint, 100);
+        }
+        CHK_EQ( 1, s1.fNet->getNumPendingReqs(s3.myEndpoint) );
+        CHK_EQ( leave_limit - 1,
+                s1.fNet->getPeer(s1.raftServer.get(), 3)->get_hb_cnt_since_leave() );
+    }
     CHK_TRUE( s1.fNet->execReqResp(s3.myEndpoint) );
     CHK_TRUE( s1.fNet->execReqResp(s3.myEndpoint) );
     uint64_t T = b + K + 1;
@@ -1542,6 +1552,7 @@ int leaving_server_catches_up_test(bool no_progress) {
     ptr<peer> p3 = s1.fNet->getSrvToLeave(s1.raftServer.get());
     CHK_NONNULL( p3.get() );
     CHK_EQ( 3, p3->get_id() );
+    int32 cnt_at_config = p3->get_hb_cnt_since_leave();
     CHK_GT( drain_peer(s1, s2.myEndpoint, 100), -1 );
     CHK_Z( wait_for_sm_exec({&s1}, COMMIT_TIMEOUT_SEC) );
     CHK_EQ( T, s1.raftServer->get_committed_log_idx() );
@@ -1575,6 +1586,8 @@ int leaving_server_catches_up_test(bool no_progress) {
             TestSuite::setInfo("id = %d", pkg->myId);
             CHK_EQ(2, configs.size());
         }
+        // The wait for the commit starts with a fresh count.
+        CHK_EQ( 0, cnt_at_config );
 
     } else {
         // S3 accepts its next entry, then acknowledges every request
