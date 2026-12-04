@@ -255,6 +255,11 @@ public:
     /**
      * Add a new server to the current cluster.
      * Only leader will accept this operation.
+     * It is rejected while another membership change is pending, with
+     * `CONFIG_CHANGING`, `SERVER_IS_LEAVING` or `SERVER_IS_JOINING`.
+     * A join with no activity within its sync timeout is abandoned instead,
+     * and its `ServerJoinFailed` callback runs inside this call, on the
+     * caller's thread, with the server lock held.
      * Note that this is an asynchronous task so that needs more network
      * communications. Returning this function does not guarantee
      * adding the server.
@@ -268,7 +273,8 @@ public:
     /**
      * Remove a server from the current cluster.
      * Only leader will accept this operation.
-     * It is rejected with `SERVER_IS_JOINING` while a server is joining the cluster.
+     * It is rejected while another membership change is pending,
+     * the same as `add_srv`.
      * The same as `add_srv`, this is also an asynchronous task.
      *
      * @param srv_id ID of server to remove.
@@ -296,7 +302,8 @@ public:
      * Flip learner flag of given server.
      * Learner will be excluded from the quorum.
      * Only leader will accept this operation.
-     * It is rejected with `SERVER_IS_JOINING` while a server is joining the cluster.
+     * It is rejected while another membership change is pending,
+     * the same as `add_srv`.
      * This is also an asynchronous task.
      *
      * @param srv_id ID of the server to set as a learner.
@@ -718,9 +725,8 @@ public:
      * If the server is in new joiner state, it will be rejected.
      * If the server ID does not exist, it will also be rejected.
      * It is also rejected during a graceful leadership handoff, and while
-     * a previous config change is not committed yet, except a change from
-     * `set_user_ctx`.
-     * It is also rejected while a server is joining the cluster.
+     * another membership change is pending, the same as `add_srv`.
+     * A pending change from `set_user_ctx` does not count.
      *
      * @param new_config Server configuration to update.
      * @return `true` if the change is accepted for replication
@@ -1231,9 +1237,9 @@ protected:
     void become_leader();
     void become_follower();
     void check_srv_to_leave_timeout();
-    // `true` while a join is active. An inactive join is abandoned, and `true` is
-    // returned if its callback starts a join or a config change. Caller holds `lock_`.
-    bool check_join_in_progress();
+    // `OK` if a membership change can be appended now. Caller holds `lock_`.
+    cmd_result_code admit_membership_change();
+    bool is_leave_pending() const;
     void enable_hb_for_peer(peer& p);
     void stop_election_timer();
     void handle_hb_timeout(int32 srv_id);

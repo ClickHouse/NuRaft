@@ -666,6 +666,83 @@ int promotion_keeps_pending_user_ctx_test() {
     return 0;
 }
 
+int promotion_waits_for_leave_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+    std::string s4_addr = "S4";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    RaftPkg s4(f_base, 4, s4_addr);
+
+    // Exclude s4 at first.
+    std::vector<RaftPkg*> pkgs_old = {&s1, &s2, &s3};
+    std::vector<RaftPkg*> pkgs_new = {&s1, &s2, &s3, &s4};
+
+    CHK_Z( launch_servers( pkgs_new ) );
+    CHK_Z( make_group( pkgs_old ) );
+
+    for (auto& entry: pkgs_new) {
+        RaftPkg* pp = entry;
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        param.use_new_joiner_type_ = true;
+
+        // Avoid snapshot.
+        param.reserved_log_items_ = 1000;
+        param.snapshot_distance_ = 1000;
+        pp->raftServer->update_params(param);
+    }
+
+    const size_t NUM = 10;
+    CHK_Z( append_logs(NUM, s1, pkgs_old) );
+    CHK_Z( add_new_joiner(s1, s4, pkgs_old, pkgs_new) );
+
+    // S3's leave request is not answered while S4 catches up,
+    // so S4 stays a new joiner and nothing is appended.
+    CHK_TRUE( s1.raftServer->remove_srv(s3.myId)->get_accepted() );
+    ulong last_idx = s1.raftServer->get_last_log_idx();
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    for (size_t ii = 0; ii < NUM + 5; ++ii) {
+        s1.fNet->execReqResp(s4_addr);
+    }
+    CHK_EQ( last_idx, s4.raftServer->get_last_log_idx() );
+    CHK_EQ( last_idx, s1.raftServer->get_last_log_idx() );
+    CHK_TRUE( s1.raftServer->get_srv_config(4)->is_new_joiner() );
+
+    // Once S3 has left, S4 is promoted.
+    std::vector<RaftPkg*> pkgs_after = {&s1, &s2, &s4};
+    for (size_t round = 0; round < 3; ++round) {
+        s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+        for (size_t ii = 0; ii < 5; ++ii) {
+            s1.fNet->execReqResp();
+        }
+        CHK_Z( wait_for_sm_exec(pkgs_after, COMMIT_TIMEOUT_SEC) );
+    }
+
+    CHK_NULL( s1.raftServer->get_srv_config(3).get() );
+    for (auto& pp: pkgs_after) {
+        TestSuite::setInfo("server id %d", pp->myId);
+        CHK_FALSE( pp->raftServer->get_srv_config(4)->is_new_joiner() );
+    }
+
+    print_stats(pkgs_new);
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+    s4.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
 int main(int argc, char** argv) {
     TestSuite ts(argc, argv);
 
@@ -694,6 +771,9 @@ int main(int argc, char** argv) {
 
     ts.doTest( "promotion keeps pending user ctx test",
                promotion_keeps_pending_user_ctx_test );
+
+    ts.doTest( "promotion waits for leave test",
+               promotion_waits_for_leave_test );
 
 #ifdef ENABLE_RAFT_STATS
     _msg("raft stats: ENABLED\n");

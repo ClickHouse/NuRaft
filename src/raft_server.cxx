@@ -2227,13 +2227,9 @@ bool raft_server::update_srv_config(const srv_config& new_config) {
         return false;
     }
 
-    if (config_changing_) {
-        p_wn("cannot update server config: previous config has not committed yet");
-        return false;
-    }
-
-    if (check_join_in_progress()) {
-        p_wn("cannot update server config: a server is joining");
+    cmd_result_code admission = admit_membership_change();
+    if (admission != cmd_result_code::OK) {
+        p_wn("cannot update server config: refused with code %d", (int)admission);
         return false;
     }
 

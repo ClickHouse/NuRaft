@@ -120,13 +120,9 @@ ptr< cmd_result< ptr<buffer> > > raft_server::flip_learner_flag(int32 srv_id, bo
         ret->set_result_code(cmd_result_code::NOT_LEADER);
         return ret;
     }
-    if (config_changing_) {
-        p_wn("previous config has not committed yet");
-        ret->set_result_code(cmd_result_code::CONFIG_CHANGING);
-        return ret;
-    }
-    if (check_join_in_progress()) {
-        ret->set_result_code(cmd_result_code::SERVER_IS_JOINING);
+    cmd_result_code admission = admit_membership_change();
+    if (admission != cmd_result_code::OK) {
+        ret->set_result_code(admission);
         return ret;
     }
 
