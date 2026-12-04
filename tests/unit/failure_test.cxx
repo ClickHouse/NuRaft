@@ -478,6 +478,93 @@ int custom_notification_context_test() {
     return 0;
 }
 
+// A leader's request reaches S2 with the last byte of a config entry lost
+// on the way. S2 must store nothing of it, and take the entries the leader
+// sends again.
+int corrupted_config_entry_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    // No snapshot, so the leader keeps both entries in its log.
+    raft_params params;
+    params.with_election_timeout_lower(0);
+    params.with_election_timeout_upper(10000);
+    params.with_hb_interval(5000);
+    params.with_client_req_timeout(1000000);
+    params.with_reserved_log_items(0);
+    params.with_snapshot_enabled(0);
+    params.with_log_sync_stopping_gap(1);
+    CHK_Z( launch_servers( pkgs, &params ) );
+    CHK_Z( make_group( pkgs ) );
+
+    // Two config entries. The first request to S2 fails, so after S3 has
+    // made them committed the leader sends both to S2 in one request.
+    s1.raftServer->set_user_ctx("a");
+    s1.raftServer->set_user_ctx("b");
+    CHK_TRUE( s1.fNet->makeReqFail(s2.myEndpoint) );
+    for (int ii = 0; ii < 10 && s1.fNet->getNumPendingReqs(s3.myEndpoint); ++ii) {
+        CHK_TRUE( s1.fNet->execReqResp(s3.myEndpoint) );
+    }
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    CHK_EQ( std::string("b"), s1.raftServer->get_user_ctx() );
+
+    ulong last_idx = s2.raftServer->get_last_log_idx();
+    ulong committed_idx = s2.raftServer->get_committed_log_idx();
+    std::string ctx = s2.raftServer->get_user_ctx();
+
+    // The leader's next request to S2 has no entries and is declined.
+    CHK_TRUE( s1.fNet->execReqResp(s2.myEndpoint) );
+    ptr<req_msg> req = s1.fNet->getFirstPendingReq(s2.myEndpoint);
+    CHK_NONNULL( req.get() );
+    CHK_EQ( (int)msg_type::append_entries_request, (int)req->get_type() );
+    CHK_EQ( last_idx, req->get_last_log_idx() );
+    CHK_EQ( 2, req->log_entries().size() );
+    CHK_GTEQ( req->get_commit_idx(), last_idx + 2 );
+    ptr<log_entry> conf = req->log_entries()[1];
+    CHK_EQ( (int)log_val_type::conf, (int)conf->get_val_type() );
+    req->log_entries()[1] = cs_new<log_entry>( conf->get_term(),
+                                               drop_last_byte(conf->get_buf_ptr()),
+                                               log_val_type::conf );
+
+    bool thrown = false;
+    try {
+        s1.fNet->delieverReqTo(s2.myEndpoint);
+    } catch (const std::overflow_error&) {
+        thrown = true;
+    }
+    CHK_TRUE( thrown );
+    // S2 stored and committed nothing, not even the intact first entry.
+    CHK_EQ( last_idx, s2.raftServer->get_last_log_idx() );
+    CHK_EQ( committed_idx, s2.raftServer->get_committed_log_idx() );
+    CHK_FALSE( s2.fNet->isConfigChanging(s2.raftServer.get()) );
+    CHK_EQ( ctx, s2.raftServer->get_user_ctx() );
+
+    // The request stays queued. It fails, and the leader sends the entries
+    // again, intact this time.
+    CHK_TRUE( s1.fNet->makeReqFail(s2.myEndpoint) );
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    for (int ii = 0; ii < 10 && s1.fNet->getNumPendingReqs(s2.myEndpoint); ++ii) {
+        CHK_TRUE( s1.fNet->execReqResp(s2.myEndpoint) );
+    }
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    CHK_EQ( last_idx + 2, s2.raftServer->get_last_log_idx() );
+    CHK_EQ( std::string("b"), s2.raftServer->get_user_ctx() );
+
+    s1.fNet->makeReqFailAll(s2.myEndpoint);
+    s1.fNet->makeReqFailAll(s3.myEndpoint);
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+    f_base->destroy();
+
+    return 0;
+}
+
 int uncommitted_conf_new_leader_test() {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -2418,6 +2505,9 @@ int main(int argc, char** argv) {
 
     ts.doTest( "custom notification context test",
                custom_notification_context_test );
+
+    ts.doTest( "corrupted config entry test",
+               corrupted_config_entry_test );
 
     ts.doTest( "uncommitted config for new leader test",
                uncommitted_conf_new_leader_test );
