@@ -299,7 +299,9 @@ public:
      *
      * @param srv_id ID of the server to set as a learner.
      * @param to If `true`, set the server as a learner, otherwise, clear learner flag.
-     * @return `ret->get_result_code()` will be OK on success.
+     * @return `ret->get_result_code()` is OK and `ret->get_accepted()` is `true`
+     *         on success, also when the flag already has this value (then no
+     *         entry is appended).
      */
     ptr<cmd_result<ptr<buffer>>> flip_learner_flag(int32 srv_id, bool to);
 
@@ -410,8 +412,9 @@ public:
      *     priority to 0, or we're not a leader and broadcast_when_leader_exists = true.
      *     We have sent messages to other peers about priority change but haven't
      *     committed this change.
-     * @return IGNORED If we're not a leader and broadcast_when_leader_exists = false. We
-     *     ignored the request.
+     * @return IGNORED If we're not a leader and broadcast_when_leader_exists = false,
+     *     or we're a leader and `srv_id` is not in the latest config. We ignored
+     *     the request.
      */
     PrioritySetResult set_priority(const int srv_id,
                                    const int new_priority,
@@ -424,6 +427,9 @@ public:
      * - If we're not a leader and a leader exists and auto_forwarding is on -- forward request to the leader.
      * - Doesn't allow to set leader priority to 0, if you want to do it you can do request_leadership first.
      * - Don't broadcast priority change in any case.
+     * - On the leader, returns false and appends nothing if `srv_id` is not in the latest
+     *   (possibly uncommitted) config. A follower forwards the request: in blocking mode it
+     *   returns the leader's decision, in async mode it can return false before the leader answers.
      */
     bool set_priority_v2(const int srv_id,
                          const int new_priority);
@@ -508,6 +514,9 @@ public:
     /**
      * Set custom context to Raft cluster config.
      * It will create a new configuration log and replicate it.
+     * On a server that is not the leader, or during a graceful leadership
+     * handoff, the call is ignored and an error is logged. The caller cannot
+     * see this, so call it on the leader.
      *
      * @param ctx Custom context.
      */
@@ -706,9 +715,13 @@ public:
      * Change on endpoint will not be accepted (should be removed and then re-added).
      * If the server is in new joiner state, it will be rejected.
      * If the server ID does not exist, it will also be rejected.
+     * It is also rejected during a graceful leadership handoff, and while
+     * a previous config change is not committed yet, except a change from
+     * `set_user_ctx`.
      *
      * @param new_config Server configuration to update.
-     * @return `true` on success, `false` if rejected.
+     * @return `true` if the change is accepted for replication
+     *         (not yet committed), `false` if rejected.
      */
     bool update_srv_config(const srv_config& new_config);
 
@@ -1182,6 +1195,7 @@ protected:
     void handle_priority_change_resp(resp_msg& resp);
     void handle_reconnect_resp(resp_msg& resp);
     void handle_custom_notification_resp(resp_msg& resp);
+    ulong cap_peer_next_idx(ulong next_idx) const;
 
     bool try_update_precommit_index(ulong desired, const size_t MAX_ATTEMPTS = 10);
 
@@ -1253,6 +1267,9 @@ protected:
 
     bool reset_sm_commit_notifier_target_idx(uint64_t expected);
 
+    // nullptr if the leader is not in the committed config or the client cannot be created.
+    ptr<rpc_client> create_leader_client(int32 leader_id);
+
     ptr< cmd_result< ptr<buffer> > >
         send_msg_to_leader(ptr<req_msg>& req,
                            const req_ext_params& ext_params = req_ext_params());
@@ -1271,6 +1288,15 @@ protected:
     void set_config(const ptr<cluster_config>& new_config);
     ptr<snapshot> get_last_snapshot() const;
     void set_last_snapshot(const ptr<snapshot>& new_snapshot);
+
+    // A copy of `uncommitted_config_` if set, else of the committed config.
+    // Caller must hold `lock_`.
+    ptr<cluster_config> clone_latest_config() const;
+
+    // Appends a config entry with the new priority of `srv_id`. Returns false
+    // and appends nothing if `srv_id` is not in the latest config.
+    // Caller must hold `lock_`.
+    bool append_priority_change(const int srv_id, const int new_priority);
 
     ulong store_log_entry(ptr<log_entry>& entry, ulong index = 0);
     bool should_reject_client_request_by_uncommitted_log_entries(const std::vector<ptr<log_entry>>& entries,
@@ -1437,8 +1463,9 @@ protected:
     bool election_completed_;
 
     /**
-     * `true` if there is uncommitted config, which will
-     * reject the configuration change.
+     * `true` while a config change that rejects other config changes
+     * is pending. `set_user_ctx` does not set it, so `uncommitted_config_`
+     * can be set while this is `false`.
      * Protected by `lock_`.
      */
     bool config_changing_;

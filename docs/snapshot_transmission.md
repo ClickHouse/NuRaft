@@ -48,3 +48,5 @@ Once a new empty node joins the Raft group, or there is a lagging node whose las
 Once the follower receives the object, it invokes [`save_logical_snp_obj()`](../include/libnuraft/state_machine.hxx) with received object ID and data. Your state machine properly stores the received data, and then changes the given `obj_id` value to the next object ID. That new object ID will be sent to the leader, and the leader will invoke `read_logical_snp_obj()` with the new ID.
 
 Above process will be repeated until `read_logical_snp_obj()` sets `is_last_obj = true`. Once `is_last_obj` is set to `true`, follower's Raft will call `save_logical_snp_obj()` with the given data, and then call `apply_snapshot()` where your implementation needs to replace the data in the state machine with the newly received one.
+
+If `save_logical_snp_obj()` sets `obj_id` to 0 for an object that is not the first, the follower does not call `apply_snapshot()`, also when it is the last object, and the leader restarts the transfer from object 0. Use this when the state machine lost the objects that it received before, for example after a restart. A snapshot with a single object is always applied.
