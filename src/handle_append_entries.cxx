@@ -1059,6 +1059,13 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
 
     // --- Now this node is a follower, and given log is okay. ---
 
+    // A config entry that does not parse throws here, before anything is stored.
+    for (const ptr<log_entry>& entry: req.log_entries()) {
+        if (entry->get_val_type() == log_val_type::conf) {
+            cluster_config::deserialize(entry->get_buf());
+        }
+    }
+
     // set initialized flag
     if (!initialized_) initialized_ = true;
 
