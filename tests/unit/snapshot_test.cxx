@@ -2941,6 +2941,16 @@ int deny_snapshot_from_invalid_leader_test(bool rejoin) {
     CHK_EQ( 1, num_rejections );
     CHK_EQ( s2_commit_idx, s2.raftServer->get_committed_log_idx() );
 
+    // S2 does not take S3 as a live leader: it grants a pre-vote of S1.
+    ptr<req_msg> prevote_req = cs_new<req_msg>( s2.raftServer->get_term(),
+                                                msg_type::pre_vote_request,
+                                                1,
+                                                2,
+                                                s1.raftServer->get_last_log_term(),
+                                                s1_last_idx,
+                                                s2_commit_idx );
+    CHK_TRUE( s2.fNet->gotMsg( prevote_req )->get_accepted() );
+
     // S3 commits logs alone and compacts its log past what S2 needs, so its
     // next request to S2 is a snapshot above S2's commit index.
     for (size_t ii = 0; ii < 10; ++ii) {

@@ -1181,11 +1181,13 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
                 cb_func::Param reject_param(id_, leader_, req.get_src(), &reject_args);
                 ctx_->cb_func_.call(cb_func::RejectedCommittedLogRollback, &reject_param);
 
-                // Deny without changing state. `resp` is already
-                // not-accepted, with next_idx_ at our own log tail.
+                // Deny without changing the log or the commit index. `resp` is
+                // already not-accepted, with next_idx_ at our own log tail.
                 // All later requests of this term are denied by the early
-                // check at the top of this function.
+                // check at the top of this function. This term has no valid
+                // leader, so do not deny pre-votes for it.
                 rejected_leader_term_ = req.get_term();
+                hb_alive_ = false;
                 deny_not_rewind(*resp);
 
                 // Do NOT restart the election timer: the sender is not a
