@@ -1068,9 +1068,9 @@ int snapshot_receiver_grants_prevote_after_leader_loss_test() {
     TestSuite::sleep_ms(SLEEP_PAST_TIMEOUT_MS);
     s3.fTimer->invoke( timer_task_type::election_timer );
 
-    // The next snapshot request from S1 arrives and its save takes longer
-    // than S3's election timeout, and right after it an election timeout
-    // that was queued behind that request.
+    // The next snapshot request from S1 takes longer than S3's election
+    // timeout to save. Then S3's election timer runs, as a timeout that
+    // waited for `lock_` would: it must see the restart by the request.
     s3.getTestSm()->setSnpDelay(SLEEP_PAST_TIMEOUT_MS);
     CHK_GT( s1.fNet->getNumPendingReqs("S3"), 0 );
     s1.fNet->execReqResp("S3");
@@ -1108,8 +1108,9 @@ int snapshot_receiver_grants_prevote_after_leader_loss_test() {
         // A genuine election timeout on S3.
         TestSuite::sleep_ms(SLEEP_PAST_TIMEOUT_MS);
         s3.fTimer->invoke( timer_task_type::election_timer );
-        s3.fNet->execReqResp();
-        s3.fNet->execReqResp();
+        // S3 grants pre-votes now, but never starts one.
+        CHK_Z( s3.fNet->getNumPendingReqs("S1") );
+        CHK_Z( s3.fNet->getNumPendingReqs("S2") );
     }
 
     // S2 is elected with the vote of S3.
@@ -1301,6 +1302,155 @@ int snapshot_request_rearms_prevote_denial_test() {
     CHK_FALSE( s2.raftServer->is_leader() );
     CHK_TRUE( s1.raftServer->is_leader() );
     CHK_EQ( s3_term, s3.raftServer->get_term() );
+
+    print_stats(pkgs);
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    fake_executer_killer(&exec_args);
+    hh.join();
+    CHK_Z( hh.getResult() );
+
+    f_base->destroy();
+
+    return 0;
+}
+
+int out_of_log_range_follower_grants_prevote_after_leader_loss_test(
+        bool partial_snapshot) {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    // Append a message using separate thread.
+    ExecArgs exec_args(&s1);
+    TestSuite::ThreadHolder hh(&exec_args, fake_executer, fake_executer_killer);
+
+    // Only S3's election timeouts are subject to the elapsed time check.
+    const int S3_ELECTION_TIMEOUT_LOWER_MS = 200;
+    const int SLEEP_PAST_TIMEOUT_MS = 250;
+    for (auto& entry: pkgs) {
+        RaftPkg* pp = entry;
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        param.snapshot_distance_ = 5;
+        if (pp->raftServer->get_id() == 3) {
+            param.election_timeout_lower_bound_ = S3_ELECTION_TIMEOUT_LOWER_MS;
+            param.election_timeout_upper_bound_ = S3_ELECTION_TIMEOUT_LOWER_MS * 2;
+        }
+        pp->raftServer->update_params(param);
+    }
+
+    const size_t NUM = 10;
+    auto append_to_s2_only = [&](size_t from) -> int {
+        for (size_t ii = from; ii < from + NUM; ++ii) {
+            std::string test_msg = "test" + std::to_string(ii);
+            ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
+            msg->put(test_msg);
+            ptr< cmd_result< ptr<buffer> > > ret =
+                s1.raftServer->append_entries( {msg} );
+            CHK_TRUE( ret->get_accepted() );
+        }
+        for (size_t ii = 0; ii < 2; ++ii) {
+            s1.fNet->execReqResp("S2"); // replication.
+            s1.fNet->execReqResp("S2"); // commit.
+            CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+        }
+        return 0;
+    };
+
+    // S3 is lagging behind, and S1 compacts its log past S3's.
+    CHK_Z( append_to_s2_only(0) );
+
+    // Take the snapshot away, so that S1 has neither the logs S3 needs
+    // nor a snapshot to replace them with.
+    s1.fNet->clearLastSnapshot(s1.raftServer.get());
+
+    // Make req to S3 failed.
+    s1.fNet->makeReqFail("S3");
+
+    // S1 warns S3 that it is out of log range.
+    s1.fTimer->invoke(timer_task_type::heartbeat_timer);
+    for (size_t ii = 0;
+         ii < 20 && !s3.fNet->isServerOutOfLogRange(s3.raftServer.get());
+         ++ii) {
+        s1.fNet->execReqResp("S3");
+    }
+    CHK_TRUE( s3.fNet->isServerOutOfLogRange(s3.raftServer.get()) );
+    CHK_TRUE( s3.raftServer->is_leader_alive() );
+
+    if (partial_snapshot) {
+        // S1 takes a new snapshot and sends a part of it to S3.
+        uint64_t num_snapshots = s1.getTestSm()->getNumSnapshotCreations();
+        CHK_Z( append_to_s2_only(NUM) );
+        for (size_t ii = 0;
+             ii < 200
+                 && s1.getTestSm()->getNumSnapshotCreations() == num_snapshots;
+             ++ii) {
+            TestSuite::sleep_ms(10, "wait for a snapshot");
+        }
+        CHK_GT( s1.getTestSm()->getNumSnapshotCreations(), num_snapshots );
+
+        for (size_t ii = 0;
+             ii < 20 && !s3.raftServer->is_receiving_snapshot();
+             ++ii) {
+            s1.fTimer->invoke(timer_task_type::heartbeat_timer);
+            s1.fNet->execReqResp("S3");
+        }
+        CHK_TRUE( s3.raftServer->is_receiving_snapshot() );
+        CHK_TRUE( s3.fNet->isServerOutOfLogRange(s3.raftServer.get()) );
+    }
+
+    // A genuine election timeout on S3 while S1 is slow.
+    TestSuite::sleep_ms(SLEEP_PAST_TIMEOUT_MS);
+    s3.fTimer->invoke( timer_task_type::election_timer );
+    CHK_Z( s3.fNet->getNumPendingReqs("S1") );
+    CHK_Z( s3.fNet->getNumPendingReqs("S2") );
+
+    // The next request from S1 shows S3 that S1 is alive.
+    s1.fTimer->invoke(timer_task_type::heartbeat_timer);
+    s1.fNet->execReqResp("S3");
+    CHK_TRUE( s3.fNet->isServerOutOfLogRange(s3.raftServer.get()) );
+    CHK_EQ( partial_snapshot, s3.raftServer->is_receiving_snapshot() );
+    CHK_TRUE( s3.raftServer->is_leader_alive() );
+
+    // S1 goes offline.
+    s1.fNet->goesOffline();
+
+    const size_t MAX_ATTEMPTS = 10;
+    size_t attempts = 0;
+    while (true) {
+        attempts++;
+        // Pre-vote and vote of S2.
+        s2.fTimer->invoke( timer_task_type::election_timer );
+        s2.fNet->execReqResp();
+        s2.fNet->execReqResp();
+        if (s2.raftServer->is_leader() || attempts >= MAX_ATTEMPTS) break;
+
+        // A genuine election timeout on S3.
+        TestSuite::sleep_ms(SLEEP_PAST_TIMEOUT_MS);
+        s3.fTimer->invoke( timer_task_type::election_timer );
+        // S3 grants pre-votes now, but never starts one.
+        CHK_Z( s3.fNet->getNumPendingReqs("S1") );
+        CHK_Z( s3.fNet->getNumPendingReqs("S2") );
+    }
+
+    // S2 is elected with the vote of S3.
+    CHK_TRUE( s2.raftServer->is_leader() );
+    CHK_FALSE( s3.raftServer->is_leader() );
 
     print_stats(pkgs);
 
@@ -3534,6 +3684,10 @@ int main(int argc, char* argv[]) {
 
     ts.doTest( "snapshot request rearms prevote denial test",
                snapshot_request_rearms_prevote_denial_test );
+
+    ts.doTest( "out of log range follower grants prevote after leader loss test",
+               out_of_log_range_follower_grants_prevote_after_leader_loss_test,
+               TestRange<bool>({false, true}) );
 
     ts.doTest( "stale snapshot finalization role change test",
                stale_snapshot_finalization_role_change_test );
