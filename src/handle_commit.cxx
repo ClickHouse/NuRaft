@@ -39,6 +39,17 @@ limitations under the License.
 
 namespace nuraft {
 
+// Whether a server that votes in `old_conf` does not vote in `new_conf`.
+static bool takes_away_a_voter(const cluster_config& old_conf,
+                               const cluster_config& new_conf) {
+    for (const ptr<srv_config>& s_old: old_conf.get_servers()) {
+        if (s_old->is_learner() || s_old->is_new_joiner()) continue;
+        ptr<srv_config> s_new = new_conf.get_server(s_old->get_id());
+        if (!s_new || s_new->is_learner() || s_new->is_new_joiner()) return true;
+    }
+    return false;
+}
+
 void raft_server::commit(ulong target_idx) {
     bool track_peers_sm_commit_idx = ctx_->get_params()->track_peers_sm_commit_idx_;
     if (target_idx > quick_commit_index_) {
@@ -1193,6 +1204,11 @@ void raft_server::reconfigure(const ptr<cluster_config>& new_config) {
          new_config->get_log_idx(), new_config->get_prev_log_idx(),
          str_buf2.str().c_str(), id_, leader_.load(), state_->get_term());
 
+    if ( role_ == srv_role::candidate &&
+         takes_away_a_voter(*cur_config, *new_config) ) {
+        // The round's tally may count a server that no longer votes.
+        become_follower();
+    }
     update_target_priority();
 }
 
