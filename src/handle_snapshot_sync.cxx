@@ -423,6 +423,14 @@ ptr<resp_msg> raft_server::handle_install_snapshot_req(req_msg& req, std::unique
     return resp;
 }
 
+// The next slot a peer reports in a snapshot decline (which can come before the peer
+// looks at the snapshot) or in a custom notification response is only a probe hint
+// and can count a divergent tail past this log. The cap keeps
+// `create_append_entries_req` away from `N8_peer_last_log_idx_too_large`.
+ulong raft_server::cap_peer_next_idx(ulong next_idx) const {
+    return std::min( next_idx, precommit_index_ + 1 );
+}
+
 void raft_server::handle_install_snapshot_resp(resp_msg& resp) {
     p_db("%s\n", resp.get_accepted() ? "accepted" : "not accepted");
     peer_itor it = peers_.find(resp.get_src());
@@ -558,15 +566,15 @@ void raft_server::handle_install_snapshot_resp(resp_msg& resp) {
         }
 
     } else {
+        ulong next_idx = cap_peer_next_idx(resp.get_next_idx());
         p_wn( "peer %d declined snapshot: p->get_next_log_idx(): %" PRIu64 ", "
-              "log_store_->next_slot(): %" PRIu64,
-              p->get_id(), p->get_next_log_idx(), log_store_->next_slot() );
-        // A follower's next slot past this leader's log only counts an uncommitted tail.
-        p->set_next_log_idx( std::min( resp.get_next_idx(), precommit_index_ + 1 ) );
+              "log_store_->next_slot(): %" PRIu64 ", "
+              "reported next idx %" PRIu64 ", capped to %" PRIu64,
+              p->get_id(), p->get_next_log_idx(), log_store_->next_slot(),
+              resp.get_next_idx(), next_idx );
+        p->set_next_log_idx(next_idx);
         p->set_next_log_idx_floor(0);
 
-        // Added by Jung-Sang Ahn (Oct 11 2017)
-        // Declining snapshot implies that the peer already has the up-to-date snapshot.
         need_to_catchup = p->get_next_log_idx() < log_store_->next_slot();
 
         // Should reset current snapshot context,
@@ -592,12 +600,12 @@ void raft_server::handle_install_snapshot_resp_new_member(resp_msg& resp) {
 
     srv_to_join_->reset_cnt_backward_log_probe();
     if (!resp.get_accepted()) {
+        ulong next_idx = cap_peer_next_idx(resp.get_next_idx());
         p_wn("peer doesn't accept the snapshot installation request, "
-             "next log idx %" PRIu64 ", "
+             "reported next log idx %" PRIu64 ", capped to %" PRIu64 ", "
              "but we can move forward",
-             resp.get_next_idx());
-        srv_to_join_->set_next_log_idx(
-            std::min( resp.get_next_idx(), precommit_index_ + 1 ) );
+             resp.get_next_idx(), next_idx);
+        srv_to_join_->set_next_log_idx(next_idx);
     }
     srv_to_join_->reset_resp_timer();
 

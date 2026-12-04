@@ -3222,7 +3222,62 @@ int declined_snapshot_next_idx_past_leader_log_new_member_test() {
     CHK_FALSE( s1.fNet->hasServerToJoinSnapshotSyncCtx(s1.raftServer.get()) );
     CHK_EQ( pc_before + 1, joiner_next );
 
+    // The join config commits, and S1's new peer S4 takes the joiner's index.
+    s1.fNet->execReqResp(fx.s2->myEndpoint);
+    s1.fNet->execReqResp(fx.s3->myEndpoint);
+    CHK_Z( wait_for_sm_exec(fx.pkgs, COMMIT_TIMEOUT_SEC) );
+    ulong peer_next = s1.fNet->getPeerNextLogIdx(s1.raftServer.get(), 4);
+    _msg("after the join commit: commit %zu, next S4 %zu, S1 last idx %zu\n",
+         (size_t)s1.raftServer->get_committed_log_idx(),
+         (size_t)peer_next,
+         (size_t)s1.raftServer->get_last_log_idx());
+    CHK_NULL( s1.fNet->getServerToJoin(s1.raftServer.get()).get() );
+    CHK_EQ( pc_before + 1, s1.raftServer->get_committed_log_idx() );
+    CHK_EQ( pc_before + 1, peer_next );
+
+    // The first heartbeat to S4 starts there.
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    ptr<req_msg> req = s1.fNet->getFirstPendingReq(s4.myEndpoint);
+    CHK_NONNULL( req.get() );
+    CHK_TRUE( req->get_type() == msg_type::append_entries_request );
+    CHK_EQ( pc_before, req->get_last_log_idx() );
+
     s4.raftServer->shutdown();
+    shutdown_late_ack_fixture(fx);
+    return 0;
+}
+
+// A follower answers a custom notification with its next slot, here 100 entries
+// past the end of the leader's log.
+int custom_notification_resp_next_idx_past_leader_log_test() {
+    LateAckFixture fx;
+    CHK_Z( setup_late_ack_fixture(fx, /*use_bg_thread_for_snapshot_io=*/false) );
+    RaftPkg& s1 = *fx.s1;
+
+    reset_peer_for_arming(s1, 3, fx.safe_next_log_idx);
+    CHK_Z( arm_pending_resp(s1, "S3") );
+
+    ulong pc = s1.fNet->getPrecommitIndex(s1.raftServer.get());
+    ptr<resp_msg> resp = cs_new<resp_msg>( fx.term,
+                                           msg_type::custom_notification_response,
+                                           3,
+                                           1,   // S1, the leader.
+                                           pc + 101,
+                                           true );
+    CHK_TRUE( s1.fNet->replaceLastPendingResp("S3", resp) );
+    CHK_TRUE( s1.fNet->handleRespFrom("S3") );
+
+    ulong next = s1.fNet->getPeerNextLogIdx(s1.raftServer.get(), 3);
+    _msg("precommit %zu, next S3 %zu\n", (size_t)pc, (size_t)next);
+    CHK_EQ( pc + 1, next );
+
+    // The next heartbeat to S3 starts there.
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    ptr<req_msg> req = s1.fNet->getFirstPendingReq("S3");
+    CHK_NONNULL( req.get() );
+    CHK_TRUE( req->get_type() == msg_type::append_entries_request );
+    CHK_EQ( pc, req->get_last_log_idx() );
+
     shutdown_late_ack_fixture(fx);
     return 0;
 }
@@ -3519,6 +3574,9 @@ int main(int argc, char* argv[]) {
 
     ts.doTest( "declined snapshot next idx past leader log new member test",
                declined_snapshot_next_idx_past_leader_log_new_member_test );
+
+    ts.doTest( "custom notification resp next idx past leader log test",
+               custom_notification_resp_next_idx_past_leader_log_test );
 
     ts.doTest( "late snapshot install ack wrong snapshot test",
                late_snapshot_install_ack_wrong_snapshot_test );
