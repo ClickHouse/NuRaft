@@ -1982,9 +1982,9 @@ void raft_server::handle_ext_resp(ptr<resp_msg>& resp, ptr<rpc_exception>& err) 
     // for the add, so its newer term counts as a member's would.
     if ( !resp->get_accepted() &&
          resp->get_term() > state_->get_term() &&
-         ( resp->get_type() == msg_type::join_cluster_response ||
-           resp->get_type() == msg_type::sync_log_response ||
-           resp->get_type() == msg_type::install_snapshot_response ) ) {
+         srv_to_join_ &&
+         source_peer == srv_to_join_ &&
+         resp->get_src() == srv_to_join_->get_id() ) {
         p_wn( "server %d refused %s with a higher term %" PRIu64
               ", my term %" PRIu64 ", step down",
               resp->get_src(),

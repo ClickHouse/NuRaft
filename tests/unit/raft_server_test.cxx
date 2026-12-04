@@ -1466,7 +1466,7 @@ int stale_term_join_request_test()
     return 0;
 }
 
-int stale_term_join_mutual_add_test()
+static int stale_term_join_mutual_add(bool s2_join_first)
 {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -1489,37 +1489,56 @@ int stale_term_join_mutual_add_test()
     CHK_TRUE( s1.raftServer->is_leader() );
     CHK_TRUE( s2.raftServer->is_leader() );
     CHK_GT( s2.raftServer->get_term(), s1.raftServer->get_term() );
+    ulong s2_term = s2.raftServer->get_term();
 
     // They add each other at the same time, as in `add_node_race_test`.
-    // S1 refuses S2's join by ID, and S2 refuses S1's join by term.
+    // S2 refuses S1's join by term. S1 joins S2 whether S2's join or S2's
+    // refusal reaches it first.
     s1.raftServer->add_srv( *(s2.getTestMgr()->get_srv_config()) );
     s2.raftServer->add_srv( *(s1.getTestMgr()->get_srv_config()) );
-    CHK_TRUE( s2.fNet->delieverReqTo(s1_addr) );
-    CHK_TRUE( s1.fNet->delieverReqTo(s2_addr) );
-    CHK_TRUE( s2.fNet->handleRespFrom(s1_addr) );
-    CHK_TRUE( s1.fNet->handleRespFrom(s2_addr) );
+    if (s2_join_first) {
+        // S1 yields to S2's join by term. The refusal then arrives on S1's
+        // replaced connection.
+        CHK_TRUE( s1.fNet->delieverReqTo(s2_addr) );
+        CHK_TRUE( s2.fNet->delieverReqTo(s1_addr) );
+        CHK_TRUE( s1.fNet->handleStaleRespFrom(s2_addr) );
+        CHK_TRUE( s2.fNet->handleRespFrom(s1_addr) );
+    } else {
+        CHK_TRUE( s1.fNet->delieverReqTo(s2_addr) );
+        CHK_TRUE( s1.fNet->handleRespFrom(s2_addr) );
+        CHK_TRUE( s2.fNet->delieverReqTo(s1_addr) );
+        CHK_TRUE( s2.fNet->handleRespFrom(s1_addr) );
+    }
 
-    // S1 steps down to S2's term, and nothing has merged yet.
+    // S1 joins S2 in S2's term, with no election and no retry.
     CHK_FALSE( s1.raftServer->is_leader() );
-    CHK_EQ( s2.raftServer->get_term(), s1.raftServer->get_term() );
+    CHK_TRUE( s1.raftServer->is_catching_up() );
+    CHK_EQ( s2.myId, s1.raftServer->get_leader() );
+    CHK_EQ( s2_term, s1.raftServer->get_term() );
+    CHK_EQ( s2_term, s1.getTestMgr()->read_state()->get_term() );
     CHK_NULL( s1.fNet->getServerToJoin(s1.raftServer.get()).get() );
     CHK_TRUE( s2.raftServer->is_leader() );
-    CHK_EQ( 1, s2.raftServer->get_config()->get_servers().size() );
-    CHK_NONNULL( s2.fNet->getServerToJoin(s2.raftServer.get()).get() );
+    CHK_EQ( s2_term, s2.raftServer->get_term() );
+    ptr<peer> joining = s2.fNet->getServerToJoin(s2.raftServer.get());
+    CHK_NONNULL( joining.get() );
+    CHK_EQ( s1.myId, joining->get_id() );
 
-    // S1 is elected above S2's term. Its retried join makes S2, still adding
-    // S1, yield to the lower ID.
-    s1.fTimer->invoke( timer_task_type::election_timer );
-    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
-    CHK_TRUE( s1.raftServer->is_leader() );
-    CHK_GT( s1.raftServer->get_term(), s2.raftServer->get_term() );
-    CHK_Z( make_group( {&s1, &s2} ) );
-
-    CHK_TRUE( s1.raftServer->is_leader() );
-    CHK_FALSE( s2.raftServer->is_leader() );
-    CHK_EQ( s1.myId, s2.raftServer->get_leader() );
-    CHK_EQ( 2, s1.raftServer->get_config()->get_servers().size() );
-    CHK_EQ( s1.raftServer->get_term(), s2.raftServer->get_term() );
+    // S2 commits the two-server configuration in its own term.
+    for (size_t ii = 0; ii < 10; ++ii) {
+        s2.fNet->execReqResp(s1_addr);
+        CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+        if ( 2 == s2.raftServer->get_config()->get_servers().size() &&
+             !s2.fNet->isConfigChanging(s2.raftServer.get()) ) break;
+        s2.fTimer->invoke( timer_task_type::heartbeat_timer );
+    }
+    CHK_NONNULL( s2.raftServer->get_config()->get_server(s1.myId).get() );
+    CHK_EQ( 2, s2.raftServer->get_config()->get_servers().size() );
+    CHK_FALSE( s2.fNet->isConfigChanging(s2.raftServer.get()) );
+    CHK_TRUE( s2.raftServer->is_leader() );
+    CHK_EQ( s2_term, s2.raftServer->get_term() );
+    CHK_FALSE( s1.raftServer->is_leader() );
+    CHK_EQ( s2_term, s1.raftServer->get_term() );
+    CHK_EQ( s2.myId, s1.raftServer->get_leader() );
 
     s1.raftServer->shutdown();
     s2.raftServer->shutdown();
@@ -1528,7 +1547,14 @@ int stale_term_join_mutual_add_test()
     return 0;
 }
 
-int stale_term_join_standalone_server_test()
+int stale_term_join_mutual_add_test()
+{
+    CHK_Z( stale_term_join_mutual_add(true) );
+    CHK_Z( stale_term_join_mutual_add(false) );
+    return 0;
+}
+
+int stale_term_join_higher_term_joiner_test()
 {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -1537,26 +1563,31 @@ int stale_term_join_standalone_server_test()
     RaftPkg s2(f_base, 2, "S2");
     std::vector<RaftPkg*> pkgs = {&s1, &s2};
 
-    // S2 starts alone in its configuration with a higher term than S1's.
+    // S2 has a higher term than S1's and lists another server, as with a
+    // reused data directory, so it is not elected and its log is empty.
     auto init_cb = [&](RaftPkg* pp) {
         if (pp == &s2) {
+            ptr<cluster_config> conf = cs_new<cluster_config>();
+            conf->get_servers().push_back(pp->getTestMgr()->get_srv_config());
+            conf->get_servers().push_back(cs_new<srv_config>(3, "S3"));
+            pp->getTestMgr()->save_config(*conf);
             pp->getTestMgr()->save_state(srv_state(5, -1, true, false, false));
         }
     };
     CHK_Z( launch_servers( pkgs, nullptr, false, cb_default, init_cb ) );
     CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
     CHK_TRUE( s1.raftServer->is_leader() );
-    CHK_TRUE( s2.raftServer->is_leader() );
+    CHK_FALSE( s2.raftServer->is_leader() );
+    CHK_Z( s2.raftServer->get_last_log_idx() );
     CHK_GT( s2.raftServer->get_term(), s1.raftServer->get_term() );
     ulong s2_term = s2.raftServer->get_term();
 
-    // Only S1 adds S2. S2 refuses the join from S1's lower term.
+    // S1 adds S2. S2 refuses the join from S1's lower term.
     s1.raftServer->add_srv( *(s2.getTestMgr()->get_srv_config()) );
     CHK_TRUE( s1.fNet->delieverReqTo(s2.myEndpoint) );
     CHK_EQ( s2_term, s2.raftServer->get_term() );
     CHK_EQ( s2_term, s2.getTestMgr()->read_state()->get_term() );
-    CHK_TRUE( s2.raftServer->is_leader() );
-    CHK_EQ( 1, s2.raftServer->get_config()->get_servers().size() );
+    CHK_EQ( 2, s2.raftServer->get_config()->get_servers().size() );
     CHK_FALSE( s2.raftServer->is_catching_up() );
 
     // The refusal carries S2's term: S1 steps down to it and stops the add.
@@ -1579,9 +1610,52 @@ int stale_term_join_standalone_server_test()
     CHK_EQ( s1.myId, s2.raftServer->get_leader() );
     CHK_EQ( 2, s1.raftServer->get_config()->get_servers().size() );
     CHK_EQ( s1.raftServer->get_term(), s2.raftServer->get_term() );
+    CHK_FALSE( s2.raftServer->is_catching_up() );
+    CHK_EQ( s1.raftServer->get_last_log_idx(), s2.raftServer->get_last_log_idx() );
+    CHK_EQ( s1.raftServer->get_committed_log_idx(),
+            s2.raftServer->get_committed_log_idx() );
 
     s1.raftServer->shutdown();
     s2.raftServer->shutdown();
+    f_base->destroy();
+
+    return 0;
+}
+
+int stale_term_join_refusal_from_other_server_test()
+{
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s3};
+
+    // S3 starts alone in its configuration with a higher term than S1's.
+    auto init_cb = [&](RaftPkg* pp) {
+        if (pp == &s3) {
+            pp->getTestMgr()->save_state(srv_state(5, -1, true, false, false));
+        }
+    };
+    CHK_Z( launch_servers( pkgs, nullptr, false, cb_default, init_cb ) );
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    CHK_TRUE( s1.raftServer->is_leader() );
+    ulong s1_term = s1.raftServer->get_term();
+    CHK_GT( s3.raftServer->get_term(), s1_term );
+
+    // S1 adds server 2 at S3's endpoint. S3 refuses the join with its own
+    // ID and term, which do not make S1 step down.
+    srv_config s2_conf(2, s3.myEndpoint);
+    CHK_TRUE( s1.raftServer->add_srv(s2_conf)->get_accepted() );
+    CHK_TRUE( s1.fNet->delieverReqTo(s3.myEndpoint) );
+    CHK_TRUE( s1.fNet->handleRespFrom(s3.myEndpoint) );
+    CHK_TRUE( s1.raftServer->is_leader() );
+    CHK_EQ( s1_term, s1.raftServer->get_term() );
+    CHK_EQ( s1_term, s1.getTestMgr()->read_state()->get_term() );
+    CHK_TRUE( s3.raftServer->is_leader() );
+
+    s1.raftServer->shutdown();
+    s3.raftServer->shutdown();
     f_base->destroy();
 
     return 0;
@@ -5249,8 +5323,11 @@ int main(int argc, char** argv) {
     ts.doTest( "stale term join mutual add test",
                stale_term_join_mutual_add_test );
 
-    ts.doTest( "stale term join standalone server test",
-               stale_term_join_standalone_server_test );
+    ts.doTest( "stale term join higher term joiner test",
+               stale_term_join_higher_term_joiner_test );
+
+    ts.doTest( "stale term join refusal from other server test",
+               stale_term_join_refusal_from_other_server_test );
 
     ts.doTest( "stale term join while adding test",
                stale_term_join_while_adding_test );
