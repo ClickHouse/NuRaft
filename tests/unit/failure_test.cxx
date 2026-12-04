@@ -1490,6 +1490,115 @@ int leaving_server_early_ack_in_stream_mode_test() {
     return 0;
 }
 
+// S1 removes S3 while S3 lags behind by more entries than `leave_limit_`
+// heartbeats can deliver, one entry per request.
+int leaving_server_catches_up_test(bool no_progress) {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    removed_servers.clear();
+    uint64_t b = 0;
+    CHK_Z( start_group_for_leave_test(pkgs, b) );
+    int32 leave_limit = raft_server::get_raft_limits().leave_limit_;
+
+    raft_params param = s1.raftServer->get_current_params();
+    param.max_append_size_ = 1;
+    s1.raftServer->update_params(param);
+
+    // S1 commits K entries with S2, S3 has none of them.
+    const uint64_t K = 2 * leave_limit;
+    for (uint64_t ii = 0; ii < K; ++ii) {
+        std::string msg_str = "lag" + std::to_string(ii);
+        ptr<buffer> msg = buffer::alloc(msg_str.size() + 1);
+        msg->put(msg_str);
+        s1.raftServer->append_entries( {msg} );
+    }
+    CHK_GT( drain_peer(s1, s2.myEndpoint, 3 * K), -1 );
+    CHK_Z( wait_for_sm_exec({&s1, &s2}, COMMIT_TIMEOUT_SEC) );
+    CHK_EQ( b + K, s1.raftServer->get_committed_log_idx() );
+    CHK_EQ( 1, s1.fNet->getNumPendingReqs(s3.myEndpoint) );
+
+    // S3 accepts its first entry and the leave request, S1 appends the
+    // config that removes S3 and commits it with S2.
+    CHK_TRUE( s1.raftServer->remove_srv(3)->get_accepted() );
+    CHK_TRUE( s1.fNet->execReqResp(s3.myEndpoint) );
+    CHK_TRUE( s1.fNet->execReqResp(s3.myEndpoint) );
+    uint64_t T = b + K + 1;
+    CHK_EQ( T, s1.raftServer->get_last_log_idx() );
+    ptr<peer> p3 = s1.fNet->getSrvToLeave(s1.raftServer.get());
+    CHK_NONNULL( p3.get() );
+    CHK_EQ( 3, p3->get_id() );
+    CHK_GT( drain_peer(s1, s2.myEndpoint, 100), -1 );
+    CHK_Z( wait_for_sm_exec({&s1}, COMMIT_TIMEOUT_SEC) );
+    CHK_EQ( T, s1.raftServer->get_committed_log_idx() );
+
+    if (!no_progress) {
+        // S3 gets one entry per heartbeat interval.
+        bool kept_at_limit = false;
+        for (int32 rr = 1; rr <= (int32)K + leave_limit; ++rr) {
+            s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+            s1.fNet->execReqResp(s3.myEndpoint);
+            drain_peer(s1, s2.myEndpoint, 100);
+            if (rr == leave_limit) {
+                kept_at_limit =
+                    s1.fNet->getSrvToLeave(s1.raftServer.get()) != nullptr &&
+                    s3.raftServer->get_last_log_idx() < T;
+            }
+        }
+        CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+
+        // S3 has applied the config that removes it.
+        std::vector< ptr<srv_config> > s3_configs;
+        s3.raftServer->get_srv_config_all(s3_configs);
+        CHK_EQ( 2, s3_configs.size() );
+        CHK_TRUE( got_removed_from_cluster(s3.myId) );
+        CHK_TRUE( kept_at_limit );
+        CHK_NULL( s1.fNet->getSrvToLeave(s1.raftServer.get()).get() );
+        CHK_NULL( s1.fNet->getPeer(s1.raftServer.get(), 3).get() );
+        for (RaftPkg* pkg: {&s1, &s2}) {
+            std::vector< ptr<srv_config> > configs;
+            pkg->raftServer->get_srv_config_all(configs);
+            TestSuite::setInfo("id = %d", pkg->myId);
+            CHK_EQ(2, configs.size());
+        }
+
+    } else {
+        // S3 accepts its next entry, then acknowledges every request
+        // without asking for more entries.
+        s3.getTestSm()->set_next_batch_size_hint_in_bytes(-1);
+        CHK_TRUE( s1.fNet->execReqResp(s3.myEndpoint) );
+        uint64_t matched = p3->get_matched_idx();
+        for (int32 ii = 0; ii < leave_limit - 1; ++ii) {
+            s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+            CHK_TRUE( s1.fNet->execReqResp(s3.myEndpoint) );
+            drain_peer(s1, s2.myEndpoint, 100);
+        }
+        CHK_EQ( matched, p3->get_matched_idx() );
+        CHK_TRUE( p3 == s1.fNet->getSrvToLeave(s1.raftServer.get()) );
+
+        // No progress for `leave_limit_` heartbeats: S3 is removed.
+        s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+        CHK_NULL( s1.fNet->getSrvToLeave(s1.raftServer.get()).get() );
+        CHK_NULL( s1.fNet->getPeer(s1.raftServer.get(), 3).get() );
+    }
+
+    print_stats(pkgs);
+
+    fail_pending_requests(pkgs);
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
 static int wait_for_join(RaftPkg& s1,
                          RaftPkg& s2,
                          const std::vector<RaftPkg*>& pkgs)
@@ -2461,6 +2570,10 @@ int main(int argc, char** argv) {
 
     ts.doTest( "leaving server early ack in stream mode test",
                leaving_server_early_ack_in_stream_mode_test );
+
+    ts.doTest( "leaving server catches up test",
+               leaving_server_catches_up_test,
+               TestRange<bool>({false, true}) );
 
     ts.doTest( "retry join after rpc error test",
                retry_join_after_rpc_error_test,
