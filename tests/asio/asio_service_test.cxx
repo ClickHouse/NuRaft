@@ -37,7 +37,9 @@ limitations under the License.
     using asio_error_code = asio::error_code;
 #endif
 
+#include <atomic>
 #include <future>
+#include <thread>
 #include <unordered_map>
 
 #include <stdio.h>
@@ -2564,6 +2566,111 @@ int hint_extension_test(bool streaming) {
     return 0;
 }
 
+int config_entry_index_race_test() {
+    reset_log_files();
+
+    std::string s1_addr = "tcp://127.0.0.1:20010";
+    std::string s2_addr = "tcp://127.0.0.1:20020";
+    std::string s3_addr = "tcp://127.0.0.1:20030";
+
+    RaftAsioPkg s1(1, s1_addr);
+    RaftAsioPkg s2(2, s2_addr);
+    RaftAsioPkg s3(3, s3_addr);
+    std::vector<RaftAsioPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers(pkgs, false) );
+    CHK_Z( make_group(pkgs) );
+    for (auto& pp: pkgs) {
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        param.snapshot_distance_ = 0;
+        pp->raftServer->update_params(param);
+    }
+    CHK_TRUE( s1.raftServer->is_leader() );
+
+    // In the default `dual_mutex` mode, client appends take only `cli_lock_`,
+    // so they race with the config entries that `set_user_ctx` appends.
+    // Each `set_user_ctx` waits for a client entry appended after the
+    // previous one.
+    const size_t NUM_APPENDS = 2000;
+    std::atomic<size_t> num_accepted(0);
+    std::atomic<size_t> num_appenders_done(0);
+    std::atomic<size_t> num_ctx_changes(0);
+    std::atomic<size_t> num_ctx_changes_at_first_done(0);
+    std::atomic<bool> ctx_thread_started(false);
+    // `1 +` the largest `num_ctx_changes` seen by an accepted append when it started.
+    std::atomic<size_t> appended_after(0);
+    auto appender = [&]() {
+        while (!ctx_thread_started) std::this_thread::yield();
+        for (size_t ii = 0; ii < NUM_APPENDS; ++ii) {
+            size_t started_after = num_ctx_changes + 1;
+            std::string test_msg = "app" + std::to_string(ii);
+            ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
+            msg->put(test_msg);
+            if (!s1.raftServer->append_entries( {msg} )->get_accepted()) continue;
+            ++num_accepted;
+            size_t cur = appended_after;
+            while ( cur < started_after &&
+                    !appended_after.compare_exchange_weak(cur, started_after) ) {}
+        }
+        if (num_appenders_done++ == 0) {
+            num_ctx_changes_at_first_done = num_ctx_changes.load();
+        }
+    };
+    std::thread t1(appender);
+    std::thread t2(appender);
+    std::thread t3([&]() {
+        ctx_thread_started = true;
+        while (num_appenders_done < 2) {
+            if (appended_after <= num_ctx_changes) {
+                std::this_thread::yield();
+                continue;
+            }
+            s1.raftServer->set_user_ctx("ctx" + std::to_string(num_ctx_changes.load()));
+            ++num_ctx_changes;
+        }
+    });
+    t1.join();
+    t2.join();
+    t3.join();
+    CHK_EQ( 2 * NUM_APPENDS, num_accepted.load() );
+    CHK_GT( num_ctx_changes_at_first_done.load(), 0 );
+
+    // Every config entry is stored at the index it names, links to the config
+    // entry before it, and has a client entry between them.
+    ptr<log_store> ls = s1.getTestMgr()->load_log_store();
+    uint64_t last_conf_idx = 0;
+    size_t num_apps_since_conf = 0;
+    size_t num_ctx_confs = 0;
+    for (uint64_t ii = ls->start_index(); ii < ls->next_slot(); ++ii) {
+        ptr<log_entry> le = ls->entry_at(ii);
+        if (le->get_val_type() != log_val_type::conf) {
+            ++num_apps_since_conf;
+            continue;
+        }
+        ptr<cluster_config> conf = cluster_config::deserialize(le->get_buf());
+        CHK_EQ( ii, conf->get_log_idx() );
+        if (last_conf_idx) {
+            CHK_EQ( last_conf_idx, conf->get_prev_log_idx() );
+        }
+        if (!conf->get_user_ctx().empty()) {
+            ++num_ctx_confs;
+            CHK_GT( num_apps_since_conf, 0 );
+        }
+        last_conf_idx = ii;
+        num_apps_since_conf = 0;
+    }
+    CHK_EQ( num_ctx_changes.load(), num_ctx_confs );
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+    TestSuite::sleep_sec(1, "shutting down");
+
+    SimpleLogger::shutdown();
+    return 0;
+}
+
 }  // namespace asio_service_test;
 using namespace asio_service_test;
 
@@ -2678,6 +2785,9 @@ int main(int argc, char** argv) {
     ts.doTest( "hint extension test",
                hint_extension_test,
                TestRange<bool>( {false, true} ) );
+
+    ts.doTest( "config entry index race test",
+               config_entry_index_race_test );
 
 #ifdef ENABLE_RAFT_STATS
     _msg("raft stats: ENABLED\n");

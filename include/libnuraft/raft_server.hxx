@@ -1311,6 +1311,11 @@ protected:
     bool append_priority_change(const int srv_id, const int new_priority);
 
     ulong store_log_entry(ptr<log_entry>& entry, ulong index = 0);
+    // Stores `conf` at the next slot; its old log index becomes its previous one.
+    // The caller holds `lock_` and is the leader. `cli_lock_` is held across the
+    // append and the flush, and a stored index that differs from the one in
+    // `conf` exits with `N24_config_log_idx_mismatch`.
+    ulong store_config_entry(ptr<cluster_config>& conf);
     bool should_reject_client_request_by_uncommitted_log_entries(const std::vector<ptr<log_entry>>& entries,
                                                                  uint64_t configured_max_entries,
                                                                  uint64_t& current_entries,

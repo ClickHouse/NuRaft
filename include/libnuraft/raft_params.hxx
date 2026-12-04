@@ -54,6 +54,12 @@ struct raft_params {
         /**
          * `append_entries()` and background worker threads will
          * use separate mutexes.
+         *
+         * On the leader, `append_entries()` holds its mutex from the
+         * `PreAppendLogLeader` callback to the `AppendLogs` callback, across
+         * the log store append and `pre_commit`. Those calls must not call a
+         * function that takes the mutex of the background threads, such as a
+         * config change, or they may deadlock.
          */
         dual_mutex = 0x1,
 

@@ -3477,6 +3477,58 @@ int priority_broadcast_with_live_leader_test() {
     return 0;
 }
 
+int priority_change_after_stepping_down_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    for (auto& pp: pkgs) {
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        param.auto_forwarding_ = true;
+        pp->raftServer->update_params(param);
+    }
+
+    // A vote request of a higher term makes S1 a follower, and its leader
+    // ID still names itself until it hears from a new leader.
+    ptr<req_msg> vote_req = cs_new<req_msg>( s1.raftServer->get_term() + 1,
+                                             msg_type::request_vote_request,
+                                             s2.myId,
+                                             s1.myId,
+                                             s2.raftServer->get_last_log_term(),
+                                             s2.raftServer->get_last_log_idx(),
+                                             s2.raftServer->get_committed_log_idx() );
+    rpc_handler ignore_vote_response =
+        [](ptr<resp_msg>&, ptr<rpc_exception>&) { return 0; };
+    s2.fNet->findClient(s1.myEndpoint)->send(vote_req, ignore_vote_response);
+    CHK_TRUE( s2.fNet->delieverReqTo(s1.myEndpoint) );
+    CHK_FALSE( s1.raftServer->is_leader() );
+
+    // Its priority changes are not appended.
+    uint64_t last_idx = s1.raftServer->get_last_log_idx();
+    CHK_FALSE( s1.raftServer->set_priority_v2(3, 10) );
+    CHK_NEQ( raft_server::PrioritySetResult::SET,
+             s1.raftServer->set_priority(3, 10) );
+    CHK_EQ( last_idx, s1.raftServer->get_last_log_idx() );
+
+    print_stats(pkgs);
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
 int priority_change_for_unknown_server_test() {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -5349,6 +5401,9 @@ int main(int argc, char** argv) {
 
     ts.doTest( "priority change for unknown server test",
                priority_change_for_unknown_server_test );
+
+    ts.doTest( "priority change after stepping down test",
+               priority_change_after_stepping_down_test );
 
     ts.doTest( "custom user context test",
                custom_user_context_test );

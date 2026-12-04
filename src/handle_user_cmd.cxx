@@ -127,7 +127,6 @@ ptr< cmd_result< ptr<buffer> > > raft_server::flip_learner_flag(int32 srv_id, bo
     }
 
     ptr<cluster_config> new_conf = clone_latest_config();
-    new_conf->set_log_idx(log_store_->next_slot());
 
     bool found = false;
     for (auto& ss: new_conf->get_servers()) {
@@ -154,12 +153,7 @@ ptr< cmd_result< ptr<buffer> > > raft_server::flip_learner_flag(int32 srv_id, bo
         return ret;
     }
     p_in("copy new conf buf");
-    ptr<buffer> new_conf_buf(new_conf->serialize());
-    ptr<log_entry> entry(cs_new<log_entry>(state_->get_term(),
-                                           new_conf_buf,
-                                           log_val_type::conf,
-                                           timer_helper::get_timeofday_us()));
-    store_log_entry(entry);
+    store_config_entry(new_conf);
     config_changing_ = true;
     uncommitted_config_ = new_conf;
     p_in("request append entries");

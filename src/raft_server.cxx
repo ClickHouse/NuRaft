@@ -1330,15 +1330,7 @@ void raft_server::become_leader() {
         // WARNING: WE SHOULD NOT CHANGE THE ORIGINAL CONTENTS DIRECTLY!
         ptr<cluster_config> last_config_cloned =
             cluster_config::deserialize( *last_config->serialize() );
-        last_config_cloned->set_log_idx(log_store_->next_slot());
-        ptr<buffer> conf_buf = last_config_cloned->serialize();
-        ptr<log_entry> entry
-            ( cs_new<log_entry>
-              ( state_->get_term(),
-                conf_buf,
-                log_val_type::conf,
-                timer_helper::get_timeofday_us() ) );
-        index_at_becoming_leader_ = store_log_entry(entry);
+        index_at_becoming_leader_ = store_config_entry(last_config_cloned);
         p_in("[BECOME LEADER] appended new config at %" PRIu64,
              index_at_becoming_leader_.load());
         config_changing_ = true;
@@ -2176,18 +2168,10 @@ void raft_server::set_user_ctx(const std::string& ctx) {
     }
 
     ptr<cluster_config> cloned_config = clone_latest_config();
-
-    // Create a log for new configuration, it should be replicated.
-    cloned_config->set_log_idx(log_store_->next_slot());
     cloned_config->set_user_ctx(ctx);
 
-    ptr<buffer> new_conf_buf = cloned_config->serialize();
-    ptr<log_entry> entry = cs_new<log_entry>
-                           ( state_->get_term(),
-                             new_conf_buf,
-                             log_val_type::conf,
-                             timer_helper::get_timeofday_us() );
-    store_log_entry(entry);
+    // Create a log for new configuration, it should be replicated.
+    store_config_entry(cloned_config);
 
     // A user context change does not set `config_changing_`.
     uncommitted_config_ = cloned_config;
@@ -2251,9 +2235,6 @@ bool raft_server::update_srv_config(const srv_config& new_config) {
 
     ptr<cluster_config> cloned_config = clone_latest_config();
 
-    // Create a log for new configuration, it should be replicated.
-    cloned_config->set_log_idx(log_store_->next_slot());
-
     // If server ID does not exist, do nothing.
     ptr<srv_config> prev_srv_config = cloned_config->get_server(new_config.get_id());
 
@@ -2290,13 +2271,8 @@ bool raft_server::update_srv_config(const srv_config& new_config) {
         }
     }
 
-    ptr<buffer> new_conf_buf = cloned_config->serialize();
-    ptr<log_entry> entry = cs_new<log_entry>
-                           ( state_->get_term(),
-                             new_conf_buf,
-                             log_val_type::conf,
-                             timer_helper::get_timeofday_us() );
-    store_log_entry(entry);
+    // Create a log for new configuration, it should be replicated.
+    store_config_entry(cloned_config);
     config_changing_ = true;
     uncommitted_config_ = cloned_config;
     request_append_entries();
@@ -2417,6 +2393,28 @@ ulong raft_server::store_log_entry(ptr<log_entry>& entry, ulong index) {
     }
 
     return log_index;
+}
+
+ulong raft_server::store_config_entry(ptr<cluster_config>& conf) {
+    assert(role_ == srv_role::leader);
+    // A client append must not take the slot between `next_slot()` and the append.
+    recur_lock(cli_lock_);
+    conf->set_log_idx(log_store_->next_slot());
+    ptr<buffer> conf_buf = conf->serialize();
+    ptr<log_entry> entry( cs_new<log_entry>( state_->get_term(),
+                                             conf_buf,
+                                             log_val_type::conf,
+                                             timer_helper::get_timeofday_us() ) );
+    ulong log_idx = store_log_entry(entry);
+    if (log_idx != conf->get_log_idx()) {
+        // LCOV_EXCL_START
+        p_ft( "config with log idx %" PRIu64 " is stored at log idx %" PRIu64,
+              conf->get_log_idx(), log_idx );
+        ctx_->state_mgr_->system_exit(raft_err::N24_config_log_idx_mismatch);
+        _sys_exit(-1);
+        // LCOV_EXCL_STOP
+    }
+    return log_idx;
 }
 
 CbReturnCode raft_server::invoke_callback( cb_func::Type type,
