@@ -881,6 +881,7 @@ int priority_change_forwarded_for_unknown_server_test() {
         RaftAsioPkg* pp = entry;
         raft_params param = pp->raftServer->get_current_params();
         param.auto_forwarding_ = true;
+        param.auto_forwarding_req_timeout_ = 5000;
         pp->raftServer->update_params(param);
     }
 
@@ -891,7 +892,8 @@ int priority_change_forwarded_for_unknown_server_test() {
         TestSuite::sleep_ms(RaftAsioPkg::HEARTBEAT_MS, "wait for replication");
         replicated = true;
         for (auto& entry: pkgs) {
-            if (entry->raftServer->get_srv_config(3)->get_priority() != 42) {
+            ptr<srv_config> s3_conf = entry->raftServer->get_srv_config(3);
+            if (!s3_conf || s3_conf->get_priority() != 42) {
                 replicated = false;
             }
         }
