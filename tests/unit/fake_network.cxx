@@ -370,6 +370,12 @@ ptr<req_msg> FakeNetwork::getFirstPendingReq(const std::string& endpoint) {
     return conn->pendingReqs.begin()->req;
 }
 
+ptr<resp_msg> FakeNetwork::getFirstPendingResp(const std::string& endpoint) {
+    ptr<FakeClient> conn = findClient(endpoint);
+    if (!conn || conn->pendingResps.empty()) return nullptr;
+    return conn->pendingResps.begin()->resp;
+}
+
 void FakeNetwork::stop() {
     handler = nullptr;
 }
@@ -394,6 +400,7 @@ FakeClient::FakeClient(FakeNetwork* mother,
     : myId(fake_client_id_counter.fetch_add(1))
     , motherNet(mother)
     , dstNet(dst)
+    , abandoned(false)
 {}
 
 FakeClient::~FakeClient() {}
@@ -425,7 +432,7 @@ uint64_t FakeClient::get_id() const {
 }
 
 bool FakeClient::is_abandoned() const {
-    return false;
+    return abandoned;
 }
 
 
@@ -438,11 +445,18 @@ FakeTimer::FakeTimer(const std::string& endpoint,
     {}
 
 void FakeTimer::schedule(ptr<delayed_task>& task, int32 milliseconds) {
-    std::lock_guard<std::mutex> l(tasksLock);
-    _log_info( myLog, " --- schedule timer for %s %d %p ---",
-               myEndpoint.c_str(), task->get_type(), task.get() );
-    task->reset();
-    tasks.push_back(task);
+    {   std::lock_guard<std::mutex> l(tasksLock);
+        _log_info( myLog, " --- schedule timer for %s %d %p ---",
+                   myEndpoint.c_str(), task->get_type(), task.get() );
+        task->reset();
+        lastScheduleDelay = milliseconds;
+        if (task->get_type() != invokeOnScheduleType) {
+            tasks.push_back(task);
+            return;
+        }
+        invokeOnScheduleType = -1;
+    }
+    task->execute();
 }
 
 void FakeTimer::cancel(ptr<delayed_task>& task) {
