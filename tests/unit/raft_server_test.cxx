@@ -1895,6 +1895,118 @@ int removed_peer_response_during_rejoin_test()
     return 0;
 }
 
+int late_vote_resp_after_stop_test()
+{
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    const uint64_t term = s2.raftServer->get_term();
+
+    // From here S1 is unreachable. S3 times out and its pre-vote is lost,
+    // so S3 grants pre-votes.
+    s3.fTimer->invoke( timer_task_type::election_timer );
+    s3.fNet->makeReqFailAll(s1_addr);
+    s3.fNet->makeReqFailAll(s2_addr);
+
+    // S2 times out and wins its pre-vote with S3.
+    s2.fTimer->invoke( timer_task_type::election_timer );
+    s2.fNet->makeReqFailAll(s1_addr);
+    CHK_TRUE( s2.fNet->delieverReqTo(s3_addr) );
+    CHK_TRUE( s2.fNet->handleRespFrom(s3_addr) );
+    CHK_EQ( term + 1, s2.raftServer->get_term() );
+
+    // S3 grants the vote, the answer is still in flight.
+    s2.fNet->makeReqFailAll(s1_addr);
+    CHK_TRUE( s2.fNet->delieverReqTo(s3_addr) );
+    CHK_EQ( term + 1, s3.raftServer->get_term() );
+    CHK_FALSE( s2.raftServer->is_leader() );
+    const uint64_t last_idx = s2.raftServer->get_last_log_idx();
+
+    // The answer arrives after S2 started to shut down: it must not make S2
+    // the leader.
+    s2.raftServer->stop_server();
+    CHK_TRUE( s2.fNet->handleRespFrom(s3_addr) );
+    CHK_FALSE( s2.raftServer->is_leader() );
+    CHK_EQ( last_idx, s2.raftServer->get_last_log_idx() );
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+    f_base->destroy();
+
+    return 0;
+}
+
+int late_leave_event_after_stop_test(bool by_heartbeat)
+{
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    // The leave request to S3 is queued.
+    s1.raftServer->remove_srv(s3.myId);
+    const uint64_t last_idx = s1.raftServer->get_last_log_idx();
+    const int32 leave_limit = raft_server::get_raft_limits().leave_limit_;
+
+    if (by_heartbeat) {
+        // S3 never answers. Every heartbeat counts towards the leave limit,
+        // the next one would force the removal.
+        for (int32 ii = 0; ii < leave_limit - 1; ++ii) {
+            s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+            CHK_TRUE( s1.fNet->execReqResp(s2_addr) );
+        }
+        ptr<peer> p3 = s1.fNet->getPeer(s1.raftServer.get(), 3);
+        CHK_NONNULL( p3.get() );
+        CHK_EQ( leave_limit - 1, p3->get_hb_cnt_since_leave() );
+    } else {
+        // S3 accepts to leave, the answer is still in flight.
+        CHK_TRUE( s1.fNet->delieverReqTo(s3_addr) );
+    }
+    CHK_EQ( last_idx, s1.raftServer->get_last_log_idx() );
+    CHK_NULL( s1.fNet->getSrvToLeave(s1.raftServer.get()).get() );
+
+    // The event arrives after S1 started to shut down: it must not remove S3.
+    s1.raftServer->stop_server();
+    if (by_heartbeat) {
+        s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    } else {
+        CHK_TRUE( s1.fNet->handleRespFrom(s3_addr) );
+    }
+    CHK_EQ( last_idx, s1.raftServer->get_last_log_idx() );
+    CHK_NULL( s1.fNet->getSrvToLeave(s1.raftServer.get()).get() );
+    CHK_NONNULL( s1.fNet->getPeer(s1.raftServer.get(), 3).get() );
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+    f_base->destroy();
+
+    return 0;
+}
+
 int stale_joiner_response_after_role_change_test()
 {
     reset_log_files();
@@ -4871,6 +4983,13 @@ int main(int argc, char** argv) {
 
     ts.doTest( "removed peer response during rejoin test",
                removed_peer_response_during_rejoin_test );
+
+    ts.doTest( "late vote answer after stop test",
+               late_vote_resp_after_stop_test );
+
+    ts.doTest( "late leave event after stop test",
+               late_leave_event_after_stop_test,
+               TestRange<bool>({false, true}) );
 
     ts.doTest( "stale joiner response after role change test",
                stale_joiner_response_after_role_change_test );

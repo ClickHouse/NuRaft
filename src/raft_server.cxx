@@ -525,12 +525,6 @@ void raft_server::shutdown() {
 
     p_in("sent stop signal to the commit thread.");
 
-    // Cancel all scheduler tasks.
-    // TODO: how do we guarantee all tasks are done?
-    cancel_schedulers();
-
-    p_in("cancelled all schedulers.");
-
     // Wait until background commit thread terminates.
     while (!commit_bg_stopped_) {
         {   std::unique_lock<std::mutex> commit_lock(commit_cv_lock_);
@@ -539,7 +533,27 @@ void raft_server::shutdown() {
         std::this_thread::yield();
     }
 
+    // A global worker commits under `commit_lock_`, and a later commit
+    // sees `stopping_` before its first entry.
+    {   std::lock_guard<std::mutex> l(commit_lock_);
+    }
+
     p_in("commit thread stopped.");
+
+    // Cancel all scheduler tasks and the server to join/leave. Nothing adds a
+    // peer after this: no commit runs, and the RPC and timer handlers check
+    // `stopping_`.
+    {   recur_lock(lock_);
+        cancel_schedulers();
+        if (srv_to_join_) {
+            reset_srv_to_join();
+        }
+        if (srv_to_leave_) {
+            reset_srv_to_leave();
+        }
+    }
+
+    p_in("cancelled all schedulers.");
 
     drop_all_pending_commit_elems();
 
@@ -558,14 +572,6 @@ void raft_server::shutdown() {
     }
 
     p_in("reset all pointers.");
-
-    // Server to join/leave.
-    if (srv_to_join_) {
-        reset_srv_to_join();
-    }
-    if (srv_to_leave_) {
-        reset_srv_to_leave();
-    }
 
     // Wait for BG commit thread.
     if (bg_commit_thread_.joinable()) {
@@ -966,6 +972,10 @@ bool raft_server::is_stale_rpc_result(ptr<resp_msg>& resp,
 
 void raft_server::handle_peer_resp(ptr<resp_msg>& resp, ptr<rpc_exception>& err) {
     recur_lock(lock_);
+    if (stopping_) {
+        p_in("server is shutting down, ignore the RPC result");
+        return;
+    }
 
     ptr<peer> source_peer;
     if (resp) {
@@ -1935,6 +1945,10 @@ ptr<resp_msg> raft_server::handle_ext_msg(req_msg& req, std::unique_lock<std::re
 
 void raft_server::handle_ext_resp(ptr<resp_msg>& resp, ptr<rpc_exception>& err) {
     recur_lock(lock_);
+    if (stopping_) {
+        p_in("server is shutting down, ignore the extended RPC result");
+        return;
+    }
 
     ptr<peer> source_peer;
     if (resp) {

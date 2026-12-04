@@ -65,6 +65,12 @@ void raft_server::check_srv_to_leave_timeout() {
 void raft_server::handle_hb_timeout(int32 srv_id) {
     recur_lock(lock_);
 
+    // Server is being shut down.
+    if (stopping_) {
+        p_wn("Triggered HB timer but server is shutting down");
+        return;
+    }
+
     check_srv_to_leave_timeout();
 
     if (write_paused_ && reelection_timer_.timeout()) {
@@ -139,7 +145,7 @@ void raft_server::handle_hb_timeout(int32 srv_id) {
     CbReturnCode rc = ctx_->cb_func_.call(cb_func::HeartBeat, &param);
     (void)rc;
 
-    // Server is being shut down.
+    // The callback may have shut the server down.
     if (stopping_) {
         p_wn("Triggered HB timer but server is shutting down");
         return;

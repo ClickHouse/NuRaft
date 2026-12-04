@@ -1002,6 +1002,93 @@ int snapshot_user_ctx_not_created_after_shutdown_test(
     return 0;
 }
 
+int snapshot_not_started_by_resp_during_shutdown_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    std::atomic<bool> armed(false);
+    std::atomic<bool> stopped(false);
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    auto cb = [&](cb_func::Type t, cb_func::Param* p) -> cb_func::ReturnCode {
+        if ( t == cb_func::Type::ReceivedAppendEntriesResp &&
+             p && p->myId == 1 && armed.exchange(false) ) {
+            s1.raftServer->stop_server();
+            stopped = true;
+        }
+        return cb_default(t, p);
+    };
+
+    CHK_Z( launch_servers( pkgs, nullptr, false, cb ) );
+    CHK_Z( make_group( pkgs ) );
+
+    for (auto& entry: pkgs) {
+        RaftPkg* pp = entry;
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        pp->raftServer->update_params(param);
+    }
+
+    auto append_msg = [&](size_t idx) {
+        std::string test_msg = "test" + std::to_string(idx);
+        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
+        msg->put(test_msg);
+        return s1.raftServer->append_entries( {msg} )->get_accepted();
+    };
+
+    // S1 commits the entries with S3 while its first request to S2 is in
+    // flight. S1 compacts its log (snapshot distance 5, no reserved log
+    // items), so S2 needs a snapshot.
+    const size_t NUM = 10;
+    for (size_t ii = 0; ii < NUM; ++ii) {
+        CHK_TRUE( append_msg(ii) );
+        s1.fNet->execReqResp(s3_addr);
+    }
+    while (s1.fNet->getNumPendingReqs(s3_addr)) {
+        s1.fNet->execReqResp(s3_addr);
+    }
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+
+    // One more entry: S3 accepts it and the answer is still in flight.
+    // The request to S2 fails.
+    CHK_TRUE( append_msg(NUM) );
+    CHK_TRUE( s1.fNet->delieverReqTo(s3_addr) );
+    s1.fNet->makeReqFailAll(s2_addr);
+
+    ptr<peer> p2 = s1.fNet->getPeer(s1.raftServer.get(), 2);
+    CHK_NONNULL( p2.get() );
+    const uint64_t s2_last_idx = p2->get_next_log_idx() - 1;
+    CHK_GT( s1.sMgr->load_log_store()->start_index(), s2_last_idx );
+    CHK_GT( s1.raftServer->get_last_snapshot_idx(), s2_last_idx );
+
+    // S1 stops while it handles that answer: the commit sends the next
+    // request to S2, which must not start a snapshot transfer.
+    armed = true;
+    CHK_TRUE( s1.fNet->handleRespFrom(s3_addr) );
+
+    CHK_TRUE( stopped );
+    CHK_Z( s1.getTestSm()->getNumOpenedUserCtxs() );
+    CHK_FALSE( s1.fNet->hasPeerSnapshotSyncCtx(s1.raftServer.get(), 2) );
+
+    print_stats(pkgs);
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
 int snapshot_leader_switch_test() {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -4218,6 +4305,9 @@ int main(int argc, char* argv[]) {
     ts.doTest( "snapshot user ctx not created after shutdown test",
                snapshot_user_ctx_not_created_after_shutdown_test,
                TestRange<bool>({false, true}) );
+
+    ts.doTest( "snapshot not started by a response handled during shutdown test",
+               snapshot_not_started_by_resp_during_shutdown_test );
 
     ts.doTest( "snapshot leader switch test",
                snapshot_leader_switch_test );
