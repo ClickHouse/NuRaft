@@ -444,6 +444,13 @@ public:
         age_join_progress(srv, ms);
     }
 
+    void ageServerToJoinResponse(raft_server* srv, int64_t ms) {
+        ptr<peer> joiner = get_srv_to_join(srv);
+        if (joiner) {
+            age_peer_response(joiner, ms);
+        }
+    }
+
     void handleExtendedResp(raft_server* srv, ptr<resp_msg> resp) {
         ptr<rpc_exception> err;
         handle_ext_resp(srv, resp, err);

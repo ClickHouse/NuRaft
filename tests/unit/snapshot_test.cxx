@@ -315,6 +315,77 @@ int stalled_join_ends_test() {
     CHK_EQ( 3, s1_join_failed_count.load() );
     CHK_NULL( s1.fNet->getServerToJoin(s1.raftServer.get()).get() );
 
+    // A failed read clears the transfer, but until it is retried the join
+    // keeps the snapshot sync timeout, here longer than the response one.
+    raft_params s1_param = s1.raftServer->get_current_params();
+    const int64_t response_ms =
+        (int64_t)raft_server::get_raft_limits().response_limit_ *
+        s1_param.heart_beat_interval_;
+    s1_param.snapshot_sync_ctx_timeout_ = (int32)(4 * response_ms);
+    s1.raftServer->update_params(s1_param);
+    s1.getTestSm()->setSnpReadFailure(0);
+    auto start_and_fail_read = [&](int64_t stalled_ms) {
+        CHK_TRUE( s1.raftServer->add_srv(*s5.getTestMgr()->get_srv_config())
+                      ->get_accepted() );
+        for (size_t ii = 0; ii < 4; ++ii) {
+            s1.fNet->execReqResp(s5_addr);
+        }
+        s1.getTestSm()->setSnpReadFailure(1);
+        s1.fNet->execReqResp(s5_addr);
+        s1.fNet->ageServerToJoinProgress(s1.raftServer.get(), stalled_ms);
+        return 0;
+    };
+
+    // Past the snapshot sync timeout, the retry ends the join.
+    CHK_Z( start_and_fail_read(5 * response_ms) );
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    CHK_EQ( 4, s1_join_failed_count.load() );
+    CHK_NULL( s1.fNet->getServerToJoin(s1.raftServer.get()).get() );
+
+    // The next join, not transferring a snapshot yet, has the response one.
+    CHK_TRUE( s1.raftServer->add_srv(*s5.getTestMgr()->get_srv_config())
+                  ->get_accepted() );
+    s1.fNet->ageServerToJoinProgress(s1.raftServer.get(), 2 * response_ms);
+    CHK_EQ( cmd_result_code::OK,
+            s1.raftServer->flip_learner_flag(2, true)->get_result_code() );
+    CHK_EQ( 5, s1_join_failed_count.load() );
+    for (size_t ii = 0; ii < 5; ++ii) {
+        s1.fNet->execReqResp();
+    }
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+
+    // So does a join whose failed send is not retried after the response
+    // timeout.
+    CHK_TRUE( s1.raftServer->add_srv(*s5.getTestMgr()->get_srv_config())
+                  ->get_accepted() );
+    for (size_t ii = 0; ii < 4; ++ii) {
+        s1.fNet->execReqResp(s5_addr);
+    }
+    CHK_TRUE( s1.fNet->makeReqFail(s5_addr) );
+    s1.fNet->ageServerToJoinResponse(s1.raftServer.get(), 2 * response_ms);
+    s1.fNet->ageServerToJoinProgress(s1.raftServer.get(), 2 * response_ms);
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    CHK_EQ( cmd_result_code::OK,
+            s1.raftServer->flip_learner_flag(2, false)->get_result_code() );
+    CHK_EQ( 6, s1_join_failed_count.load() );
+    for (size_t ii = 0; ii < 5; ++ii) {
+        s1.fNet->execReqResp();
+    }
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+
+    // Within the snapshot sync timeout, the join survives the failed read.
+    CHK_Z( start_and_fail_read(2 * response_ms) );
+    CHK_EQ( cmd_result_code::SERVER_IS_JOINING,
+            s1.raftServer->flip_learner_flag(2, true)->get_result_code() );
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    CHK_NONNULL( s1.fNet->getServerToJoin(s1.raftServer.get()).get() );
+    for (size_t ii = 0; ii < 100 && !s1.raftServer->get_config()->get_server(5); ++ii) {
+        if (ii % 10 == 9) s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+        s1.fNet->execReqResp();
+    }
+    CHK_NONNULL( s1.raftServer->get_config()->get_server(5).get() );
+    CHK_EQ( 6, s1_join_failed_count.load() );
+
     print_stats(pkgs);
 
     s1.raftServer->shutdown();

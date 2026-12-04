@@ -98,6 +98,7 @@ ptr<resp_msg> raft_server::handle_add_srv_req(req_msg& req) {
     srv_to_join_snp_offset_ = 0;
     srv_to_join_snp_objs_ = 0;
     srv_to_join_snp_objs_max_ = 0;
+    srv_to_join_snp_retry_required_ = false;
     srv_to_join_progress_timer_.reset();
     invite_srv_to_join_cluster();
     resp->accept(log_store_->next_slot());
@@ -176,11 +177,13 @@ bool raft_server::is_join_stalled() {
     ulong stalled_ms = srv_to_join_progress_timer_.get_us() / 1000;
 
     // NOTE:
-    //   If snapshot transmission was in progress, we will follow the
+    //   If snapshot transmission was in progress, also while a failed
+    //   snapshot read or send waits for its retry, we will follow the
     //   snapshot timeout. Otherwise, we will follow the response timeout.
     ulong sync_timeout = (ulong)raft_limits_.response_limit_ *
                          ctx_->get_params()->heart_beat_interval_;
-    if (srv_to_join_->get_snapshot_sync_ctx()) {
+    if ( srv_to_join_->get_snapshot_sync_ctx() ||
+         srv_to_join_snp_retry_required_ ) {
         sync_timeout = (ulong)get_snapshot_sync_ctx_timeout();
     }
 

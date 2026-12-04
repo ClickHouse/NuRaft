@@ -186,6 +186,9 @@ protected:
 
     /// Moves the last advance of the join `ms` milliseconds into the past (for testing).
     static void age_join_progress(raft_server* srv, int64_t ms);
+
+    /// Moves a peer's last response `ms` milliseconds into the past (for testing).
+    static void age_peer_response(ptr<peer>& pp, int64_t ms);
 };
 
 }
