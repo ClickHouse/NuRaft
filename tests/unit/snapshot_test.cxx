@@ -2857,6 +2857,193 @@ int snapshot_install_past_log_end_clears_config_change_test() {
     return 0;
 }
 
+int deny_snapshot_from_invalid_leader_test(bool rejoin) {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    size_t num_rejections = 0;
+    auto callback = [&](cb_func::Type type, cb_func::Param* param) {
+        if ( type == cb_func::Type::RejectedCommittedLogRollback &&
+             param->myId == 2 ) {
+            num_rejections++;
+        }
+        return cb_default(type, param);
+    };
+
+    raft_params custom_params;
+    custom_params.election_timeout_lower_bound_ = 0;
+    custom_params.election_timeout_upper_bound_ = 1000;
+    custom_params.heart_beat_interval_ = 500;
+    custom_params.snapshot_distance_ = 100;
+    CHK_Z( launch_servers( pkgs, &custom_params, false, callback ) );
+    CHK_Z( make_group( pkgs ) );
+
+    // Only S2's election timeouts are subject to the elapsed time check.
+    const int S2_ELECTION_TIMEOUT_LOWER_MS = 200;
+    const int SLEEP_PAST_TIMEOUT_MS = 250;
+    for (auto& entry: pkgs) {
+        RaftPkg* pp = entry;
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        if (pp->raftServer->get_id() == 2) {
+            param.election_timeout_lower_bound_ = S2_ELECTION_TIMEOUT_LOWER_MS;
+            param.election_timeout_upper_bound_ = S2_ELECTION_TIMEOUT_LOWER_MS * 2;
+        }
+        if (pp->raftServer->get_id() == 3) {
+            param.reserved_log_items_ = 0;
+        }
+        pp->raftServer->update_params(param);
+    }
+
+    // S1 commits logs with S2 only, S3 keeps the group's config logs.
+    uint64_t s3_last_idx = s3.raftServer->get_last_log_idx();
+    for (size_t ii = 0; ii < 5; ++ii) {
+        ptr<raft_result> ret = s1.raftServer->append_entries
+            ( { make_test_msg("test" + std::to_string(ii)) } );
+        CHK_TRUE( ret->get_accepted() );
+    }
+    uint64_t s1_last_idx = s1.raftServer->get_last_log_idx();
+    for (size_t ii = 0;
+         ii < 10 && s2.raftServer->get_committed_log_idx() < s1_last_idx;
+         ++ii) {
+        s1.fNet->execReqResp( s2_addr );
+        CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    }
+    s1.fNet->makeReqFailAll( s3_addr );
+    uint64_t s2_commit_idx = s2.raftServer->get_committed_log_idx();
+    CHK_EQ( s3_last_idx + 5, s2_commit_idx );
+    CHK_EQ( s3_last_idx, s3.raftServer->get_last_log_idx() );
+
+    // S1 goes away, and S3 wins a new term alone, as in a force recovery.
+    s1.fNet->goesOffline();
+    {
+        raft_params param = s3.raftServer->get_current_params();
+        param.custom_commit_quorum_size_ = 1;
+        param.custom_election_quorum_size_ = 1;
+        s3.raftServer->update_params(param);
+    }
+    s3.fTimer->invoke( timer_task_type::election_timer );
+    CHK_TRUE( s3.raftServer->is_leader() );
+
+    // S3's first append would roll back S2's committed logs: S2 refuses it.
+    s3.fTimer->invoke( timer_task_type::heartbeat_timer );
+    s3.fNet->makeReqFailAll( s1_addr );
+    s3.fNet->execReqResp( s2_addr );
+    CHK_EQ( 1, num_rejections );
+    CHK_EQ( s2_commit_idx, s2.raftServer->get_committed_log_idx() );
+
+    // S2 does not take S3 as a live leader: it grants a pre-vote of S1.
+    ptr<req_msg> prevote_req = cs_new<req_msg>( s2.raftServer->get_term(),
+                                                msg_type::pre_vote_request,
+                                                1,
+                                                2,
+                                                s1.raftServer->get_last_log_term(),
+                                                s1_last_idx,
+                                                s2_commit_idx );
+    CHK_TRUE( s2.fNet->gotMsg( prevote_req )->get_accepted() );
+
+    // S3 commits logs alone and compacts its log past what S2 needs, so its
+    // next request to S2 is a snapshot above S2's commit index.
+    for (size_t ii = 0; ii < 10; ++ii) {
+        ptr<raft_result> ret = s3.raftServer->append_entries
+            ( { make_test_msg("invalid" + std::to_string(ii)) } );
+        CHK_TRUE( ret->get_accepted() );
+    }
+    CHK_Z( wait_for_sm_exec({&s3}, COMMIT_TIMEOUT_SEC) );
+    // S2 denies the empty append that S3 sent for the first of them.
+    s3.fNet->execReqResp( s2_addr );
+    CHK_Z( s3.fNet->getNumPendingReqs(s2_addr) );
+    uint64_t snp_idx = s3.raftServer->create_snapshot();
+    CHK_GT( snp_idx, s2_commit_idx );
+    CHK_EQ( snp_idx + 1, s3.getTestMgr()->get_inmem_log_store()->start_index() );
+
+    if (rejoin) {
+        // S3 removes S2 alone. S2 denies the appends of the new config, so S3
+        // force removes it after `leave_limit_` heartbeats.
+        CHK_TRUE( s3.raftServer->remove_srv(2)->get_accepted() );
+        for (size_t ii = 0; ii < 10 && s3.fNet->getNumPendingReqs(s2_addr); ++ii) {
+            s3.fNet->execReqResp( s2_addr );
+        }
+        s3.fNet->makeReqFailAll( s1_addr );
+        CHK_Z( wait_for_sm_exec({&s3}, COMMIT_TIMEOUT_SEC) );
+        CHK_NULL( s3.raftServer->get_srv_config(2).get() );
+        for (size_t ii = 0; ii < 10 && s3.raftServer->get_peer_info(2).id_ == 2; ++ii) {
+            s3.fTimer->invoke( timer_task_type::heartbeat_timer );
+            s3.fNet->makeReqFailAll( s1_addr );
+            s3.fNet->execReqResp( s2_addr );
+        }
+        CHK_EQ( -1, s3.raftServer->get_peer_info(2).id_ );
+
+        // S3 adds S2 back: S2 refuses the join of the rejected term.
+        CHK_TRUE( s3.raftServer->add_srv( *(s2.getTestMgr()->get_srv_config()) )
+                      ->get_accepted() );
+        CHK_EQ( msg_type::join_cluster_request,
+                s3.fNet->getFirstPendingReq(s2_addr)->get_type() );
+        s3.fNet->execReqResp( s2_addr );
+        CHK_FALSE( s2.raftServer->is_catching_up() );
+        CHK_NONNULL( s2.raftServer->get_config()->get_server(2).get() );
+        CHK_OK( s2.getTestSm()->isSame( *s1.getTestSm() ) );
+        CHK_EQ( s2_commit_idx, s2.raftServer->get_committed_log_idx() );
+        CHK_Z( s3.fNet->getNumPendingReqs(s2_addr) );
+    } else {
+        s3.fTimer->invoke( timer_task_type::heartbeat_timer );
+        s3.fNet->makeReqFailAll( s1_addr );
+
+        // S2 has not heard from a valid leader for longer than its election timeout.
+        TestSuite::sleep_ms(SLEEP_PAST_TIMEOUT_MS);
+
+        CHK_GT( s3.fNet->getNumPendingReqs(s2_addr), 0 );
+        CHK_EQ( msg_type::install_snapshot_request,
+                s3.fNet->getFirstPendingReq(s2_addr)->get_type() );
+
+        const size_t MAX_ROUNDS = 50;
+        size_t num_snp_reqs = 0;
+        for ( size_t ii = 0;
+              ii < MAX_ROUNDS && s3.fNet->getNumPendingReqs(s2_addr);
+              ++ii ) {
+            if ( s3.fNet->getFirstPendingReq(s2_addr)->get_type() ==
+                     msg_type::install_snapshot_request ) {
+                num_snp_reqs++;
+            }
+            s3.fNet->execReqResp( s2_addr );
+        }
+
+        // S2 keeps its committed logs.
+        CHK_OK( s2.getTestSm()->isSame( *s1.getTestSm() ) );
+        CHK_EQ( s2_commit_idx, s2.raftServer->get_committed_log_idx() );
+        CHK_FALSE( s2.raftServer->is_receiving_snapshot() );
+
+        // S3 does not resend the snapshot, and has nothing more to send now.
+        CHK_EQ( 1, num_snp_reqs );
+        CHK_Z( s3.fNet->getNumPendingReqs(s2_addr) );
+
+        // The denied requests did not restart S2's election timer: it starts a pre-vote.
+        s2.fTimer->invoke( timer_task_type::election_timer );
+        CHK_GT( s2.fNet->getNumPendingReqs(s3_addr), 0 );
+        CHK_EQ( msg_type::pre_vote_request,
+                s2.fNet->getFirstPendingReq(s3_addr)->get_type() );
+    }
+
+    print_stats(pkgs);
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
 int append_rejection_unmarked_ahead_next_index_test() {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -4818,6 +5005,10 @@ int main(int argc, char* argv[]) {
 
     ts.doTest( "snapshot install past log end clears config change test",
                snapshot_install_past_log_end_clears_config_change_test );
+
+    ts.doTest( "deny snapshot from invalid leader test",
+               deny_snapshot_from_invalid_leader_test,
+               TestRange<bool>({false, true}) );
 
     ts.doTest( "append rejection unmarked ahead next index test",
                append_rejection_unmarked_ahead_next_index_test );

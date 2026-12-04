@@ -212,6 +212,11 @@ ptr<resp_msg> raft_server::handle_join_cluster_req(req_msg& req) {
         return resp;
     }
 
+    // The append check would deny the config that adds this server.
+    if (is_from_rejected_leader(req)) {
+        return resp;
+    }
+
     // Handle Race Condition: Simultaneous Add Server
     // Problem: Two single-node clusters try to add each other at the same time.
     // Both set srv_to_join_ (busy state) and send JoinRequests.
