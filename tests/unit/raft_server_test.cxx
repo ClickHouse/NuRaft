@@ -1479,6 +1479,50 @@ int stale_term_join_request_test()
     return 0;
 }
 
+int leader_id_after_higher_term_test()
+{
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+    CHK_TRUE( s1.raftServer->is_leader() );
+    CHK_TRUE( s1.raftServer->is_leader_alive() );
+
+    // A vote request of a higher term makes S1 a follower that does not know
+    // the next leader yet.
+    ulong term = s1.raftServer->get_term();
+    ptr<req_msg> vote_req = cs_new<req_msg>(term + 1,
+                                            msg_type::request_vote_request,
+                                            s2.myId,
+                                            s1.myId,
+                                            s1.raftServer->get_last_log_term(),
+                                            s1.raftServer->get_last_log_idx(),
+                                            s1.raftServer->get_committed_log_idx());
+    bool accepted = false;
+    CHK_Z( deliver_by_hand(s2, s1, vote_req, accepted) );
+    CHK_EQ( term + 1, s1.raftServer->get_term() );
+    CHK_FALSE( s1.raftServer->is_leader() );
+    CHK_FALSE( s1.raftServer->is_leader_alive() );
+    CHK_EQ( -1, s1.raftServer->get_leader() );
+
+    CHK_FALSE( s1.raftServer->request_leadership(s2.myId) );
+    CHK_EQ( raft_server::PrioritySetResult::BROADCAST,
+            s1.raftServer->set_priority(s2.myId, 10) );
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+    f_base->destroy();
+
+    return 0;
+}
+
 int stale_term_join_mutual_add_test()
 {
     reset_log_files();
@@ -5283,6 +5327,9 @@ int main(int argc, char** argv) {
 
     ts.doTest( "stale term join request test",
                stale_term_join_request_test );
+
+    ts.doTest( "leader id after higher term test",
+               leader_id_after_higher_term_test );
 
     ts.doTest( "stale term join mutual add test",
                stale_term_join_mutual_add_test );
