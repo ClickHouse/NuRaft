@@ -1292,6 +1292,11 @@ protected:
     // Caller must hold `lock_`.
     ptr<cluster_config> clone_latest_config() const;
 
+    // Appends a config entry with the new priority of `srv_id`. Returns false
+    // and appends nothing if `srv_id` is not in the latest config.
+    // Caller must hold `lock_`.
+    bool append_priority_change(const int srv_id, const int new_priority);
+
     ulong store_log_entry(ptr<log_entry>& entry, ulong index = 0);
     bool should_reject_client_request_by_uncommitted_log_entries(const std::vector<ptr<log_entry>>& entries,
                                                                  uint64_t configured_max_entries,
