@@ -1337,6 +1337,75 @@ int leaving_server_rejects_removal_commit_test() {
     return 0;
 }
 
+int leaving_server_rejects_after_resp_timeout_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    // S3 declines the first request whose commit index reaches `reject_from`.
+    std::atomic<ulong> reject_from(std::numeric_limits<ulong>::max());
+    std::atomic<bool> rejected(false);
+    auto cb = [&](cb_func::Type type, cb_func::Param* param) -> cb_func::ReturnCode {
+        if ( type == cb_func::Type::GotAppendEntryReqFromLeader &&
+             param->myId == 3 ) {
+            req_msg* req = (req_msg*)param->ctx;
+            bool exp = false;
+            if ( req->get_commit_idx() >= reject_from &&
+                 rejected.compare_exchange_strong(exp, true) ) {
+                return cb_func::ReturnCode::ReturnNull;
+            }
+        }
+        return cb_default(type, param);
+    };
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    removed_servers.clear();
+    CHK_Z( launch_servers( pkgs, nullptr, false, cb ) );
+    CHK_Z( make_group( pkgs ) );
+
+    raft_params param = s1.raftServer->get_current_params();
+    param.heart_beat_interval_ = 50;
+    s1.raftServer->update_params(param);
+
+    ulong target_idx = s1.getTestMgr()->get_inmem_log_store()->next_slot();
+    reject_from = target_idx;
+    s1.raftServer->remove_srv(3);
+
+    s1.fNet->execReqResp();
+    s1.fNet->execReqResp(s2_addr);
+    CHK_Z( wait_for_sm_exec({&s1}, COMMIT_TIMEOUT_SEC) );
+    s1.fNet->execReqResp(s3_addr);
+
+    // S3 declines the request with the commit, and S1 gets the rejection
+    // after the response timeout of S3.
+    CHK_TRUE( s1.fNet->delieverReqTo(s3_addr) );
+    CHK_TRUE( rejected );
+    TestSuite::sleep_ms( raft_server::get_raft_limits().leave_limit_ *
+                         param.heart_beat_interval_ + 100 );
+    CHK_TRUE( s1.fNet->handleRespFrom(s3_addr) );
+
+    // The timeout removes S3, then the rejection is from an unknown peer.
+    CHK_NULL( s1.fNet->getSrvToLeave(s1.raftServer.get()).get() );
+    CHK_NULL( s1.fNet->getPeer(s1.raftServer.get(), 3).get() );
+
+    print_stats(pkgs);
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
 static int drain_peer(RaftPkg& leader, const std::string& ep, size_t max_steps) {
     for (size_t steps = 0; steps < max_steps; ++steps) {
         bool delivered = leader.fNet->delieverReqTo(ep);
@@ -2393,6 +2462,9 @@ int main(int argc, char** argv) {
 
     ts.doTest( "leaving server rejects removal commit test",
                leaving_server_rejects_removal_commit_test );
+
+    ts.doTest( "leaving server rejects after resp timeout test",
+               leaving_server_rejects_after_resp_timeout_test );
 
     ts.doTest( "leaving server early ack in stream mode test",
                leaving_server_early_ack_in_stream_mode_test );
