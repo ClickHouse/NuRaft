@@ -322,7 +322,7 @@ void nuraft_global_mgr::commit_worker_loop(ptr<worker_handle> handle) {
             target->scan_sm_commit_and_notify(target->sm_commit_notifier_target_idx_);
         }
 
-        if (target->sm_commit_paused_) {
+        if (target->is_sm_commit_paused()) {
             p_tr("commit of this server has been paused");
             // Since there can be other Raft server waiting for being served,
             // need to skip nest sleep.

@@ -1261,6 +1261,8 @@ protected:
 
     virtual void commit_in_bg();
     bool commit_in_bg_exec(size_t timeout_ms = 0, bool initial_commit_exec = false);
+    bool is_sm_commit_paused() const;
+    void wake_up_sm_commit();
 
     virtual void append_entries_in_bg();
     void append_entries_in_bg_exec();
@@ -1523,6 +1525,12 @@ protected:
     std::atomic<bool> sm_commit_paused_;
 
     /**
+     * Number of snapshot installs that paused the state machine commit.
+     * Commit is paused while it is non-zero or `sm_commit_paused_` is set.
+     */
+    std::atomic<size_t> snp_install_pauses_;
+
+    /**
      * If `true`, the background thread is doing state machine execution.
      */
     std::atomic<bool> sm_commit_exec_in_progress_;
@@ -1676,6 +1684,11 @@ protected:
      * so that cannot send message before election timeout.
      */
     std::atomic<ulong> et_cnt_receiving_snapshot_;
+
+    /**
+     * Number of saved last snapshot objects, protected by `lock_`.
+     */
+    ulong last_snp_obj_saves_;
 
     /**
      * (Read-only)
