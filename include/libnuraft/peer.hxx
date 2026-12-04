@@ -76,7 +76,6 @@ public:
         , cnt_backward_log_probe_(0)
         , leave_requested_(false)
         , hb_cnt_since_leave_(0)
-        , stepping_down_(false)
         , reconn_scheduled_(false)
         , reconn_backoff_(0)
         , suppress_following_error_(false)
@@ -329,9 +328,6 @@ public:
     void reset_cnt_backward_log_probe()       { cnt_backward_log_probe_ = 0; }
     int32 inc_cnt_backward_log_probe()        { return cnt_backward_log_probe_.fetch_add(1) + 1; }
     int32 get_cnt_backward_log_probe() const  { return cnt_backward_log_probe_; }
-
-    void step_down()                { stepping_down_ = true; }
-    bool is_stepping_down() const   { return stepping_down_.load(); }
 
     void set_leave_flag()           { leave_requested_= true; }
     void reset_leave_flag()         { leave_requested_ = false; }
@@ -705,13 +701,6 @@ private:
      * Number of HB timeout after leave requested.
      */
     std::atomic<int32> hb_cnt_since_leave_;
-
-    /**
-     * `true` if this peer responded to leave request so that
-     * will be removed from cluster soon.
-     * To avoid HB timer trying to do something with this peer.
-     */
-    std::atomic<bool> stepping_down_;
 
     /**
      * For re-connection.

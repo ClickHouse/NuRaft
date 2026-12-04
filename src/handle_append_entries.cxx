@@ -466,22 +466,6 @@ bool raft_server::send_request(ptr<peer>& p,
     cb_func::Param param(id_, leader_, p->get_id(), msg.get());
     ctx_->cb_func_.call(cb_func::SentAppendEntriesReq, &param);
 
-    if ( srv_to_leave_ &&
-            srv_to_leave_->get_id() == p->get_id() &&
-            msg->get_commit_idx() >= srv_to_leave_target_idx_ &&
-            !srv_to_leave_->is_stepping_down() ) {
-        // If this is the server to leave, AND
-        // current request's commit index includes
-        // the target log index number, step down and remove it
-        // as soon as we get the corresponding response.
-        srv_to_leave_->step_down();
-        p_in("srv_to_leave_ %d is safe to be erased from peer list, "
-                "log idx %" PRIu64 " commit idx %" PRIu64 ", set flag",
-                srv_to_leave_->get_id(),
-                msg->get_last_log_idx(),
-                msg->get_commit_idx());
-    }
-
     p_tr("sent\n");
     return true;
 }
@@ -1521,20 +1505,22 @@ void raft_server::handle_append_entries_resp(resp_msg& resp) {
         return;
     }
 
+    // Before the lookup: it can erase the leaving server from `peers_`.
+    check_srv_to_leave_timeout();
+
     peer_itor it = peers_.find(resp.get_src());
     if (it == peers_.end()) {
         p_in("the response is from an unknown peer %d", resp.get_src());
         return;
     }
 
-    check_srv_to_leave_timeout();
     if ( srv_to_leave_ &&
          srv_to_leave_->get_id() == resp.get_src() &&
-         srv_to_leave_->is_stepping_down() &&
+         resp.get_accepted() &&
+         resp.get_req_commit_idx() >= srv_to_leave_target_idx_ &&
          resp.get_next_idx() > srv_to_leave_target_idx_ ) {
-        // Catch-up is done.
-        p_in("server to be removed %d fully caught up the "
-             "target config log %" PRIu64,
+        p_in("server to be removed %d accepted the commit of the config "
+             "that removes it, config log %" PRIu64,
              srv_to_leave_->get_id(),
              srv_to_leave_target_idx_);
         remove_peer_from_peers(srv_to_leave_);
