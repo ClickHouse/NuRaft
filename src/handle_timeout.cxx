@@ -265,27 +265,30 @@ void raft_server::handle_election_timeout() {
         return;
     }
 
-    if (out_of_log_range_) {
-        p_wn("Triggered election timer but server is out of log range");
-        return;
-    }
-
-    if (state_->is_receiving_snapshot()) {
-        // If this node is receiving snapshot, it should never initiate election.
-        et_cnt_receiving_snapshot_.fetch_add(1);
-        p_wn("election timeout while receiving snapshot, count %" PRIu64 ", "
-             "ignore it.", et_cnt_receiving_snapshot_.load());
-        restart_election_timer();
-        return;
-    }
-
     int time_ms = last_election_timer_reset_.get_us() / 1000;
     if ( serving_req_ ||
          time_ms < ctx_->get_params()->election_timeout_lower_bound_ ) {
         // Handling appending entries is now taking long time,
         // so that server keeps skipping sending heartbeat.
         // It doesn't mean server is gone. Just ignore.
-        p_in("election timeout while serving append entries, ignore it.");
+        p_in("election timeout while serving a leader request, ignore it.");
+        restart_election_timer();
+        return;
+    }
+
+    if (out_of_log_range_ || state_->is_receiving_snapshot()) {
+        // A node out of log range or receiving snapshot should never initiate
+        // election, but it has lost its leader, so it must not deny pre-votes either.
+        hb_alive_ = false;
+        if (state_->is_receiving_snapshot()) {
+            et_cnt_receiving_snapshot_.fetch_add(1);
+            p_wn("election timeout while receiving snapshot, count %" PRIu64 ", "
+                 "grant pre-votes but do not start an election.",
+                 et_cnt_receiving_snapshot_.load());
+        } else {
+            p_wn("election timeout while out of log range, "
+                 "grant pre-votes but do not start an election.");
+        }
         restart_election_timer();
         return;
     }

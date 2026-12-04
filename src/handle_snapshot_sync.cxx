@@ -403,10 +403,8 @@ ptr<resp_msg> raft_server::handle_install_snapshot_req(req_msg& req, std::unique
         done_ctx->put((byte)0);
         done_ctx->pos(0);
         resp->set_ctx(done_ctx);
-        return resp;
-    }
 
-    if (handle_snapshot_sync_req(*sync_req, guard)) {
+    } else if (handle_snapshot_sync_req(*sync_req, guard)) {
         if (sync_req->get_snapshot().get_type() == snapshot::raw_binary) {
             // LCOV_EXCL_START
             // Raw binary: add received byte to offset.
@@ -423,6 +421,14 @@ ptr<resp_msg> raft_server::handle_install_snapshot_req(req_msg& req, std::unique
                                    sync_req->get_snapshot().get_last_log_idx() ) );
             }
         }
+    }
+
+    // Restart election timer here, as this function may take long time.
+    if ( req.get_term() == state_->get_term() &&
+         role_ == srv_role::follower ) {
+        restart_election_timer();
+        // A request from the leader means it is alive: deny pre-votes.
+        hb_alive_ = true;
     }
 
     return resp;

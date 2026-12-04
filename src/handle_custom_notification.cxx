@@ -244,6 +244,8 @@ ptr<resp_msg> raft_server::handle_out_of_log_msg(req_msg& req,
     if ( req.get_term() == state_->get_term() &&
          role_ == srv_role::follower ) {
         restart_election_timer();
+        // A warning from the leader means it is alive: deny pre-votes.
+        hb_alive_ = true;
     }
 
     cb_func::Param param(id_, leader_);
