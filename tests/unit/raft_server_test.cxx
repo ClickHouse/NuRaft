@@ -3954,11 +3954,11 @@ int membership_change_while_joining_test() {
         s1.raftServer->get_current_params().heart_beat_interval_;
     on_join_failed = [leader, leader_net, s5_conf, sync_timeout_ms]() {
         leader->add_srv(*s5_conf);
-        leader_net->ageServerToJoinActivity(leader, sync_timeout_ms + 1);
+        leader_net->ageServerToJoinProgress(leader, sync_timeout_ms + 1);
     };
     ret = s1.raftServer->add_srv(*s4.getTestMgr()->get_srv_config());
     CHK_TRUE( ret->get_accepted() );
-    s1.fNet->ageServerToJoinActivity(s1.raftServer.get(), sync_timeout_ms + 1);
+    s1.fNet->ageServerToJoinProgress(s1.raftServer.get(), sync_timeout_ms + 1);
     CHK_FALSE( s1.raftServer->update_srv_config(*srv_config_with_aux(s1, 2, "b2")) );
     CHK_EQ( 1, join_failed_count.load() );
     ptr<peer> joiner = s1.fNet->getServerToJoin(s1.raftServer.get());
@@ -3970,7 +3970,7 @@ int membership_change_while_joining_test() {
     ptr<srv_config> c2_conf = srv_config_with_aux(s1, 2, "c2");
     on_join_failed = [leader, c2_conf]() { leader->update_srv_config(*c2_conf); };
     last_idx = s1.raftServer->get_last_log_idx();
-    s1.fNet->ageServerToJoinActivity(s1.raftServer.get(), sync_timeout_ms + 1);
+    s1.fNet->ageServerToJoinProgress(s1.raftServer.get(), sync_timeout_ms + 1);
     CHK_EQ( cmd_result_code::CONFIG_CHANGING,
             s1.raftServer->flip_learner_flag(2, false)->get_result_code() );
     CHK_EQ( 2, join_failed_count.load() );
@@ -4019,7 +4019,7 @@ int join_failed_callback_yields_test() {
     int64_t sync_timeout_ms =
         (int64_t)raft_server::get_raft_limits().response_limit_ *
         s1.raftServer->get_current_params().heart_beat_interval_;
-    s1.fNet->ageServerToJoinActivity(s1.raftServer.get(), sync_timeout_ms + 1);
+    s1.fNet->ageServerToJoinProgress(s1.raftServer.get(), sync_timeout_ms + 1);
 
     ulong last_idx = s1.raftServer->get_last_log_idx();
     CHK_EQ( cmd_result_code::NOT_LEADER,
@@ -4033,6 +4033,58 @@ int join_failed_callback_yields_test() {
     s1.raftServer->shutdown();
     s2.raftServer->shutdown();
     s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+// Counts the `ServerJoinFailed` callbacks of S2.
+static std::atomic<int> s2_join_failed_count(0);
+
+static cb_func::ReturnCode s2_join_failed_cb(cb_func::Type type,
+                                             cb_func::Param* param) {
+    if (type == cb_func::Type::ServerJoinFailed && param && param->myId == 2) {
+        ++s2_join_failed_count;
+    }
+    return cb_default(type, param);
+}
+
+int refused_join_ends_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    RaftPkg s4(f_base, 4, "S4");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3, &s4};
+
+    s2_join_failed_count = 0;
+    CHK_Z( launch_servers( pkgs, nullptr, false, s2_join_failed_cb ) );
+    CHK_Z( make_group( {&s2, &s3} ) );
+
+    // S1 leads only itself and is adding S4, so it refuses the invitation
+    // of S2, whose ID is higher.
+    CHK_TRUE( s1.raftServer->add_srv(*s4.getTestMgr()->get_srv_config())
+                  ->get_accepted() );
+    CHK_TRUE( s2.raftServer->add_srv(*s1.getTestMgr()->get_srv_config())
+                  ->get_accepted() );
+    s2.fNet->execReqResp(s1_addr);
+
+    // S2's join of S1 ends at once, and S2 accepts the next change.
+    CHK_NULL( s2.fNet->getServerToJoin(s2.raftServer.get()).get() );
+    CHK_EQ( 1, s2_join_failed_count.load() );
+    CHK_TRUE( s2.raftServer->update_srv_config(*srv_config_with_aux(s2, 3, "a3")) );
+
+    print_stats(pkgs);
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+    s4.raftServer->shutdown();
 
     f_base->destroy();
 
@@ -5376,6 +5428,9 @@ int main(int argc, char** argv) {
 
     ts.doTest( "membership change while leaving test",
                membership_change_while_leaving_test );
+
+    ts.doTest( "refused join ends test",
+               refused_join_ends_test );
 
     ts.doTest( "follower reconnect test",
                follower_reconnect_test );

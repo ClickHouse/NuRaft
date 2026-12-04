@@ -1240,6 +1240,12 @@ protected:
     // `OK` if a membership change can be appended now. Caller holds `lock_`.
     cmd_result_code admit_membership_change();
     bool is_leave_pending() const;
+    // Records the progress of the join, `true` if it advanced.
+    bool record_join_progress(ulong start_idx);
+    // `true` if the join has not advanced within its sync timeout.
+    bool is_join_stalled();
+    // Resets `srv_to_join_`, then invokes `ServerJoinFailed`.
+    void end_join();
     void enable_hb_for_peer(peer& p);
     void stop_election_timer();
     void handle_hb_timeout(int32 srv_id);
@@ -1721,6 +1727,20 @@ protected:
      * protected by `lock_`.
      */
     ptr<peer> srv_to_join_;
+
+    /**
+     * Progress of the join of `srv_to_join_`, protected by `lock_`: the
+     * largest log index to sync from, the snapshot transfer and its last
+     * offset, the number of objects acknowledged since that transfer
+     * started or was last at offset 0 and its maximum, and the time since
+     * the join last advanced.
+     */
+    ulong srv_to_join_log_idx_;
+    std::weak_ptr<snapshot_sync_ctx> srv_to_join_snp_ctx_;
+    ulong srv_to_join_snp_offset_;
+    ulong srv_to_join_snp_objs_;
+    ulong srv_to_join_snp_objs_max_;
+    timer_helper srv_to_join_progress_timer_;
 
     /**
      * `true` if `sync_log_to_new_srv` needs to be called again upon
