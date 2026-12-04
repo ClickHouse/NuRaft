@@ -413,7 +413,7 @@ public:
      *     We have sent messages to other peers about priority change but haven't
      *     committed this change.
      * @return IGNORED If we're not a leader and broadcast_when_leader_exists = false,
-     *     or we're a leader and `srv_id` is not in the cluster config. We ignored
+     *     or we're a leader and `srv_id` is not in the latest config. We ignored
      *     the request.
      */
     PrioritySetResult set_priority(const int srv_id,
@@ -427,7 +427,9 @@ public:
      * - If we're not a leader and a leader exists and auto_forwarding is on -- forward request to the leader.
      * - Doesn't allow to set leader priority to 0, if you want to do it you can do request_leadership first.
      * - Don't broadcast priority change in any case.
-     * - Returns false and changes nothing if `srv_id` is not in the cluster config.
+     * - On the leader, returns false and appends nothing if `srv_id` is not in the latest
+     *   (possibly uncommitted) config. A follower forwards the request: in blocking mode it
+     *   returns the leader's decision, in async mode it can return false before the leader answers.
      */
     bool set_priority_v2(const int srv_id,
                          const int new_priority);
