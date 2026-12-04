@@ -2983,46 +2983,40 @@ int deny_snapshot_from_invalid_leader_test(bool rejoin) {
         }
         CHK_EQ( -1, s3.raftServer->get_peer_info(2).id_ );
 
-        // S3 adds S2 back, and syncs it through the join path's snapshot.
-        raft_params param = s3.raftServer->get_current_params();
-        param.log_sync_stop_gap_ = 1;
-        s3.raftServer->update_params(param);
+        // S3 adds S2 back: S2 refuses the join of the rejected term.
         CHK_TRUE( s3.raftServer->add_srv( *(s2.getTestMgr()->get_srv_config()) )
                       ->get_accepted() );
+        CHK_EQ( msg_type::join_cluster_request,
+                s3.fNet->getFirstPendingReq(s2_addr)->get_type() );
         s3.fNet->execReqResp( s2_addr );
-        CHK_TRUE( s2.raftServer->is_catching_up() );
+        CHK_FALSE( s2.raftServer->is_catching_up() );
+        CHK_NONNULL( s2.raftServer->get_config()->get_server(2).get() );
+        CHK_OK( s2.getTestSm()->isSame( *s1.getTestSm() ) );
+        CHK_EQ( s2_commit_idx, s2.raftServer->get_committed_log_idx() );
+        CHK_Z( s3.fNet->getNumPendingReqs(s2_addr) );
     } else {
         s3.fTimer->invoke( timer_task_type::heartbeat_timer );
         s3.fNet->makeReqFailAll( s1_addr );
 
         // S2 has not heard from a valid leader for longer than its election timeout.
         TestSuite::sleep_ms(SLEEP_PAST_TIMEOUT_MS);
-    }
-    CHK_GT( s3.fNet->getNumPendingReqs(s2_addr), 0 );
-    CHK_EQ( msg_type::install_snapshot_request,
-            s3.fNet->getFirstPendingReq(s2_addr)->get_type() );
 
-    const size_t MAX_ROUNDS = 50;
-    size_t num_snp_reqs = 0;
-    size_t rounds = 0;
-    for (; rounds < MAX_ROUNDS && s3.fNet->getNumPendingReqs(s2_addr); ++rounds) {
-        if ( s3.fNet->getFirstPendingReq(s2_addr)->get_type() ==
-                 msg_type::install_snapshot_request ) {
-            num_snp_reqs++;
+        CHK_GT( s3.fNet->getNumPendingReqs(s2_addr), 0 );
+        CHK_EQ( msg_type::install_snapshot_request,
+                s3.fNet->getFirstPendingReq(s2_addr)->get_type() );
+
+        const size_t MAX_ROUNDS = 50;
+        size_t num_snp_reqs = 0;
+        for ( size_t ii = 0;
+              ii < MAX_ROUNDS && s3.fNet->getNumPendingReqs(s2_addr);
+              ++ii ) {
+            if ( s3.fNet->getFirstPendingReq(s2_addr)->get_type() ==
+                     msg_type::install_snapshot_request ) {
+                num_snp_reqs++;
+            }
+            s3.fNet->execReqResp( s2_addr );
         }
-        s3.fNet->execReqResp( s2_addr );
-    }
 
-    if (rejoin) {
-        // S2 took the snapshot of the leader it joins.
-        CHK_NONNULL( s2.getTestSm()->last_snapshot().get() );
-        CHK_EQ( snp_idx, s2.getTestSm()->last_snapshot()->get_last_log_idx() );
-        CHK_GTEQ( s2.raftServer->get_committed_log_idx(), snp_idx );
-
-        // S3 does not resend the snapshot in a loop.
-        CHK_SM( rounds, MAX_ROUNDS );
-        CHK_Z( s3.fNet->getNumPendingReqs(s2_addr) );
-    } else {
         // S2 keeps its committed logs.
         CHK_OK( s2.getTestSm()->isSame( *s1.getTestSm() ) );
         CHK_EQ( s2_commit_idx, s2.raftServer->get_committed_log_idx() );

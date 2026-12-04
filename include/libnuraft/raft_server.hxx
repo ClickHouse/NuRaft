@@ -1905,10 +1905,11 @@ protected:
 
     /**
      * Term whose leader is proven invalid, because it tried to roll back
-     * committed logs. `is_from_rejected_leader` denies its `AppendEntries` and
-     * `InstallSnapshot` requests, except snapshots to a server catching up for
-     * a join. Set only by a refused append, so never while a snapshot is
-     * received. Kept only in memory, so it is lost at a restart.
+     * committed logs. `is_from_rejected_leader` denies its `AppendEntries`,
+     * `InstallSnapshot` and join requests, except snapshots to a server that
+     * was already catching up for a join when the marker was set. Set only by
+     * a refused append, so never while a snapshot is received. Kept only in
+     * memory, so it is lost at a restart.
      * 0 if there is none. Accessed only under `lock_`.
      */
     ulong rejected_leader_term_;
