@@ -56,7 +56,9 @@ public:
         , lastCommittedConfigIdx(0)
         , targetSnpReadFailures(0)
         , snpDelayMs(0)
+        , targetSnpObjRestarts(0)
         , numSnapshotCreations(0)
+        , numSnapshotApplies(0)
         , myLog(logger)
     {
         (void)myLog;
@@ -66,6 +68,7 @@ public:
 
     ptr<buffer> commit(const ulong log_idx, buffer& data) {
         std::lock_guard<std::mutex> ll(dataLock);
+        if (!matchesPreCommit(log_idx, data)) numCommitsWithoutPreCommit++;
         commits[log_idx] = buffer::copy(data);
 
         ptr<buffer> ret = buffer::alloc(sizeof(ulong));
@@ -80,7 +83,10 @@ public:
 
     ptr<buffer> pre_commit(const ulong log_idx, buffer& data) {
         std::lock_guard<std::mutex> ll(dataLock);
+        if (preCommits.count(log_idx)) numRepeatedPreCommits++;
         preCommits[log_idx] = buffer::copy(data);
+        preCommitIdxs.push_back(log_idx);
+        preCommitsAndRollbacks.emplace_back(true, log_idx);
 
         ptr<buffer> ret = buffer::alloc(sizeof(ulong));
         buffer_serializer bs(ret);
@@ -90,7 +96,16 @@ public:
 
     void rollback(const ulong log_idx, buffer& data) {
         std::lock_guard<std::mutex> ll(dataLock);
+        if (!matchesPreCommit(log_idx, data)) numRollbacksWithoutPreCommit++;
         rollbacks.push_back(log_idx);
+        preCommitsAndRollbacks.emplace_back(false, log_idx);
+        preCommits.erase(log_idx);
+        events.push_back("rollback " + std::to_string(log_idx));
+    }
+
+    void rollback_config(const ulong log_idx, ptr<cluster_config>& conf) {
+        std::lock_guard<std::mutex> ll(dataLock);
+        events.push_back("rollback_config " + std::to_string(log_idx));
     }
 
     void save_logical_snp_obj(snapshot& s,
@@ -101,6 +116,14 @@ public:
     {
         if (snpDelayMs) {
             TestSuite::sleep_ms(snpDelayMs);
+        }
+
+        if (!is_first_obj && targetSnpObjRestarts > 0) {
+            // Like a state machine that lost its receive in progress:
+            // ask to restart the transfer.
+            targetSnpObjRestarts--;
+            obj_id = 0;
+            return;
         }
 
         if (obj_id == 0) {
@@ -139,10 +162,15 @@ public:
     }
 
     bool apply_snapshot(snapshot& s) {
+        {   std::lock_guard<std::mutex> ll(dataLock);
+            events.push_back("apply_snapshot " +
+                             std::to_string(s.get_last_log_idx()));
+        }
         std::lock_guard<std::mutex> ll(lastSnapshotLock);
         // NOTE: We only handle logical snapshot.
         ptr<buffer> snp_buf = s.serialize();
         lastSnapshot = snapshot::deserialize(*snp_buf);
+        numSnapshotApplies++;
         return true;
     }
 
@@ -290,6 +318,39 @@ public:
         return rollbacks;
     }
 
+    const std::list<uint64_t>& getPreCommitIdxs() const {
+        return preCommitIdxs;
+    }
+
+    uint64_t getNumCommitsWithoutPreCommit() const {
+        std::lock_guard<std::mutex> ll(dataLock);
+        return numCommitsWithoutPreCommit;
+    }
+
+    uint64_t getNumRollbacksWithoutPreCommit() const {
+        std::lock_guard<std::mutex> ll(dataLock);
+        return numRollbacksWithoutPreCommit;
+    }
+
+    // Pre-commits of an index that is still pre-committed (not rolled back).
+    uint64_t getNumRepeatedPreCommits() const {
+        std::lock_guard<std::mutex> ll(dataLock);
+        return numRepeatedPreCommits;
+    }
+
+    // Pre-commits (`true`) and rollbacks (`false`) in call order.
+    const std::list<std::pair<bool, uint64_t>>& getPreCommitsAndRollbacks() const {
+        return preCommitsAndRollbacks;
+    }
+
+    /**
+     * `rollback`, `rollback_config` and `apply_snapshot` calls, in order.
+     */
+    std::list<std::string> getEvents() const {
+        std::lock_guard<std::mutex> ll(dataLock);
+        return events;
+    }
+
     bool isSame(const TestSm& with, bool check_precommit = false) {
         // NOTE:
         //   To avoid false alarm by TSAN (regarding lock order inversion),
@@ -379,6 +440,10 @@ public:
         snpDelayMs = delay_ms;
     }
 
+    void setSnpObjRestart(int num) {
+        targetSnpObjRestarts = num;
+    }
+
     void setServersForCommit(const std::list<int>& src) {
         std::lock_guard<std::mutex> l(serversForCommitLock);
         serversForCommit = src;
@@ -388,10 +453,30 @@ public:
         return numSnapshotCreations;
     }
 
+    uint64_t getNumSnapshotApplies() const {
+        return numSnapshotApplies;
+    }
+
 private:
+    // Caller holds `dataLock`.
+    bool matchesPreCommit(ulong log_idx, buffer& data) const {
+        auto entry = preCommits.find(log_idx);
+        if (entry == preCommits.end()) return false;
+        const ptr<buffer>& pre = entry->second;
+        size_t len = data.size() - data.pos();
+        return pre->size() == len &&
+               !memcmp(pre->data_begin(), data.data(), len);
+    }
+
     std::map<uint64_t, ptr<buffer>> preCommits;
+    std::list<uint64_t> preCommitIdxs;
+    std::list<std::pair<bool, uint64_t>> preCommitsAndRollbacks;
+    uint64_t numCommitsWithoutPreCommit = 0;
+    uint64_t numRollbacksWithoutPreCommit = 0;
+    uint64_t numRepeatedPreCommits = 0;
     std::map<uint64_t, ptr<buffer>> commits;
     std::list<uint64_t> rollbacks;
+    std::list<std::string> events;
     mutable std::mutex dataLock;
 
     ptr<snapshot> lastSnapshot;
@@ -405,6 +490,8 @@ private:
 
     std::atomic<size_t> snpDelayMs;
 
+    std::atomic<int> targetSnpObjRestarts;
+
     std::set<void*> openedUserCtxs;
     mutable std::mutex openedUserCtxsLock;
 
@@ -415,6 +502,8 @@ private:
     mutable std::mutex serversForCommitLock;
 
     std::atomic<uint64_t> numSnapshotCreations;
+
+    std::atomic<uint64_t> numSnapshotApplies;
 
     SimpleLogger* myLog;
 };
@@ -482,8 +571,10 @@ private:
 };
 
 static VOID_UNUSED reset_log_files() {
+    // `srv*.log*`: a stale rotated `srv<N>.log.1` makes SimpleLogger log into it
+    // instead of `srv<N>.log`.
     std::stringstream ss;
-    ss << "srv*.log ";
+    ss << "srv*.log* ";
 
 #if defined(__linux__) || defined(__APPLE__)
     std::string cmd = "rm -f base.log " + ss.str() + "2> /dev/null";

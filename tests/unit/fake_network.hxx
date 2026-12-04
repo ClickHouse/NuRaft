@@ -98,6 +98,8 @@ public:
 
     ptr<req_msg> getFirstPendingReq(const std::string& endpoint);
 
+    ptr<resp_msg> getFirstPendingResp(const std::string& endpoint);
+
     void goesOffline() { online = false; }
 
     void goesOnline() { online =  true; }
@@ -559,10 +561,13 @@ public:
 
     bool is_abandoned() const;
 
+    void setAbandoned(bool to) { abandoned = to; }
+
 private:
     uint64_t myId;
     FakeNetwork* motherNet;
     FakeNetwork* dstNet;
+    bool abandoned;
     std::list<FakeNetwork::ReqPkg> pendingReqs;
     std::list<FakeNetwork::RespPkg> pendingResps;
 };
@@ -580,6 +585,17 @@ public:
 
     size_t getNumPendingTasks(int type = -1);
 
+    // Run the next task of `type` as soon as it is scheduled.
+    void invokeOnSchedule(int type) {
+        std::lock_guard<std::mutex> l(tasksLock);
+        invokeOnScheduleType = type;
+    }
+
+    int32 getLastScheduleDelay() {
+        std::lock_guard<std::mutex> l(tasksLock);
+        return lastScheduleDelay;
+    }
+
 private:
     void cancel_impl(ptr<delayed_task>& task);
 
@@ -588,6 +604,10 @@ private:
     std::mutex tasksLock;
 
     std::list< ptr<delayed_task> > tasks;
+
+    int invokeOnScheduleType = -1;
+
+    int32 lastScheduleDelay = 0;
 
     SimpleLogger* myLog;
 };
