@@ -1931,6 +1931,145 @@ int snapshot_stale_sync_flag_test() {
     return 0;
 }
 
+int snapshot_receiver_drops_transfer_on_new_term_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    // Append a message using separate thread.
+    ExecArgs exec_args(&s1);
+    TestSuite::ThreadHolder hh(&exec_args, fake_executer, fake_executer_killer);
+
+    for (auto& entry: pkgs) {
+        RaftPkg* pp = entry;
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        param.snapshot_distance_ = 5;
+        if (pp->raftServer->get_id() == 2) {
+            // S2: never takes a snapshot.
+            param.snapshot_distance_ = 1000000;
+        }
+        pp->raftServer->update_params(param);
+    }
+
+    s3.getTestSm()->setKeepReceivedSnapshotApart(true);
+
+    const size_t NUM = 10;
+
+    // Append messages asynchronously.
+    std::list< ptr< cmd_result< ptr<buffer> > > > handlers;
+    for (size_t ii = 0; ii < NUM; ++ii) {
+        std::string test_msg = "test" + std::to_string(ii);
+        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
+        msg->put(test_msg);
+        ptr< cmd_result< ptr<buffer> > > ret =
+            s1.raftServer->append_entries( {msg} );
+
+        CHK_TRUE( ret->get_accepted() );
+
+        handlers.push_back(ret);
+    }
+
+    // NOTE: Send it to S2 only, S3 will be lagging behind.
+    s1.fNet->execReqResp("S2"); // replication.
+    s1.fNet->execReqResp("S2"); // commit.
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) ); // commit execution.
+
+    // One more time to make sure.
+    s1.fNet->execReqResp("S2");
+    s1.fNet->execReqResp("S2");
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+
+    // Make req to S3 failed.
+    s1.fNet->makeReqFail("S3");
+
+    // Trigger heartbeat to S3, it will initiate snapshot transmission.
+    s1.fTimer->invoke(timer_task_type::heartbeat_timer);
+    // Send a couple of messages.
+    s1.fNet->execReqResp();
+    s1.fNet->execReqResp();
+
+    CHK_TRUE( s3.raftServer->is_receiving_snapshot() );
+    uint64_t last_log_idx = s3.raftServer->get_last_log_idx();
+    uint64_t s3_term = s3.raftServer->get_term();
+
+    // Leader switch from S1 to S2.
+    s2.raftServer->request_leadership();
+    s2.fNet->execReqResp();
+
+    // Send heartbeat.
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    s1.fNet->execReqResp();
+    // After getting response of heartbeat, S1 will resign.
+    s1.fNet->execReqResp();
+
+    // Now S2 should have received takeover request.
+    // Send vote requests.
+    s2.fNet->execReqResp();
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+
+    CHK_TRUE( s2.raftServer->is_leader() );
+    CHK_GT( s3.raftServer->get_term(), s3_term );
+
+    // The transfer of S1 ended with its term.
+    CHK_FALSE( s3.raftServer->is_receiving_snapshot() );
+
+    // A new log can be committed only with the ack of S3.
+    s1.fNet->goesOffline();
+
+    std::string test_msg = "test" + std::to_string(NUM);
+    ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
+    msg->put(test_msg);
+    ptr< cmd_result< ptr<buffer> > > ret =
+        s2.raftServer->append_entries( {msg} );
+    CHK_TRUE( ret->get_accepted() );
+    handlers.push_back(ret);
+    uint64_t new_log_idx = s2.raftServer->get_last_log_idx();
+
+    const size_t MAX_ROUNDS = 50;
+    for ( size_t ii = 0;
+          ii < MAX_ROUNDS &&
+          s3.raftServer->get_target_committed_log_idx() < new_log_idx;
+          ++ii ) {
+        s2.fTimer->invoke( timer_task_type::heartbeat_timer );
+        s2.fNet->execReqResp();
+    }
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+
+    CHK_EQ( new_log_idx, s2.raftServer->get_committed_log_idx() );
+    CHK_EQ( new_log_idx, s3.raftServer->get_committed_log_idx() );
+    CHK_TRUE( handlers.back()->has_result() );
+    CHK_EQ( cmd_result_code::OK, handlers.back()->get_result_code() );
+    CHK_FALSE( s3.raftServer->is_receiving_snapshot() );
+    CHK_GT( s3.raftServer->get_last_log_idx(), last_log_idx );
+    CHK_OK( s3.getTestSm()->isSame( *s2.getTestSm() ) );
+
+    print_stats(pkgs);
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    fake_executer_killer(&exec_args);
+    hh.join();
+    CHK_Z( hh.getResult() );
+
+    f_base->destroy();
+
+    return 0;
+}
+
 int snapshot_async_request_state_lifecycle_test() {
     ptr<cluster_config> config = cs_new<cluster_config>();
     ptr<snapshot> snp =
@@ -4804,6 +4943,8 @@ int main(int argc, char* argv[]) {
 
     ts.doTest( "snapshot stale sync flag test",
                snapshot_stale_sync_flag_test );
+    ts.doTest( "snapshot receiver drops transfer on new term test",
+               snapshot_receiver_drops_transfer_on_new_term_test );
     ts.doTest( "snapshot async request state lifecycle test",
                snapshot_async_request_state_lifecycle_test );
     ts.doTest( "async snapshot does not reselect snapshot at offset zero test",
