@@ -839,12 +839,24 @@ int snapshot_not_started_by_resp_during_shutdown_test() {
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
 
+    std::atomic<bool> armed(false);
+    std::atomic<bool> stopped(false);
+
     RaftPkg s1(f_base, 1, s1_addr);
     RaftPkg s2(f_base, 2, s2_addr);
     RaftPkg s3(f_base, 3, s3_addr);
     std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
-    CHK_Z( launch_servers( pkgs ) );
+    auto cb = [&](cb_func::Type t, cb_func::Param* p) -> cb_func::ReturnCode {
+        if ( t == cb_func::Type::ReceivedAppendEntriesResp &&
+             p && p->myId == 1 && armed.exchange(false) ) {
+            s1.raftServer->stop_server();
+            stopped = true;
+        }
+        return cb_default(t, p);
+    };
+
+    CHK_Z( launch_servers( pkgs, nullptr, false, cb ) );
     CHK_Z( make_group( pkgs ) );
 
     for (auto& entry: pkgs) {
@@ -877,28 +889,27 @@ int snapshot_not_started_by_resp_during_shutdown_test() {
     // One more entry: S3 accepts it and the answer is still in flight.
     // The request to S2 fails.
     CHK_TRUE( append_msg(NUM) );
-    s1.fNet->delieverReqTo(s3_addr);
+    CHK_TRUE( s1.fNet->delieverReqTo(s3_addr) );
     s1.fNet->makeReqFailAll(s2_addr);
 
-    // S1 shuts down while it handles that answer, and the handler goes on:
-    // the commit sends the next request to S2, which must not start a
-    // snapshot transfer.
-    bool shut_down = false;
-    s1.ctx->set_cb_func([&](cb_func::Type t, cb_func::Param* p) -> cb_func::ReturnCode {
-        if (t == cb_func::Type::ReceivedAppendEntriesResp && !shut_down) {
-            shut_down = true;
-            s1.raftServer->shutdown();
-        }
-        return cb_default(t, p);
-    });
-    s1.fNet->handleRespFrom(s3_addr);
+    ptr<peer> p2 = s1.fNet->getPeer(s1.raftServer.get(), 2);
+    CHK_NONNULL( p2.get() );
+    const uint64_t s2_last_idx = p2->get_next_log_idx() - 1;
+    CHK_GT( s1.sMgr->load_log_store()->start_index(), s2_last_idx );
+    CHK_GT( s1.raftServer->get_last_snapshot_idx(), s2_last_idx );
 
-    CHK_TRUE( shut_down );
+    // S1 stops while it handles that answer: the commit sends the next
+    // request to S2, which must not start a snapshot transfer.
+    armed = true;
+    CHK_TRUE( s1.fNet->handleRespFrom(s3_addr) );
+
+    CHK_TRUE( stopped );
     CHK_Z( s1.getTestSm()->getNumOpenedUserCtxs() );
     CHK_FALSE( s1.fNet->hasPeerSnapshotSyncCtx(s1.raftServer.get(), 2) );
 
     print_stats(pkgs);
 
+    s1.raftServer->shutdown();
     s2.raftServer->shutdown();
     s3.raftServer->shutdown();
 

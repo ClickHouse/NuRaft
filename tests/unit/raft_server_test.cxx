@@ -1454,13 +1454,13 @@ int late_vote_resp_after_stop_test()
     // S2 times out and wins its pre-vote with S3.
     s2.fTimer->invoke( timer_task_type::election_timer );
     s2.fNet->makeReqFailAll(s1_addr);
-    s2.fNet->delieverReqTo(s3_addr);
-    s2.fNet->handleRespFrom(s3_addr);
+    CHK_TRUE( s2.fNet->delieverReqTo(s3_addr) );
+    CHK_TRUE( s2.fNet->handleRespFrom(s3_addr) );
     CHK_EQ( term + 1, s2.raftServer->get_term() );
 
     // S3 grants the vote, the answer is still in flight.
     s2.fNet->makeReqFailAll(s1_addr);
-    s2.fNet->delieverReqTo(s3_addr);
+    CHK_TRUE( s2.fNet->delieverReqTo(s3_addr) );
     CHK_EQ( term + 1, s3.raftServer->get_term() );
     CHK_FALSE( s2.raftServer->is_leader() );
     const uint64_t last_idx = s2.raftServer->get_last_log_idx();
@@ -1468,7 +1468,7 @@ int late_vote_resp_after_stop_test()
     // The answer arrives after S2 started to shut down: it must not make S2
     // the leader.
     s2.raftServer->stop_server();
-    s2.fNet->handleRespFrom(s3_addr);
+    CHK_TRUE( s2.fNet->handleRespFrom(s3_addr) );
     CHK_FALSE( s2.raftServer->is_leader() );
     CHK_EQ( last_idx, s2.raftServer->get_last_log_idx() );
 
@@ -1507,11 +1507,14 @@ int late_leave_event_after_stop_test(bool by_heartbeat)
         // the next one would force the removal.
         for (int32 ii = 0; ii < leave_limit - 1; ++ii) {
             s1.fTimer->invoke( timer_task_type::heartbeat_timer );
-            s1.fNet->execReqResp(s2_addr);
+            CHK_TRUE( s1.fNet->execReqResp(s2_addr) );
         }
+        ptr<peer> p3 = s1.fNet->getPeer(s1.raftServer.get(), 3);
+        CHK_NONNULL( p3.get() );
+        CHK_EQ( leave_limit - 1, p3->get_hb_cnt_since_leave() );
     } else {
         // S3 accepts to leave, the answer is still in flight.
-        s1.fNet->delieverReqTo(s3_addr);
+        CHK_TRUE( s1.fNet->delieverReqTo(s3_addr) );
     }
     CHK_EQ( last_idx, s1.raftServer->get_last_log_idx() );
     CHK_NULL( s1.fNet->getSrvToLeave(s1.raftServer.get()).get() );
@@ -1521,7 +1524,7 @@ int late_leave_event_after_stop_test(bool by_heartbeat)
     if (by_heartbeat) {
         s1.fTimer->invoke( timer_task_type::heartbeat_timer );
     } else {
-        s1.fNet->handleRespFrom(s3_addr);
+        CHK_TRUE( s1.fNet->handleRespFrom(s3_addr) );
     }
     CHK_EQ( last_idx, s1.raftServer->get_last_log_idx() );
     CHK_NULL( s1.fNet->getSrvToLeave(s1.raftServer.get()).get() );
