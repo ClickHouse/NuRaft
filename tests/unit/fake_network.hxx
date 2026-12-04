@@ -209,6 +209,11 @@ public:
 
     bool isOnline() const { return online; }
 
+    // Clients of this network fail every `send` inline and become abandoned.
+    void setFailSendsInline(bool to) { failSendsInline = to; }
+
+    bool failsSendsInline() const { return failSendsInline; }
+
     void stop();
 
     void shutdown();
@@ -516,6 +521,7 @@ private:
     std::mutex clientsLock;
     std::list< ptr<FakeClient> > staleClients;
     bool online;
+    bool failSendsInline;
 };
 
 class FakeNetworkBase {

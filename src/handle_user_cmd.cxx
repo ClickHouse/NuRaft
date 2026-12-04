@@ -363,6 +363,9 @@ ptr< cmd_result< ptr<buffer> > > raft_server::send_msg_to_leader
     return presult;
 }
 
+// The new client whose first `send` in `auto_fwd_release_rpc_cli` runs on this thread.
+static thread_local const rpc_client* replacement_in_send = nullptr;
+
 void raft_server::auto_fwd_release_rpc_cli( ptr<auto_fwd_pkg> cur_pkg,
                                             ptr<rpc_client> rpc_cli )
 {
@@ -390,6 +393,41 @@ void raft_server::auto_fwd_release_rpc_cli( ptr<auto_fwd_pkg> cur_pkg,
 
     } else {
         // Async mode, send the request in the queue.
+        bool failed_in_send = (rpc_cli.get() == replacement_in_send);
+        bool replaced = false;
+        if (failed_in_send || rpc_cli->is_abandoned()) {
+            // An abandoned client fails a request without sending it: replace it.
+            cur_pkg->rpc_client_in_use_.erase(rpc_cli);
+            rpc_cli.reset();
+            {   auto_lock(auto_fwd_reqs_lock_);
+                if (auto_fwd_reqs_.empty()) return;
+            }
+            // Replacing a replacement that failed inline would recurse once per
+            // waiting request.
+            if (!failed_in_send && leader_ == cur_pkg->leader_id_) {
+                rpc_cli = create_leader_client(cur_pkg->leader_id_);
+            }
+            if (!rpc_cli) {
+                // These requests were never sent.
+                std::list<auto_fwd_req_resp> failed_reqs;
+                {   auto_lock(auto_fwd_reqs_lock_);
+                    failed_reqs.swap(auto_fwd_reqs_);
+                }
+                l.unlock();
+                p_wn( "no client to leader %d (current leader %d), "
+                      "%zu waiting requests failed",
+                      cur_pkg->leader_id_, leader_.load(), failed_reqs.size() );
+                for (auto& ee: failed_reqs) {
+                    ptr<buffer> no_ctx;
+                    ptr<std::exception> no_err;
+                    ee.resp->set_result(no_ctx, no_err, cmd_result_code::NOT_LEADER);
+                }
+                return;
+            }
+            cur_pkg->rpc_client_in_use_.insert(rpc_cli);
+            replaced = true;
+        }
+
         std::unique_lock<std::mutex> ll(auto_fwd_reqs_lock_);
         if (!auto_fwd_reqs_.empty()) {
             auto_fwd_req_resp entry = *auto_fwd_reqs_.begin();
@@ -397,31 +435,6 @@ void raft_server::auto_fwd_release_rpc_cli( ptr<auto_fwd_pkg> cur_pkg,
             p_tr( "found waiting request in the queue, remaining elems %zu",
                   auto_fwd_reqs_.size() );
             ll.unlock();
-
-            if (rpc_cli->is_abandoned()) {
-                // An abandoned client fails the request without sending it.
-                ptr<rpc_client> new_cli = create_leader_client(cur_pkg->leader_id_);
-                cur_pkg->rpc_client_in_use_.erase(rpc_cli);
-                if (!new_cli) {
-                    // Fail the waiting requests here, not one by one through the
-                    // abandoned client's inline error callback.
-                    std::list<auto_fwd_req_resp> failed_reqs;
-                    ll.lock();
-                    failed_reqs.swap(auto_fwd_reqs_);
-                    ll.unlock();
-                    failed_reqs.push_front(entry);
-                    l.unlock();
-                    for (auto& ee: failed_reqs) {
-                        ptr<buffer> no_ctx;
-                        ptr<std::exception> err(
-                            cs_new<rpc_exception>("no client to the leader", ee.req) );
-                        ee.resp->set_result(no_ctx, err, cmd_result_code::FAILED);
-                    }
-                    return;
-                }
-                cur_pkg->rpc_client_in_use_.insert(new_cli);
-                rpc_cli = new_cli;
-            }
 
             rpc_handler handler = std::bind( &raft_server::auto_fwd_resp_handler,
                                              this,
@@ -434,6 +447,12 @@ void raft_server::auto_fwd_release_rpc_cli( ptr<auto_fwd_pkg> cur_pkg,
             // Should be unlocked before calling `send`, as resp handler can be
             // invoked in the same thread in case of error.
             l.unlock();
+            struct send_marker {
+                explicit send_marker(const rpc_client* cli)
+                    : prev_(replacement_in_send) { replacement_in_send = cli; }
+                ~send_marker() { replacement_in_send = prev_; }
+                const rpc_client* prev_;
+            } marker(replaced ? rpc_cli.get() : replacement_in_send);
             rpc_cli->send(entry.req, handler, params->auto_forwarding_req_timeout_);
 
         } else {

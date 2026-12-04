@@ -82,6 +82,7 @@ FakeNetwork::FakeNetwork(const std::string& _endpoint,
     , base(_base)
     , handler(nullptr)
     , online(true)
+    , failSendsInline(false)
 {}
 
 ptr<rpc_client> FakeNetwork::create_client(const std::string& endpoint) {
@@ -408,8 +409,9 @@ void FakeClient::send(ptr<req_msg>& req,
               motherNet->getEndpoint().c_str(),
               dstNet->getEndpoint().c_str(),
               msg_type_to_string( req->get_type() ).c_str() );
-    if (abandoned) {
-        // Like `asio_rpc_client`, an abandoned client fails the request at once.
+    if (abandoned || motherNet->failsSendsInline()) {
+        // Like `asio_rpc_client`: abandoned on failure, fails the request at once.
+        abandoned = true;
         ptr<resp_msg> rsp;
         ptr<rpc_exception> exp( cs_new<rpc_exception>("abandoned client", req) );
         when_done(rsp, exp);
