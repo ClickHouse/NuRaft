@@ -589,6 +589,83 @@ int log_sync_with_async_snapshot_io_test() {
     return 0;
 }
 
+int promotion_keeps_pending_user_ctx_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+
+    // Exclude s3 at first.
+    std::vector<RaftPkg*> pkgs_old = {&s1, &s2};
+    std::vector<RaftPkg*> pkgs_new = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs_new ) );
+    CHK_Z( make_group( pkgs_old ) );
+
+    for (auto& entry: pkgs_new) {
+        RaftPkg* pp = entry;
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        param.use_new_joiner_type_ = true;
+
+        // Avoid snapshot.
+        param.reserved_log_items_ = 1000;
+        param.snapshot_distance_ = 1000;
+        pp->raftServer->update_params(param);
+    }
+
+    const size_t NUM = 10;
+    CHK_Z( append_logs(NUM, s1, pkgs_old) );
+    CHK_Z( add_new_joiner(s1, s3, pkgs_old, pkgs_new) );
+
+    // Set a user context while S3 catches up, and replicate only to S3,
+    // so that the user context is not committed when S3 is promoted.
+    s1.raftServer->set_user_ctx("ctx");
+    ulong ctx_idx = s1.raftServer->get_last_log_idx();
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    for (size_t ii = 0; ii < NUM + 5; ++ii) {
+        s1.fNet->execReqResp(s3_addr);
+    }
+    CHK_EQ( ctx_idx + 1, s1.raftServer->get_last_log_idx() );
+    CHK_GT( ctx_idx, s1.raftServer->get_committed_log_idx() );
+
+    // Commit all.
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    for (size_t ii = 0; ii < 5; ++ii) {
+        s1.fNet->execReqResp();
+    }
+    CHK_Z( wait_for_sm_exec(pkgs_new, COMMIT_TIMEOUT_SEC) );
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    for (size_t ii = 0; ii < 5; ++ii) {
+        s1.fNet->execReqResp();
+    }
+    CHK_Z( wait_for_sm_exec(pkgs_new, COMMIT_TIMEOUT_SEC) );
+
+    for (auto& pp: pkgs_new) {
+        TestSuite::setInfo("server id %d", pp->myId);
+        CHK_EQ( s1.raftServer->get_last_log_idx(),
+                pp->raftServer->get_committed_log_idx() );
+        CHK_FALSE( pp->raftServer->get_srv_config(3)->is_new_joiner() );
+        CHK_EQ( std::string("ctx"), pp->raftServer->get_user_ctx() );
+    }
+
+    print_stats(pkgs_new);
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
 int main(int argc, char** argv) {
     TestSuite ts(argc, argv);
 
@@ -614,6 +691,9 @@ int main(int argc, char** argv) {
 
     ts.doTest( "rejoin with committed state test",
                rejoin_with_committed_state_test );
+
+    ts.doTest( "promotion keeps pending user ctx test",
+               promotion_keeps_pending_user_ctx_test );
 
 #ifdef ENABLE_RAFT_STATS
     _msg("raft stats: ENABLED\n");
