@@ -1231,7 +1231,7 @@ protected:
     bool snapshot_and_compact(ulong committed_idx, bool forced_creation = false);
     bool update_term(ulong term);
     void reconfigure(const ptr<cluster_config>& new_config);
-    void update_target_priority();
+    void update_target_priority(bool mark_leader_alive = true);
     void decay_target_priority();
     bool reconnect_client(peer& p);
     void become_leader();
