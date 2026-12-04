@@ -36,6 +36,10 @@ bool raft_server_handler::force_recreate_peer_rpc(raft_server* srv,
     return config && pp->recreate_rpc(config, *srv->ctx_, true);
 }
 
+void raft_server_handler::age_peer_activity(ptr<peer>& pp, int64_t ms) {
+    pp->last_active_timer_.reset(-ms);
+}
+
 // === FakeNetworkBase
 
 FakeNetworkBase::FakeNetworkBase() {
@@ -368,6 +372,12 @@ ptr<req_msg> FakeNetwork::getFirstPendingReq(const std::string& endpoint) {
     ptr<FakeClient> conn = findClient(endpoint);
     if (!conn || conn->pendingReqs.empty()) return nullptr;
     return conn->pendingReqs.begin()->req;
+}
+
+ptr<resp_msg> FakeNetwork::getFirstPendingResp(const std::string& endpoint) {
+    ptr<FakeClient> conn = findClient(endpoint);
+    if (!conn || conn->pendingResps.empty()) return nullptr;
+    return conn->pendingResps.begin()->resp;
 }
 
 void FakeNetwork::stop() {

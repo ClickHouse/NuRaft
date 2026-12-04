@@ -59,6 +59,7 @@ public:
         , extra_flags_(0x0)
         , rpc_client_id_(0)
         , req_send_time_us_(0)
+        , req_commit_idx_(0)
         {}
 
     __nocopy__(resp_msg);
@@ -119,6 +120,13 @@ public:
     }
     uint64_t get_req_send_time_us() const {
         return req_send_time_us_;
+    }
+
+    void set_req_commit_idx(ulong v) {
+        req_commit_idx_ = v;
+    }
+    ulong get_req_commit_idx() const {
+        return req_commit_idx_;
     }
 
     void set_cb(resp_cb _func) {
@@ -182,6 +190,10 @@ private:
     // Send time of the answered request (steady clock, us).
     // It is not serialized.
     uint64_t req_send_time_us_;
+
+    // Commit index of the answered request.
+    // It is not serialized.
+    ulong req_commit_idx_;
 };
 
 }

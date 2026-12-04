@@ -163,6 +163,10 @@ void raft_server::append_entries_in_bg_exec() {
 }
 
 void raft_server::request_append_entries() {
+    if (role_ != srv_role::leader) {
+        return;
+    }
+
     // Special case:
     //   1) one-node cluster, OR
     //   2) quorum size == 1 (including leader).
@@ -461,22 +465,6 @@ bool raft_server::send_request(ptr<peer>& p,
 
     cb_func::Param param(id_, leader_, p->get_id(), msg.get());
     ctx_->cb_func_.call(cb_func::SentAppendEntriesReq, &param);
-
-    if ( srv_to_leave_ &&
-            srv_to_leave_->get_id() == p->get_id() &&
-            msg->get_commit_idx() >= srv_to_leave_target_idx_ &&
-            !srv_to_leave_->is_stepping_down() ) {
-        // If this is the server to leave, AND
-        // current request's commit index includes
-        // the target log index number, step down and remove it
-        // as soon as we get the corresponding response.
-        srv_to_leave_->step_down();
-        p_in("srv_to_leave_ %d is safe to be erased from peer list, "
-                "log idx %" PRIu64 " commit idx %" PRIu64 ", set flag",
-                srv_to_leave_->get_id(),
-                msg->get_last_log_idx(),
-                msg->get_commit_idx());
-    }
 
     p_tr("sent\n");
     return true;
@@ -1505,20 +1493,34 @@ bool raft_server::try_update_precommit_index(ulong desired, const size_t MAX_ATT
 }
 
 void raft_server::handle_append_entries_resp(resp_msg& resp) {
+    // Only the leader that sent the request may act on its acknowledgement.
+    // A rejection of an earlier term is still used, because the log probe
+    // needs it to move the peer's next log index back.
+    if ( role_ != srv_role::leader ||
+         ( resp.get_accepted() && resp.get_term() != state_->get_term() ) ) {
+        p_db( "ignore append_entries response from peer %d: role %s, "
+              "response term %" PRIu64 ", my term %" PRIu64,
+              resp.get_src(), srv_role_to_string(role_).c_str(),
+              resp.get_term(), state_->get_term() );
+        return;
+    }
+
+    // Before the lookup: it can erase the leaving server from `peers_`.
+    check_srv_to_leave_timeout();
+
     peer_itor it = peers_.find(resp.get_src());
     if (it == peers_.end()) {
         p_in("the response is from an unknown peer %d", resp.get_src());
         return;
     }
 
-    check_srv_to_leave_timeout();
     if ( srv_to_leave_ &&
          srv_to_leave_->get_id() == resp.get_src() &&
-         srv_to_leave_->is_stepping_down() &&
+         resp.get_accepted() &&
+         resp.get_req_commit_idx() >= srv_to_leave_target_idx_ &&
          resp.get_next_idx() > srv_to_leave_target_idx_ ) {
-        // Catch-up is done.
-        p_in("server to be removed %d fully caught up the "
-             "target config log %" PRIu64,
+        p_in("server to be removed %d accepted the commit of the config "
+             "that removes it, config log %" PRIu64,
              srv_to_leave_->get_id(),
              srv_to_leave_target_idx_);
         remove_peer_from_peers(srv_to_leave_);
@@ -1825,7 +1827,9 @@ void raft_server::handle_append_entries_resp(resp_msg& resp) {
         p->consume_deferred_free(resp.get_rpc_client_id());
     }
 
-    if (!config_changing_ && p->get_config().is_new_joiner()) {
+    if ( !config_changing_ &&
+         !is_leave_pending() &&
+         p->get_config().is_new_joiner() ) {
         auto params = ctx_->get_params();
         uint64_t log_sync_stop_gap =
             params->log_sync_stop_gap_ ? params->log_sync_stop_gap_ : 1;
@@ -1917,9 +1921,8 @@ void raft_server::handle_append_entries_resp(resp_msg& resp) {
         need_to_catchup = false;
     }
 
-    // This may not be a leader anymore,
-    // such as the response was sent out long time ago
-    // and the role was updated by UpdateTerm call
+    // A callback called above, such as `GotAppendEntryRespFromPeer`,
+    // can resign this server inline.
     // Try to match up the logs for this peer
     if (role_ == srv_role::leader) {
         if (need_to_catchup) {
@@ -2185,64 +2188,68 @@ void raft_server::notify_log_append_completion(bool ok) {
         return;
     }
 
-    if (role_ == srv_role::leader) {
-        recur_lock(lock_);
-        // Leader: commit the log and send append_entries request, if needed.
-        uint64_t prev_committed_index = quick_commit_index_.load();
-        uint64_t committed_index = get_expected_committed_log_idx();
-        commit( committed_index );
+    ptr<raft_params> params = ctx_->get_params();
+    if (params->parallel_log_appending_) {
+        // Send responses for pipelined append_entries requests whose
+        // entries are now durable, whatever the role: a follower that
+        // became leader still owes them.
+        std::vector<std::pair<ptr<cmd_result<ptr<buffer>>>, cmd_result_code>> resps;
+        {
+            auto_lock(pending_follower_resps_lock_);
+            if (!pending_follower_resps_.empty()) {
+                uint64_t durable_idx = log_store_->last_durable_index();
+                while ( !pending_follower_resps_.empty() &&
+                        pending_follower_resps_.front().last_entry_idx <= durable_idx ) {
+                    pending_follower_resp& entry = pending_follower_resps_.front();
 
-        if (quick_commit_index_ > prev_committed_index) {
-            // Commit index has been changed as a result of log appending.
-            // Send replication messages.
-            request_append_entries_for_all();
-        }
-    } else {
-        ptr<raft_params> params = ctx_->get_params();
-        if (params->parallel_log_appending_) {
-            // Send responses for pipelined append_entries requests whose
-            // entries are now durable.
-            std::vector<std::pair<ptr<cmd_result<ptr<buffer>>>, cmd_result_code>> resps;
-            {
-                auto_lock(pending_follower_resps_lock_);
-                if (!pending_follower_resps_.empty()) {
-                    uint64_t durable_idx = log_store_->last_durable_index();
-                    while ( !pending_follower_resps_.empty() &&
-                            pending_follower_resps_.front().last_entry_idx <= durable_idx ) {
-                        pending_follower_resp& entry = pending_follower_resps_.front();
-
-                        // Redundant check that the entries that became durable are the ones we wrote.
-                        ulong term_in_log_store = log_store_->term_at(entry.last_entry_idx);
-                        if (entry.last_entry_term == 0 || term_in_log_store == entry.last_entry_term) {
-                            resps.emplace_back(std::move(entry.promise), cmd_result_code::OK);
-                        } else {
-                            // This should be impossible because we clear pending_follower_resps_
-                            // when doing log_store_ rollback.
-                            p_er( "term mismatch in async append_entries: "
-                                  "appended entry with idx %" PRIu64 " "
-                                  "term %" PRIu64 ", durable entry has "
-                                  "term %" PRIu64,
-                                  entry.last_entry_idx,
-                                  entry.last_entry_term,
-                                  term_in_log_store);
-                            resps.emplace_back(std::move(entry.promise), cmd_result_code::TERM_MISMATCH);
-                        }
-                        pending_follower_resps_.pop_front();
+                    // Redundant check that the entries that became durable are the ones we wrote.
+                    ulong term_in_log_store = log_store_->term_at(entry.last_entry_idx);
+                    if (entry.last_entry_term == 0 || term_in_log_store == entry.last_entry_term) {
+                        resps.emplace_back(std::move(entry.promise), cmd_result_code::OK);
+                    } else {
+                        // This should be impossible because we clear pending_follower_resps_
+                        // when doing log_store_ rollback.
+                        p_er( "term mismatch in async append_entries: "
+                              "appended entry with idx %" PRIu64 " "
+                              "term %" PRIu64 ", durable entry has "
+                              "term %" PRIu64,
+                              entry.last_entry_idx,
+                              entry.last_entry_term,
+                              term_in_log_store);
+                        resps.emplace_back(std::move(entry.promise), cmd_result_code::TERM_MISMATCH);
                     }
+                    pending_follower_resps_.pop_front();
                 }
             }
-
-            ptr<buffer> empty_buf;
-            ptr<std::exception> no_err;
-            for (auto& p: resps) {
-                p.first->set_result(empty_buf, no_err, p.second);
-            }
         }
 
-        // Wake the blocking-path waiter in `handle_append_entries`.
-        // No-op if nothing waits.
-        ea_follower_log_append_->invoke();
+        ptr<buffer> empty_buf;
+        ptr<std::exception> no_err;
+        for (auto& p: resps) {
+            p.first->set_result(empty_buf, no_err, p.second);
+        }
     }
+
+    if (role_ == srv_role::leader) {
+        recur_lock(lock_);
+        // The role can change while waiting for `lock_`.
+        if (role_ == srv_role::leader) {
+            // Leader: commit the log and send append_entries request, if needed.
+            uint64_t prev_committed_index = quick_commit_index_.load();
+            uint64_t committed_index = get_expected_committed_log_idx();
+            commit( committed_index );
+
+            if (quick_commit_index_ > prev_committed_index) {
+                // Commit index has been changed as a result of log appending.
+                // Send replication messages.
+                request_append_entries_for_all();
+            }
+        }
+    }
+
+    // Wake the blocking-path waiter in `handle_append_entries`.
+    // No-op if nothing waits.
+    ea_follower_log_append_->invoke();
 }
 
 } // namespace nuraft;

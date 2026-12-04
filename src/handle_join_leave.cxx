@@ -75,44 +75,10 @@ ptr<resp_msg> raft_server::handle_add_srv_req(req_msg& req) {
         return resp;
     }
 
-    if (config_changing_) {
-        // the previous config has not committed yet
-        p_wn("previous config has not committed yet");
-        resp->set_result_code(cmd_result_code::CONFIG_CHANGING);
+    cmd_result_code admission = admit_membership_change();
+    if (admission != cmd_result_code::OK) {
+        resp->set_result_code(admission);
         return resp;
-    }
-
-    if (srv_to_join_) {
-        // Adding server is already in progress.
-
-        // Check the last active time of that server.
-        ulong last_active_ms = srv_to_join_->get_active_timer_us() / 1000;
-        p_wn("previous adding server (%d) is in progress, "
-             "last activity: %" PRIu64 " ms ago",
-             srv_to_join_->get_id(),
-             last_active_ms);
-
-        // NOTE:
-        //   If snapshot transmission was in progress, we will follow the
-        //   snapshot timeout. Otherwise, we will follow the response timeout.
-        ulong sync_timeout = (ulong)raft_limits_.response_limit_ *
-                             ctx_->get_params()->heart_beat_interval_;
-        if (srv_to_join_->get_snapshot_sync_ctx()) {
-            sync_timeout = (ulong)get_snapshot_sync_ctx_timeout();
-        }
-
-        if (last_active_ms <= sync_timeout) {
-            resp->set_result_code(cmd_result_code::SERVER_IS_JOINING);
-            return resp;
-        }
-        // Otherwise: activity timeout, reset the server.
-        p_wn("activity timeout (last activity %" PRIu64 " ms ago), start over",
-             last_active_ms);
-
-        cb_func::Param param(id_, leader_, srv_to_join_->get_id());
-        invoke_callback(cb_func::ServerJoinFailed, &param);
-
-        reset_srv_to_join();
     }
 
     conf_to_add_ = std::move(srv_conf);
@@ -130,6 +96,75 @@ ptr<resp_msg> raft_server::handle_add_srv_req(req_msg& req) {
     invite_srv_to_join_cluster();
     resp->accept(log_store_->next_slot());
     return resp;
+}
+
+// One change of the voting set at a time: a change is admitted only when
+// no config change is uncommitted, no server is leaving and no server is joining.
+cmd_result_code raft_server::admit_membership_change() {
+    // The `ServerJoinFailed` callback runs user code, so the checks run
+    // again after it. A join that the callback starts is not abandoned.
+    bool callback_ran = false;
+    while (true) {
+        if (role_ != srv_role::leader || write_paused_) {
+            p_wn("this is not a leader, cannot change the membership");
+            return cmd_result_code::NOT_LEADER;
+        }
+
+        if (config_changing_) {
+            // the previous config has not committed yet
+            p_wn("previous config has not committed yet");
+            return cmd_result_code::CONFIG_CHANGING;
+        }
+
+        check_srv_to_leave_timeout();
+        if (is_leave_pending()) {
+            p_wn("a server has not left yet");
+            return cmd_result_code::SERVER_IS_LEAVING;
+        }
+
+        if (!srv_to_join_) return cmd_result_code::OK;
+
+        // Check the last active time of that server.
+        ulong last_active_ms = srv_to_join_->get_active_timer_us() / 1000;
+        p_wn("previous adding server (%d) is in progress, "
+             "last activity: %" PRIu64 " ms ago",
+             srv_to_join_->get_id(),
+             last_active_ms);
+
+        // NOTE:
+        //   If snapshot transmission was in progress, we will follow the
+        //   snapshot timeout. Otherwise, we will follow the response timeout.
+        ulong sync_timeout = (ulong)raft_limits_.response_limit_ *
+                             ctx_->get_params()->heart_beat_interval_;
+        if (srv_to_join_->get_snapshot_sync_ctx()) {
+            sync_timeout = (ulong)get_snapshot_sync_ctx_timeout();
+        }
+
+        if (callback_ran || last_active_ms <= sync_timeout) {
+            return cmd_result_code::SERVER_IS_JOINING;
+        }
+
+        // Otherwise: activity timeout, reset the server.
+        p_wn("activity timeout (last activity %" PRIu64 " ms ago), start over",
+             last_active_ms);
+
+        int32 joiner_id = srv_to_join_->get_id();
+        reset_srv_to_join();
+
+        cb_func::Param param(id_, leader_, joiner_id);
+        invoke_callback(cb_func::ServerJoinFailed, &param);
+        callback_ran = true;
+    }
+}
+
+// A leave request is in flight, or the removed server has not received
+// the config that removes it yet.
+bool raft_server::is_leave_pending() const {
+    if (srv_to_leave_) return true;
+    for (auto& entry: peers_) {
+        if (entry.second->is_leave_flag_set()) return true;
+    }
+    return false;
 }
 
 void raft_server::invite_srv_to_join_cluster() {
@@ -521,31 +556,9 @@ ptr<resp_msg> raft_server::handle_rm_srv_req(req_msg& req) {
         return resp;
     }
 
-    check_srv_to_leave_timeout();
-    if (srv_to_leave_) {
-        p_wn("previous to-be-removed server %d has not left yet",
-             srv_to_leave_->get_id());
-        resp->set_result_code(cmd_result_code::SERVER_IS_LEAVING);
-        return resp;
-    }
-    // NOTE:
-    //   Although `srv_to_leave_` is not set, we should check if
-    //   there is any peer whose leave flag is set.
-    for (auto& entry: peers_) {
-        ptr<peer> pp = entry.second;
-        if (pp->is_leave_flag_set()) {
-            p_wn("leave flag of server %d is set, but the server "
-                 "has not left yet",
-                 pp->get_id());
-            resp->set_result_code(cmd_result_code::SERVER_IS_LEAVING);
-            return resp;
-        }
-    }
-
-    if (config_changing_) {
-        // the previous config has not committed yet
-        p_wn("previous config has not committed yet");
-        resp->set_result_code(cmd_result_code::CONFIG_CHANGING);
+    cmd_result_code admission = admit_membership_change();
+    if (admission != cmd_result_code::OK) {
+        resp->set_result_code(admission);
         return resp;
     }
 
@@ -619,6 +632,15 @@ ptr<resp_msg> raft_server::handle_leave_cluster_req(req_msg& req) {
 }
 
 void raft_server::handle_leave_cluster_resp(resp_msg& resp) {
+    // `become_follower` clears the leave flag, so only the leadership
+    // that sent the leave request acts on its result.
+    peer_itor pit = peers_.find(resp.get_src());
+    if (pit == peers_.end() || !pit->second->is_leave_flag_set()) {
+        p_wn("no leave request of this leadership to server %d, "
+             "ignore its leave response", resp.get_src());
+        return;
+    }
+
     if (!resp.get_accepted()) {
         p_db("peer doesn't accept to stepping down, stop proceeding");
         return;
@@ -684,6 +706,13 @@ void raft_server::rm_srv_from_cluster(int32 srv_id) {
 
 void raft_server::handle_join_leave_rpc_err(msg_type t_msg, ptr<peer> p) {
     if (t_msg == msg_type::leave_cluster_request) {
+        // Same as in `handle_leave_cluster_resp`.
+        if (!p->is_leave_flag_set()) {
+            p_wn("no leave request of this leadership to server %d, "
+                 "do not remove it", p->get_id());
+            return;
+        }
+
         p_in( "rpc failed for removing server (%d), "
               "will remove this server directly",
               p->get_id() );

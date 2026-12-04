@@ -98,6 +98,8 @@ public:
 
     ptr<req_msg> getFirstPendingReq(const std::string& endpoint);
 
+    ptr<resp_msg> getFirstPendingResp(const std::string& endpoint);
+
     void goesOffline() { online = false; }
 
     void goesOnline() { online =  true; }
@@ -436,6 +438,13 @@ public:
 
     ptr<peer> getServerToJoin(raft_server* srv) {
         return get_srv_to_join(srv);
+    }
+
+    void ageServerToJoinActivity(raft_server* srv, int64_t ms) {
+        ptr<peer> joiner = get_srv_to_join(srv);
+        if (joiner) {
+            age_peer_activity(joiner, ms);
+        }
     }
 
     void handleExtendedResp(raft_server* srv, ptr<resp_msg> resp) {
