@@ -1865,6 +1865,17 @@ void raft_server::become_follower() {
     restart_election_timer();
 }
 
+// A snapshot transfer does not continue into another term or join.
+void raft_server::drop_unfinished_snapshot_transfer() {
+    if ( !state_->is_receiving_snapshot() ||
+         !state_machine_->keeps_received_snapshot_apart() ) {
+        return;
+    }
+    p_in("term %" PRIu64 ", drop the unfinished snapshot transfer "
+         "and clear receiving snapshot flag", state_->get_term());
+    state_->set_receiving_snapshot(false);
+}
+
 bool raft_server::update_term(ulong term) {
     if (term > state_->get_term()) {
         {
@@ -1888,6 +1899,7 @@ bool raft_server::update_term(ulong term) {
         }
         state_->set_voted_for(-1);
         state_->allow_election_timer(true);
+        drop_unfinished_snapshot_transfer();
         election_completed_ = false;
         votes_granted_ = 0;
         votes_responded_ = 0;
