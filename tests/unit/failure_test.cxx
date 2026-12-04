@@ -17,6 +17,7 @@ limitations under the License.
 
 #include "debugging_options.hxx"
 #include "fake_network.hxx"
+#include "handle_custom_notification.hxx"
 #include "raft_package_fake.hxx"
 
 #include "event_awaiter.hxx"
@@ -350,6 +351,123 @@ int force_log_compaction_test() {
     CHK_TRUE(invoked);
 
     print_stats(pkgs);
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+// Sends a custom notification of the given type, term and context from `from`
+// to `to`, the way `create_out_of_log_range_req` does. With `parse_fails`,
+// processing must throw `std::overflow_error`, which `rpc_session` would catch.
+static int send_custom_notification(RaftPkg& from,
+                                    RaftPkg& to,
+                                    custom_notification_msg::type type,
+                                    ulong term,
+                                    ptr<buffer> ctx,
+                                    bool parse_fails = false)
+{
+    custom_notification_msg msg(type);
+    msg.ctx_ = ctx;
+
+    ptr<req_msg> req = cs_new<req_msg>(term,
+                                       msg_type::custom_notification_request,
+                                       from.myId,
+                                       to.myId,
+                                       0,
+                                       from.raftServer->get_last_log_idx(),
+                                       from.raftServer->get_committed_log_idx());
+    req->log_entries().push_back(
+        cs_new<log_entry>(0, msg.serialize(), log_val_type::custom));
+
+    bool responded = false;
+    rpc_handler handler = [&](ptr<resp_msg>& resp, ptr<rpc_exception>&) {
+        responded = resp != nullptr;
+    };
+    ptr<FakeClient> client = from.fNet->findClient(to.myEndpoint);
+    CHK_NONNULL( client.get() );
+    CHK_EQ( 0, from.fNet->getNumPendingReqs(to.myEndpoint) );
+    client->send(req, handler);
+    if (parse_fails) {
+        bool thrown = false;
+        try {
+            from.fNet->delieverReqTo(to.myEndpoint);
+        } catch (const std::overflow_error&) {
+            thrown = true;
+        }
+        CHK_TRUE( thrown );
+        // A request whose processing threw stays queued.
+        CHK_TRUE( from.fNet->makeReqFail(to.myEndpoint) );
+        CHK_FALSE( responded );
+        return 0;
+    }
+    CHK_TRUE( from.fNet->delieverReqTo(to.myEndpoint) );
+    CHK_TRUE( from.fNet->handleRespFrom(to.myEndpoint) );
+    CHK_TRUE( responded );
+    return 0;
+}
+
+// Returns a copy of `buf` without its last byte.
+static ptr<buffer> drop_last_byte(ptr<buffer> buf) {
+    ptr<buffer> ret = buffer::alloc(buf->size() - 1);
+    memcpy(ret->data_begin(), buf->data_begin(), ret->size());
+    return ret;
+}
+
+int custom_notification_context_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    ulong term = s2.raftServer->get_term();
+    CHK_EQ( s1.myId, s2.raftServer->get_leader() );
+
+    const custom_notification_msg::type OOL =
+        custom_notification_msg::out_of_log_range_warning;
+    out_of_log_msg ool_msg;
+    ool_msg.start_idx_of_leader_ = 1;
+    ptr<buffer> ctx = ool_msg.serialize();
+
+    // Without a context, the warning is answered and ignored, even with a newer term.
+    CHK_Z( send_custom_notification(s1, s2, OOL, term + 1, nullptr) );
+    CHK_FALSE( s2.fNet->isServerOutOfLogRange(s2.raftServer.get()) );
+    CHK_EQ( term, s2.raftServer->get_term() );
+    CHK_EQ( s1.myId, s2.raftServer->get_leader() );
+
+    // A context one byte short fails to parse before the warning changes anything.
+    CHK_Z( send_custom_notification(s1, s2, OOL, term + 1, drop_last_byte(ctx), true) );
+    CHK_FALSE( s2.fNet->isServerOutOfLogRange(s2.raftServer.get()) );
+    CHK_EQ( term, s2.raftServer->get_term() );
+    CHK_EQ( s1.myId, s2.raftServer->get_leader() );
+
+    // The same for a backpressure request to the leader: a context with only
+    // the version byte fails to parse before the newer term steps it down.
+    slow_member_backpressure_msg bp_msg(true);
+    CHK_Z( send_custom_notification(s2, s1,
+                                    custom_notification_msg::set_slow_member_backpressure,
+                                    term + 1, drop_last_byte(bp_msg.serialize()), true) );
+    CHK_TRUE( s1.raftServer->is_leader() );
+    CHK_EQ( term, s1.raftServer->get_term() );
+
+    // The warning with its context and a newer term is handled.
+    CHK_Z( send_custom_notification(s1, s2, OOL, term + 1, ctx) );
+    CHK_TRUE( s2.fNet->isServerOutOfLogRange(s2.raftServer.get()) );
+    CHK_EQ( term + 1, s2.raftServer->get_term() );
 
     s1.raftServer->shutdown();
     s2.raftServer->shutdown();
@@ -1999,6 +2117,9 @@ int main(int argc, char** argv) {
 
     ts.doTest( "force log compaction test",
                force_log_compaction_test );
+
+    ts.doTest( "custom notification context test",
+               custom_notification_context_test );
 
     ts.doTest( "uncommitted config for new leader test",
                uncommitted_conf_new_leader_test );
