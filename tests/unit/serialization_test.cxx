@@ -87,6 +87,13 @@ int srv_config_truncated_buffer_test() {
     CHK_EQ( orig.is_learner(), conf->is_learner() );
     CHK_EQ( orig.get_priority(), conf->get_priority() );
 
+    // A terminator in the last byte of the buffer is found.
+    ptr<buffer> last = buffer::alloc(4);
+    memcpy(last->data_begin(), "tcp", 4);
+    buffer_serializer bs(last);
+    CHK_EQ( std::string("tcp"), std::string(bs.get_cstr()) );
+    CHK_EQ( bs.size(), bs.pos() );
+
     return 0;
 }
 
