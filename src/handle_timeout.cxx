@@ -125,10 +125,11 @@ void raft_server::handle_hb_timeout(int32 srv_id) {
 
     if (p->is_leave_flag_set()) {
         // Leave request has been sent but not removed yet,
-        // increase the counter.
+        // increase the counter. The removal config and the progress of
+        // `srv_to_leave_` restart it.
         p->inc_hb_cnt_since_leave();
         int32 cur_cnt = p->get_hb_cnt_since_leave();
-        p_in("peer %d is not responding for %d HBs since leave request",
+        p_in("peer %d is leaving, heartbeat count %d",
              p->get_id(), cur_cnt);
 
         if (cur_cnt >= raft_server::raft_limits_.leave_limit_) {
