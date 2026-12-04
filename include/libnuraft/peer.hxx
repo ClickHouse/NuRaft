@@ -66,8 +66,9 @@ public:
         , snp_sync_ctx_(nullptr)
         , lock_()
         , long_pause_warnings_(0)
-        , network_recoveries_(0)
-        , manual_free_(false)
+        , long_pause_window_start_us_(0)
+        , long_pause_suppressed_since_us_(0)
+        , long_pause_suppressed_(false)
         , rpc_errs_(0)
         , stale_rpc_responses_(0)
         , last_sent_idx_(0)
@@ -93,6 +94,7 @@ public:
         reset_ls_timer();
         reset_resp_timer();
         reset_active_timer();
+        set_long_pause_window_start_us(timer_helper::get_timeofday_us());
     }
 
     __nocopy__(peer);
@@ -278,13 +280,24 @@ public:
     void inc_long_pause_warnings()      { long_pause_warnings_.fetch_add(1); }
     int32 get_long_puase_warnings()     { return long_pause_warnings_; }
 
-    void reset_recovery_cnt()       { network_recoveries_ = 0; }
-    void inc_recovery_cnt()         { network_recoveries_.fetch_add(1); }
-    int32 get_recovery_cnt() const  { return network_recoveries_; }
+    // Start of the current window of the long pause warnings.
+    void set_long_pause_window_start_us(uint64_t v) {
+        long_pause_window_start_us_ = v;
+    }
+    uint64_t get_long_pause_window_start_us() const {
+        return long_pause_window_start_us_;
+    }
 
-    void reset_manual_free()    { manual_free_ = false; }
-    void set_manual_free()      { manual_free_ = true; }
-    bool is_manual_free()       { return manual_free_; }
+    // Set when the window's budget runs out, until a fast reply.
+    void set_long_pause_suppressed(uint64_t v) {
+        long_pause_suppressed_since_us_ = v;
+        long_pause_suppressed_ = true;
+    }
+    void reset_long_pause_suppressed() { long_pause_suppressed_ = false; }
+    bool is_long_pause_suppressed() const { return long_pause_suppressed_; }
+    uint64_t get_long_pause_suppressed_since_us() const {
+        return long_pause_suppressed_since_us_;
+    }
 
     bool recreate_rpc(ptr<srv_config>& config,
                       context& ctx,
@@ -321,9 +334,11 @@ public:
     bool is_stepping_down() const   { return stepping_down_.load(); }
 
     void set_leave_flag()           { leave_requested_= true; }
+    void reset_leave_flag()         { leave_requested_ = false; }
     bool is_leave_flag_set() const  { return leave_requested_.load(); }
 
     void inc_hb_cnt_since_leave()           { hb_cnt_since_leave_.fetch_add(1); }
+    void reset_hb_cnt_since_leave()         { hb_cnt_since_leave_ = 0; }
     int32 get_hb_cnt_since_leave() const    { return hb_cnt_since_leave_; }
 
     void schedule_reconnection() {
@@ -494,6 +509,7 @@ private:
                            ptr<rpc_result>& pending_result,
                            bool streaming,
                            size_t req_size_bytes,
+                           uint64_t req_send_time_us,
                            ptr<resp_msg>& resp,
                            ptr<rpc_exception>& err);
 
@@ -633,20 +649,26 @@ private:
     timer_helper last_active_timer_;
 
     /**
-     * Counter of long pause warnings.
+     * Number of "skipped sending" warnings logged in the current window.
      */
     std::atomic<int32> long_pause_warnings_;
 
     /**
-     * Counter of recoveries after long pause.
+     * Start of the current window of the long pause warnings
+     * (timer_helper::get_timeofday_us(), steady clock).
      */
-    std::atomic<int32> network_recoveries_;
+    std::atomic<uint64_t> long_pause_window_start_us_;
 
     /**
-     * `true` if user manually clear the `busy_flag_` before
-     * getting response from this server.
+     * When the window's budget ran out (steady clock).
+     * It remains after `long_pause_suppressed_` is cleared.
      */
-    std::atomic<bool> manual_free_;
+    std::atomic<uint64_t> long_pause_suppressed_since_us_;
+
+    /**
+     * `true` from the moment the budget ran out until a fast reply.
+     */
+    std::atomic<bool> long_pause_suppressed_;
 
     /**
      * For tracking RPC error.

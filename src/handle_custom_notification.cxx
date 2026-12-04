@@ -212,15 +212,29 @@ ptr<resp_msg> raft_server::handle_out_of_log_msg(req_msg& req,
                                                  ptr<custom_notification_msg> msg,
                                                  ptr<resp_msg> resp)
 {
+    if (!msg->ctx_) {
+        p_er("[OUT OF LOG RANGE] got warning from peer %d without context",
+             req.get_src());
+        return resp;
+    }
+
+    ptr<out_of_log_msg> ool_msg = out_of_log_msg::deserialize(*msg->ctx_);
+
     static timer_helper msg_timer(5000000);
     int log_lv = msg_timer.timeout_and_reset() ? L_WARN : L_TRACE;
+
+    if (req.get_term() < state_->get_term()) {
+        p_wn("ignore out of log range warning from %d with stale term %" PRIu64
+             ", my term %" PRIu64,
+             req.get_src(), req.get_term(), state_->get_term());
+        return resp;
+    }
 
     // As it is a special form of heartbeat, need to update term.
     update_term(req.get_term());
 
     out_of_log_range_ = true;
 
-    ptr<out_of_log_msg> ool_msg = out_of_log_msg::deserialize(*msg->ctx_);
     p_lv(log_lv, "this node is out of log range. leader's start index: %" PRIu64 ", "
          "my last index: %" PRIu64,
          ool_msg->start_idx_of_leader_,
@@ -230,6 +244,8 @@ ptr<resp_msg> raft_server::handle_out_of_log_msg(req_msg& req,
     if ( req.get_term() == state_->get_term() &&
          role_ == srv_role::follower ) {
         restart_election_timer();
+        // A warning from the leader means it is alive: deny pre-votes.
+        hb_alive_ = true;
     }
 
     cb_func::Param param(id_, leader_);
@@ -245,6 +261,13 @@ ptr<resp_msg> raft_server::handle_leadership_takeover
                              ptr<custom_notification_msg> msg,
                              ptr<resp_msg> resp )
 {
+    if (req.get_term() < state_->get_term()) {
+        p_wn("ignore leadership takeover request from %d with stale term %" PRIu64
+             ", my term %" PRIu64,
+             req.get_src(), req.get_term(), state_->get_term());
+        return resp;
+    }
+
     if (is_leader()) {
         p_er("got leadership takeover request from peer %d, "
              "I'm already a leader", req.get_src());
@@ -302,6 +325,9 @@ ptr<resp_msg> raft_server::handle_slow_member_backpressure_request
         return resp;
     }
 
+    ptr<slow_member_backpressure_msg> bp_msg =
+        slow_member_backpressure_msg::deserialize(*msg->ctx_);
+
     if (req.get_term() < state_->get_term()) {
         // An old term means the sender is behind, so its view of who leads
         // is not to be trusted either. Only the leader applies the setting,
@@ -313,13 +339,10 @@ ptr<resp_msg> raft_server::handle_slow_member_backpressure_request
     }
 
     // A newer term proves that this server is behind, and that it is not the
-    // leader any more even if it still thinks so. Step down before looking at
+    // leader any more even if it still thinks so. Step down before acting on
     // the request, so that a deposed leader does not apply a setting only a
     // leader may hold.
     update_term(req.get_term());
-
-    ptr<slow_member_backpressure_msg> bp_msg =
-        slow_member_backpressure_msg::deserialize(*msg->ctx_);
 
     if (is_leader()) {
         // A follower asks this leader to change the setting. Only the leader
@@ -360,8 +383,9 @@ void raft_server::handle_custom_notification_resp(resp_msg& resp) {
     //       and start the transfer from the beginning. The probe counter is
     //       reset in both cases, as it always was: the response proves that
     //       the peer can be reached.
-    if (resp.get_next_idx() > p->get_next_log_idx()) {
-        p->set_next_log_idx(resp.get_next_idx());
+    ulong next_idx = cap_peer_next_idx(resp.get_next_idx());
+    if (next_idx > p->get_next_log_idx()) {
+        p->set_next_log_idx(next_idx);
     }
     p->reset_cnt_backward_log_probe();
 }

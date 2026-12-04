@@ -525,12 +525,6 @@ void raft_server::shutdown() {
 
     p_in("sent stop signal to the commit thread.");
 
-    // Cancel all scheduler tasks.
-    // TODO: how do we guarantee all tasks are done?
-    cancel_schedulers();
-
-    p_in("cancelled all schedulers.");
-
     // Wait until background commit thread terminates.
     while (!commit_bg_stopped_) {
         {   std::unique_lock<std::mutex> commit_lock(commit_cv_lock_);
@@ -539,7 +533,27 @@ void raft_server::shutdown() {
         std::this_thread::yield();
     }
 
+    // A global worker commits under `commit_lock_`, and a later commit
+    // sees `stopping_` before its first entry.
+    {   std::lock_guard<std::mutex> l(commit_lock_);
+    }
+
     p_in("commit thread stopped.");
+
+    // Cancel all scheduler tasks and the server to join/leave. Nothing adds a
+    // peer after this: no commit runs, and the RPC and timer handlers check
+    // `stopping_`.
+    {   recur_lock(lock_);
+        cancel_schedulers();
+        if (srv_to_join_) {
+            reset_srv_to_join();
+        }
+        if (srv_to_leave_) {
+            reset_srv_to_leave();
+        }
+    }
+
+    p_in("cancelled all schedulers.");
 
     drop_all_pending_commit_elems();
 
@@ -558,14 +572,6 @@ void raft_server::shutdown() {
     }
 
     p_in("reset all pointers.");
-
-    // Server to join/leave.
-    if (srv_to_join_) {
-        reset_srv_to_join();
-    }
-    if (srv_to_leave_) {
-        reset_srv_to_leave();
-    }
 
     // Wait for BG commit thread.
     if (bg_commit_thread_.joinable()) {
@@ -966,6 +972,10 @@ bool raft_server::is_stale_rpc_result(ptr<resp_msg>& resp,
 
 void raft_server::handle_peer_resp(ptr<resp_msg>& resp, ptr<rpc_exception>& err) {
     recur_lock(lock_);
+    if (stopping_) {
+        p_in("server is shutting down, ignore the RPC result");
+        return;
+    }
 
     ptr<peer> source_peer;
     if (resp) {
@@ -1071,6 +1081,27 @@ void raft_server::handle_peer_resp(ptr<resp_msg>& resp, ptr<rpc_exception>& err)
             pp->set_recovered();
             pp->reset_rpc_errs();
             pp->reset_resp_timer();
+
+            // A fast reply clears `suppressed` with a single line.
+            // It does not refill the budget of the current window.
+            if ( resp->get_type() == msg_type::append_entries_response &&
+                 pp->is_long_pause_suppressed() ) {
+                uint64_t cur_us = timer_helper::get_timeofday_us();
+                uint64_t latency_us = cur_us - resp->get_req_send_time_us();
+                if ( latency_us <= (uint64_t)ctx_->get_params()
+                                        ->heart_beat_interval_ * 1000 ) {
+                    pp->reset_long_pause_suppressed();
+                    p_wn( "recovered from long pause to peer %d, "
+                          "suppressed %d ms, %d warnings this window, "
+                          "response in %d ms",
+                          resp->get_src(),
+                          (int32)( ( cur_us -
+                                     pp->get_long_pause_suppressed_since_us() )
+                                   / 1000 ),
+                          pp->get_long_puase_warnings(),
+                          (int32)( latency_us / 1000 ) );
+                }
+            }
         }
     }
 
@@ -1081,7 +1112,8 @@ void raft_server::handle_peer_resp(ptr<resp_msg>& resp, ptr<rpc_exception>& err)
         if (update_term_succ) return;
     }
 
-    // ignore the response that with lower term for safety
+    // A higher term steps this server down above. A response of an earlier
+    // term is passed on, and each handler decides whether it may act on it.
     switch (resp->get_type())
     {
     case msg_type::pre_vote_response:
@@ -1242,6 +1274,7 @@ void raft_server::become_leader() {
              precommit_index_.load(),
              log_store_->next_slot() - 1);
         ptr<snapshot> nil_snp;
+        uint64_t cur_us = timer_helper::get_timeofday_us();
         for (peer_itor it = peers_.begin(); it != peers_.end(); ++it) {
             ptr<peer> pp = it->second;
             clear_snapshot_sync_ctx(*pp);
@@ -1254,6 +1287,12 @@ void raft_server::become_leader() {
 
             pp->set_next_log_idx(log_store_->next_slot());
             pp->set_next_log_idx_floor(0);
+            // Count a peer only for what it acknowledges in this term.
+            pp->set_matched_idx(0);
+            // A new term starts with a fresh budget of the warnings.
+            pp->reset_long_pause_warnings();
+            pp->set_long_pause_window_start_us(cur_us);
+            pp->reset_long_pause_suppressed();
             pp->reset_stream();
             enable_hb_for_peer(*pp);
             pp->set_recovered();
@@ -1265,25 +1304,25 @@ void raft_server::become_leader() {
             }
         }
 
-        // If there are uncommitted logs, search if conf log exists.
+        // Search the entries that the state machine has not applied yet
+        // (some of them can be committed already) for a newer config.
+        // The current config can be ahead of the state machine: after a
+        // restart, on a server that has just joined, or after force
+        // recovery. So the scan starts after it, and an entry with the
+        // same index does not replace it, as in `commit_conf`.
         ptr<cluster_config> last_config = get_config();
 
-        ulong s_idx = sm_commit_index_ + 1;
+        ulong s_idx = std::max( std::max( sm_commit_index_ + 1,
+                                          log_store_->start_index() ),
+                                last_config->get_log_idx() + 1 );
         ulong e_idx = log_store_->next_slot();
         for (ulong ii = s_idx; ii < e_idx; ++ii) {
             if (!log_store_->is_conf(ii))
                 continue;
 
+            assert(last_config->get_log_idx() < ii);
             ptr<log_entry> le = log_store_->entry_at(ii);
-            if (last_config->get_log_idx() > ii)
-            {
-                p_in("Currently assigned config is newer than some "
-                     "uncomitted config. This can only happen during startup or "
-                     "force recovery. If that is not the case, this is a bug.");
-                break;
-            }
-
-            p_in("found uncommitted config at %" PRIu64 ", size %zu",
+            p_in("found unapplied config at %" PRIu64 ", size %zu",
                  ii, le->get_buf().size());
             last_config = cluster_config::deserialize(le->get_buf());
         }
@@ -1303,6 +1342,7 @@ void raft_server::become_leader() {
         p_in("[BECOME LEADER] appended new config at %" PRIu64,
              index_at_becoming_leader_.load());
         config_changing_ = true;
+        uncommitted_config_ = last_config_cloned;
     }
 
     // The slow member backpressure lasts for one leadership, so a server that
@@ -1429,7 +1469,7 @@ void raft_server::check_leadership_transfer() {
         ptr<peer> peer_elem = entry.second;
         const srv_config& s_conf = peer_elem->get_config();
         int32 cur_priority = s_conf.get_priority();
-        if (cur_priority > max_priority) {
+        if (cur_priority > max_priority && is_regular_member(peer_elem)) {
             max_priority = cur_priority;
             successor_id = s_conf.get_id();
         }
@@ -1519,7 +1559,7 @@ void raft_server::yield_leadership(bool immediate_yield,
     if (successor_id >= 0) {
         // If successor is given, find that one.
         auto entry = peers_.find(successor_id);
-        if (entry != peers_.end()) {
+        if (entry != peers_.end() && is_regular_member(entry->second)) {
             int32 srv_id = entry->first;
             ptr<peer>& pp = entry->second;
             max_priority = pp->get_config().get_priority();
@@ -1538,6 +1578,7 @@ void raft_server::yield_leadership(bool immediate_yield,
             uint64_t pp_last_resp_ms = pp->get_resp_timer_us() / 1000;
 
             if ( srv_id != id_ &&
+                 is_regular_member(pp) &&
                  pp_last_resp_ms <= hb_interval_ms &&
                  pp->get_config().get_priority() > max_priority ) {
                 max_priority = pp->get_config().get_priority();
@@ -1771,6 +1812,27 @@ void raft_server::become_follower() {
                  sync_ctx->is_async_snapshot_transfer_started() ) {
                 clear_snapshot_sync_ctx(*it->second);
             }
+
+            // A leave request belongs to the leadership that sent it.
+            it->second->reset_leave_flag();
+            it->second->reset_hb_cnt_since_leave();
+            ptr<req_msg> rsv_msg = it->second->get_rsv_msg();
+            if ( rsv_msg &&
+                 rsv_msg->get_type() == msg_type::leave_cluster_request ) {
+                it->second->set_rsv_msg(nullptr, nullptr);
+            }
+        }
+
+        if (srv_to_leave_) {
+            if (get_config()->get_server(srv_to_leave_->get_id())) {
+                p_in("server %d is still a member, clearing srv_to_leave_",
+                     srv_to_leave_->get_id());
+                srv_to_leave_.reset();
+                srv_to_leave_target_idx_ = 0;
+            } else {
+                remove_peer_from_peers(srv_to_leave_);
+                reset_srv_to_leave();
+            }
         }
 
         if (srv_to_join_)
@@ -1883,6 +1945,10 @@ ptr<resp_msg> raft_server::handle_ext_msg(req_msg& req, std::unique_lock<std::re
 
 void raft_server::handle_ext_resp(ptr<resp_msg>& resp, ptr<rpc_exception>& err) {
     recur_lock(lock_);
+    if (stopping_) {
+        p_in("server is shutting down, ignore the extended RPC result");
+        return;
+    }
 
     ptr<peer> source_peer;
     if (resp) {
@@ -2013,8 +2079,29 @@ void raft_server::handle_ext_resp_err(rpc_exception& err) {
 }
 
 void raft_server::on_retryable_req_err(ptr<peer>& p, ptr<req_msg>& req) {
+    recur_lock(lock_);
     p_db( "retry the request %s for %d",
           msg_type_to_string(req->get_type()).c_str(), p->get_id() );
+    // Same as in `handle_leave_cluster_resp`.
+    if ( req->get_type() == msg_type::leave_cluster_request &&
+         !p->is_leave_flag_set() ) {
+        p_in("no leave request of this leadership to server %d, "
+             "do not retry it", p->get_id());
+        return;
+    }
+    if (p == srv_to_join_) {
+        if (stopping_) return;
+        // The failed client may not be dropped yet, and nothing else
+        // reconnects the server being added.
+        ptr<srv_config> s_config =
+            srv_config::deserialize( *p->get_config().serialize() );
+        if ( !p->recreate_rpc(s_config, *ctx_, true) ||
+             p->need_to_reconnect() ) {
+            p_wn("cannot connect to the new coming server (%d)", p->get_id());
+            handle_join_leave_rpc_err(req->get_type(), p);
+            return;
+        }
+    }
     if (p->make_busy()) {
         p->send_req(p, req, ex_resp_handler_);
     } else {
@@ -2053,11 +2140,26 @@ ulong raft_server::term_for_log(ulong log_idx) {
     return last_snapshot->get_last_log_term();
 }
 
-void raft_server::set_user_ctx(const std::string& ctx) {
-    // Clone current cluster config.
+ptr<cluster_config> raft_server::clone_latest_config() const {
     ptr<cluster_config> c_conf = get_config();
+    if (uncommitted_config_) {
+        p_in("uncommitted config exists at log %" PRIu64 ", prev log %" PRIu64,
+             uncommitted_config_->get_log_idx(),
+             uncommitted_config_->get_prev_log_idx());
+        c_conf = uncommitted_config_;
+    }
     ptr<buffer> enc_conf = c_conf->serialize();
-    ptr<cluster_config> cloned_config = cluster_config::deserialize(*enc_conf);
+    return cluster_config::deserialize(*enc_conf);
+}
+
+void raft_server::set_user_ctx(const std::string& ctx) {
+    recur_lock(lock_);
+    if (role_ != srv_role::leader || write_paused_) {
+        p_er("cannot set user context: this node is not a leader");
+        return;
+    }
+
+    ptr<cluster_config> cloned_config = clone_latest_config();
 
     // Create a log for new configuration, it should be replicated.
     cloned_config->set_log_idx(log_store_->next_slot());
@@ -2070,6 +2172,10 @@ void raft_server::set_user_ctx(const std::string& ctx) {
                              log_val_type::conf,
                              timer_helper::get_timeofday_us() );
     store_log_entry(entry);
+
+    // A user context change does not set `config_changing_`.
+    uncommitted_config_ = cloned_config;
+
     request_append_entries();
 }
 
@@ -2115,15 +2221,18 @@ void raft_server::get_srv_config_all
 }
 
 bool raft_server::update_srv_config(const srv_config& new_config) {
-    if (!is_leader()) {
+    recur_lock(lock_);
+    if (role_ != srv_role::leader || write_paused_) {
         p_er("cannot update server config: this node is not a leader");
         return false;
     }
 
-    // Clone current cluster config.
-    ptr<cluster_config> c_conf = get_config();
-    ptr<buffer> enc_conf = c_conf->serialize();
-    ptr<cluster_config> cloned_config = cluster_config::deserialize(*enc_conf);
+    if (config_changing_) {
+        p_wn("cannot update server config: previous config has not committed yet");
+        return false;
+    }
+
+    ptr<cluster_config> cloned_config = clone_latest_config();
 
     // Create a log for new configuration, it should be replicated.
     cloned_config->set_log_idx(log_store_->next_slot());
@@ -2171,6 +2280,8 @@ bool raft_server::update_srv_config(const srv_config& new_config) {
                              log_val_type::conf,
                              timer_helper::get_timeofday_us() );
     store_log_entry(entry);
+    config_changing_ = true;
+    uncommitted_config_ = cloned_config;
     request_append_entries();
 
     p_in("appended new server config for server %d",

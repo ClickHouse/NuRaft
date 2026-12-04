@@ -511,7 +511,14 @@ void raft_server::commit_conf(ulong idx_to_commit,
     p_in( "config at index %" PRIu64 " is committed, prev config log idx %" PRIu64 "",
           new_conf->get_log_idx(), cur_conf->get_log_idx() );
 
-    config_changing_ = false;
+    // A config entry appended after this one may still be pending.
+    if ( uncommitted_config_ &&
+         idx_to_commit >= uncommitted_config_->get_log_idx() ) {
+        uncommitted_config_.reset();
+    }
+    if (!uncommitted_config_) {
+        config_changing_ = false;
+    }
     if (cur_conf->get_log_idx() < new_conf->get_log_idx()) {
         // WARNING: Should not overwrite newer config with older one.
         ctx_->state_mgr_->save_config(*new_conf);
@@ -987,12 +994,13 @@ void raft_server::reconfigure(const ptr<cluster_config>& new_config) {
             im_learner_ = (*it)->is_learner();
             steps_to_down_ = 0;
             if (!(*it)->is_new_joiner() &&
-                role_ == srv_role::follower &&
                 state_->is_catching_up()) {
                 // Except for new joiner type, if this server is added
-                // to the cluster config, that means the sync is done.
-                // Start election timer without waiting for
-                // the next append_entries message.
+                // to the cluster config, that means the sync is done,
+                // also on a server that has become the leader before
+                // applying this config. Start election timer without
+                // waiting for the next append_entries message (a leader
+                // does not start it).
                 //
                 // If this server is a new joiner, `catching_up_` flag
                 // will be cleared when it becomes a regular member,
@@ -1108,7 +1116,8 @@ void raft_server::reconfigure(const ptr<cluster_config>& new_config) {
             // commit index, S3 will be just force removed.
             const ptr<peer>& pp = pit->second;
 
-            if (role_ == srv_role::leader && srv_to_leave_) {
+            if (role_ == srv_role::leader && srv_to_leave_ &&
+                srv_to_leave_->get_id() == srv_removed) {
                 // If leader, keep the to-be-removed server in peer list
                 // until 1) catch-up is done, or 2) timeout.
                 p_in("srv_to_leave_: %d", srv_to_leave_->get_id());
@@ -1117,12 +1126,10 @@ void raft_server::reconfigure(const ptr<cluster_config>& new_config) {
                     p_in("srv_to_leave_ has snapshot context, destroy it");
                     clear_snapshot_sync_ctx(*srv_to_leave_);
                 }
-
-                // However, if `srv_to_leave_` is NULL,
-                // it is replaying old config. We can remove it
-                // immediately without setting `srv_to_leave_`.
-
             } else {
+                // Not the leader, or `srv_to_leave_` is NULL or another
+                // server, so nothing waits for the catch-up or the leave
+                // timeout of this server. Remove it now.
                 if (!srv_to_leave_) {
                     p_in("srv_to_leave_ is currently empty "
                          "on config for removing %d",

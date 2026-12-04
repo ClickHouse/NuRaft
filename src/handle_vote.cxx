@@ -197,6 +197,11 @@ void raft_server::request_prevote() {
 }
 
 void raft_server::initiate_vote(bool force_vote) {
+    if (im_learner_) {
+        p_wn("this server is a learner, will not initiate vote");
+        return;
+    }
+
     int grace_period = ctx_->get_params()->grace_period_of_lagging_state_machine_;
     ulong cur_term = state_->get_term();
     if ( !force_vote &&
@@ -314,14 +319,21 @@ void raft_server::request_vote(bool force_vote) {
 }
 
 ptr<resp_msg> raft_server::handle_vote_req(req_msg& req) {
+    const ulong last_log_idx = log_store_->next_slot() - 1;
+    // An empty, fully compacted log store returns a dummy entry with
+    // term zero. Its logical last index is still the snapshot boundary.
+    // Use the same snapshot-aware lookup as outgoing RequestVote so
+    // compaction cannot make an older candidate appear more up to date.
+    const ulong last_log_term = term_for_log(last_log_idx);
+
     p_in("[VOTE REQ] my role %s, from peer %d, "
          "log term: req %" PRIu64 " / mine %" PRIu64 "\n"
          "last idx: req %" PRIu64 " / mine %" PRIu64
          ", term: req %" PRIu64 " / mine %" PRIu64 "\n"
          "priority: target %d / mine %d, voted_for %d",
          srv_role_to_string(role_).c_str(),
-         req.get_src(), req.get_last_log_term(), log_store_->last_entry()->get_term(),
-         req.get_last_log_idx(), log_store_->next_slot()-1,
+         req.get_src(), req.get_last_log_term(), last_log_term,
+         req.get_last_log_idx(), last_log_idx,
          req.get_term(), state_->get_term(),
          target_priority_, my_priority_, state_->get_voted_for());
 
@@ -332,9 +344,9 @@ ptr<resp_msg> raft_server::handle_vote_req(req_msg& req) {
                           req.get_src() ) );
 
     bool log_okay =
-        req.get_last_log_term() > log_store_->last_entry()->get_term() ||
-        ( req.get_last_log_term() == log_store_->last_entry()->get_term() &&
-          log_store_->next_slot() - 1 <= req.get_last_log_idx() );
+        req.get_last_log_term() > last_log_term ||
+        ( req.get_last_log_term() == last_log_term &&
+          last_log_idx <= req.get_last_log_idx() );
 
     bool grant =
         req.get_term() == state_->get_term() &&
@@ -486,6 +498,16 @@ void raft_server::handle_prevote_resp(resp_msg& resp) {
              "ignore it.",
              resp.get_src(), srv_role_to_string(role_).c_str(),
              resp.get_term(), pre_vote_.term_);
+        return;
+    }
+
+    if ( role_ != srv_role::candidate ||
+         pre_vote_.term_ != state_->get_term() ) {
+        // This pre-vote has ended: a leader was accepted or the term moved on.
+        p_in("[PRE-VOTE RESP] from peer %d, pre-vote term %" PRIu64 " has ended, "
+             "my role %s, term %" PRIu64 ". ignore it.",
+             resp.get_src(), pre_vote_.term_,
+             srv_role_to_string(role_).c_str(), state_->get_term());
         return;
     }
 
