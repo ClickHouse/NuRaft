@@ -525,12 +525,6 @@ void raft_server::shutdown() {
 
     p_in("sent stop signal to the commit thread.");
 
-    // Cancel all scheduler tasks.
-    // TODO: how do we guarantee all tasks are done?
-    cancel_schedulers();
-
-    p_in("cancelled all schedulers.");
-
     // Wait until background commit thread terminates.
     while (!commit_bg_stopped_) {
         {   std::unique_lock<std::mutex> commit_lock(commit_cv_lock_);
@@ -539,7 +533,27 @@ void raft_server::shutdown() {
         std::this_thread::yield();
     }
 
+    // A global worker commits under `commit_lock_`, and a later commit
+    // sees `stopping_` before its first entry.
+    {   std::lock_guard<std::mutex> l(commit_lock_);
+    }
+
     p_in("commit thread stopped.");
+
+    // Cancel all scheduler tasks and the server to join/leave. Nothing adds a
+    // peer after this: no commit runs, and the RPC and timer handlers check
+    // `stopping_`.
+    {   recur_lock(lock_);
+        cancel_schedulers();
+        if (srv_to_join_) {
+            reset_srv_to_join();
+        }
+        if (srv_to_leave_) {
+            reset_srv_to_leave();
+        }
+    }
+
+    p_in("cancelled all schedulers.");
 
     drop_all_pending_commit_elems();
 
@@ -558,14 +572,6 @@ void raft_server::shutdown() {
     }
 
     p_in("reset all pointers.");
-
-    // Server to join/leave.
-    if (srv_to_join_) {
-        reset_srv_to_join();
-    }
-    if (srv_to_leave_) {
-        reset_srv_to_leave();
-    }
 
     // Wait for BG commit thread.
     if (bg_commit_thread_.joinable()) {
@@ -966,6 +972,10 @@ bool raft_server::is_stale_rpc_result(ptr<resp_msg>& resp,
 
 void raft_server::handle_peer_resp(ptr<resp_msg>& resp, ptr<rpc_exception>& err) {
     recur_lock(lock_);
+    if (stopping_) {
+        p_in("server is shutting down, ignore the RPC result");
+        return;
+    }
 
     ptr<peer> source_peer;
     if (resp) {
@@ -1778,6 +1788,7 @@ void raft_server::become_follower() {
     // stop hb for all peers
     p_in("[BECOME FOLLOWER] term %" PRIu64 "", state_->get_term());
     ptr<raft_params> params = ctx_->get_params();
+    const bool was_candidate = role_ == srv_role::candidate;
 
     // Only a leader acts on the slow member backpressure, so a server that is
     // no longer the leader must not keep reporting it as on. Together with the
@@ -1862,6 +1873,21 @@ void raft_server::become_follower() {
         //       executed regardless of the role.
     }
 
+    if (was_candidate) {
+        // Leaving the candidate role ends the pre-vote: reset it, and drop its
+        // answers still in flight with a new client for every peer, voter or not.
+        pre_vote_.reset(state_->get_term());
+        ptr<cluster_config> c_config = get_config();
+        for (auto& entry: peers_) {
+            ptr<peer> pp = entry.second;
+            ptr<srv_config> s_config = c_config->get_server(pp->get_id());
+            if (!s_config) continue;
+            p_in("reset RPC client for peer %d, as the pre-vote has ended",
+                 pp->get_id());
+            pp->recreate_rpc(s_config, *ctx_, true);
+        }
+    }
+
     restart_election_timer();
 }
 
@@ -1935,6 +1961,10 @@ ptr<resp_msg> raft_server::handle_ext_msg(req_msg& req, std::unique_lock<std::re
 
 void raft_server::handle_ext_resp(ptr<resp_msg>& resp, ptr<rpc_exception>& err) {
     recur_lock(lock_);
+    if (stopping_) {
+        p_in("server is shutting down, ignore the extended RPC result");
+        return;
+    }
 
     ptr<peer> source_peer;
     if (resp) {
@@ -2213,8 +2243,9 @@ bool raft_server::update_srv_config(const srv_config& new_config) {
         return false;
     }
 
-    if (config_changing_) {
-        p_wn("cannot update server config: previous config has not committed yet");
+    cmd_result_code admission = admit_membership_change();
+    if (admission != cmd_result_code::OK) {
+        p_wn("cannot update server config: refused with code %d", (int)admission);
         return false;
     }
 

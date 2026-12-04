@@ -255,6 +255,11 @@ public:
     /**
      * Add a new server to the current cluster.
      * Only leader will accept this operation.
+     * It is rejected while another membership change is pending, with
+     * `CONFIG_CHANGING`, `SERVER_IS_LEAVING` or `SERVER_IS_JOINING`.
+     * A join with no activity within its sync timeout is abandoned instead,
+     * and its `ServerJoinFailed` callback runs inside this call, on the
+     * caller's thread, with the server lock held.
      * Note that this is an asynchronous task so that needs more network
      * communications. Returning this function does not guarantee
      * adding the server.
@@ -268,6 +273,8 @@ public:
     /**
      * Remove a server from the current cluster.
      * Only leader will accept this operation.
+     * It is rejected while another membership change is pending,
+     * the same as `add_srv`.
      * The same as `add_srv`, this is also an asynchronous task.
      *
      * @param srv_id ID of server to remove.
@@ -295,6 +302,8 @@ public:
      * Flip learner flag of given server.
      * Learner will be excluded from the quorum.
      * Only leader will accept this operation.
+     * It is rejected while another membership change is pending,
+     * the same as `add_srv`.
      * This is also an asynchronous task.
      *
      * @param srv_id ID of the server to set as a learner.
@@ -412,8 +421,9 @@ public:
      *     priority to 0, or we're not a leader and broadcast_when_leader_exists = true.
      *     We have sent messages to other peers about priority change but haven't
      *     committed this change.
-     * @return IGNORED If we're not a leader and broadcast_when_leader_exists = false. We
-     *     ignored the request.
+     * @return IGNORED If we're not a leader and broadcast_when_leader_exists = false,
+     *     or we're a leader and `srv_id` is not in the latest config. We ignored
+     *     the request.
      */
     PrioritySetResult set_priority(const int srv_id,
                                    const int new_priority,
@@ -426,6 +436,9 @@ public:
      * - If we're not a leader and a leader exists and auto_forwarding is on -- forward request to the leader.
      * - Doesn't allow to set leader priority to 0, if you want to do it you can do request_leadership first.
      * - Don't broadcast priority change in any case.
+     * - On the leader, returns false and appends nothing if `srv_id` is not in the latest
+     *   (possibly uncommitted) config. A follower forwards the request: in blocking mode it
+     *   returns the leader's decision, in async mode it can return false before the leader answers.
      */
     bool set_priority_v2(const int srv_id,
                          const int new_priority);
@@ -712,8 +725,8 @@ public:
      * If the server is in new joiner state, it will be rejected.
      * If the server ID does not exist, it will also be rejected.
      * It is also rejected during a graceful leadership handoff, and while
-     * a previous config change is not committed yet, except a change from
-     * `set_user_ctx`.
+     * another membership change is pending, the same as `add_srv`.
+     * A pending change from `set_user_ctx` does not count.
      *
      * @param new_config Server configuration to update.
      * @return `true` if the change is accepted for replication
@@ -1191,6 +1204,7 @@ protected:
     void handle_priority_change_resp(resp_msg& resp);
     void handle_reconnect_resp(resp_msg& resp);
     void handle_custom_notification_resp(resp_msg& resp);
+    ulong cap_peer_next_idx(ulong next_idx) const;
 
     bool try_update_precommit_index(ulong desired, const size_t MAX_ATTEMPTS = 10);
 
@@ -1223,6 +1237,9 @@ protected:
     void become_leader();
     void become_follower();
     void check_srv_to_leave_timeout();
+    // `OK` if a membership change can be appended now. Caller holds `lock_`.
+    cmd_result_code admit_membership_change();
+    bool is_leave_pending() const;
     void enable_hb_for_peer(peer& p);
     void stop_election_timer();
     void handle_hb_timeout(int32 srv_id);
@@ -1287,6 +1304,11 @@ protected:
     // A copy of `uncommitted_config_` if set, else of the committed config.
     // Caller must hold `lock_`.
     ptr<cluster_config> clone_latest_config() const;
+
+    // Appends a config entry with the new priority of `srv_id`. Returns false
+    // and appends nothing if `srv_id` is not in the latest config.
+    // Caller must hold `lock_`.
+    bool append_priority_change(const int srv_id, const int new_priority);
 
     ulong store_log_entry(ptr<log_entry>& entry, ulong index = 0);
     bool should_reject_client_request_by_uncommitted_log_entries(const std::vector<ptr<log_entry>>& entries,
