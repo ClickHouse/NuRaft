@@ -525,12 +525,6 @@ void raft_server::shutdown() {
 
     p_in("sent stop signal to the commit thread.");
 
-    // Cancel all scheduler tasks.
-    // TODO: how do we guarantee all tasks are done?
-    cancel_schedulers();
-
-    p_in("cancelled all schedulers.");
-
     // Wait until background commit thread terminates.
     while (!commit_bg_stopped_) {
         {   std::unique_lock<std::mutex> commit_lock(commit_cv_lock_);
@@ -539,7 +533,27 @@ void raft_server::shutdown() {
         std::this_thread::yield();
     }
 
+    // A global worker commits under `commit_lock_`, and a later commit
+    // sees `stopping_` before its first entry.
+    {   std::lock_guard<std::mutex> l(commit_lock_);
+    }
+
     p_in("commit thread stopped.");
+
+    // Cancel all scheduler tasks and the server to join/leave. Nothing adds a
+    // peer after this: no commit runs, and the RPC and timer handlers check
+    // `stopping_`.
+    {   recur_lock(lock_);
+        cancel_schedulers();
+        if (srv_to_join_) {
+            reset_srv_to_join();
+        }
+        if (srv_to_leave_) {
+            reset_srv_to_leave();
+        }
+    }
+
+    p_in("cancelled all schedulers.");
 
     drop_all_pending_commit_elems();
 
@@ -558,14 +572,6 @@ void raft_server::shutdown() {
     }
 
     p_in("reset all pointers.");
-
-    // Server to join/leave.
-    if (srv_to_join_) {
-        reset_srv_to_join();
-    }
-    if (srv_to_leave_) {
-        reset_srv_to_leave();
-    }
 
     // Wait for BG commit thread.
     if (bg_commit_thread_.joinable()) {
@@ -966,6 +972,10 @@ bool raft_server::is_stale_rpc_result(ptr<resp_msg>& resp,
 
 void raft_server::handle_peer_resp(ptr<resp_msg>& resp, ptr<rpc_exception>& err) {
     recur_lock(lock_);
+    if (stopping_) {
+        p_in("server is shutting down, ignore the RPC result");
+        return;
+    }
 
     ptr<peer> source_peer;
     if (resp) {
@@ -1802,6 +1812,27 @@ void raft_server::become_follower() {
                  sync_ctx->is_async_snapshot_transfer_started() ) {
                 clear_snapshot_sync_ctx(*it->second);
             }
+
+            // A leave request belongs to the leadership that sent it.
+            it->second->reset_leave_flag();
+            it->second->reset_hb_cnt_since_leave();
+            ptr<req_msg> rsv_msg = it->second->get_rsv_msg();
+            if ( rsv_msg &&
+                 rsv_msg->get_type() == msg_type::leave_cluster_request ) {
+                it->second->set_rsv_msg(nullptr, nullptr);
+            }
+        }
+
+        if (srv_to_leave_) {
+            if (get_config()->get_server(srv_to_leave_->get_id())) {
+                p_in("server %d is still a member, clearing srv_to_leave_",
+                     srv_to_leave_->get_id());
+                srv_to_leave_.reset();
+                srv_to_leave_target_idx_ = 0;
+            } else {
+                remove_peer_from_peers(srv_to_leave_);
+                reset_srv_to_leave();
+            }
         }
 
         if (srv_to_join_)
@@ -1914,6 +1945,10 @@ ptr<resp_msg> raft_server::handle_ext_msg(req_msg& req, std::unique_lock<std::re
 
 void raft_server::handle_ext_resp(ptr<resp_msg>& resp, ptr<rpc_exception>& err) {
     recur_lock(lock_);
+    if (stopping_) {
+        p_in("server is shutting down, ignore the extended RPC result");
+        return;
+    }
 
     ptr<peer> source_peer;
     if (resp) {
@@ -2047,6 +2082,13 @@ void raft_server::on_retryable_req_err(ptr<peer>& p, ptr<req_msg>& req) {
     recur_lock(lock_);
     p_db( "retry the request %s for %d",
           msg_type_to_string(req->get_type()).c_str(), p->get_id() );
+    // Same as in `handle_leave_cluster_resp`.
+    if ( req->get_type() == msg_type::leave_cluster_request &&
+         !p->is_leave_flag_set() ) {
+        p_in("no leave request of this leadership to server %d, "
+             "do not retry it", p->get_id());
+        return;
+    }
     if (p == srv_to_join_) {
         if (stopping_) return;
         // The failed client may not be dropped yet, and nothing else

@@ -17,6 +17,7 @@ limitations under the License.
 
 #include "debugging_options.hxx"
 #include "fake_network.hxx"
+#include "handle_custom_notification.hxx"
 #include "raft_package_fake.hxx"
 
 #include "event_awaiter.hxx"
@@ -360,6 +361,123 @@ int force_log_compaction_test() {
     return 0;
 }
 
+// Sends a custom notification of the given type, term and context from `from`
+// to `to`, the way `create_out_of_log_range_req` does. With `parse_fails`,
+// processing must throw `std::overflow_error`, which `rpc_session` would catch.
+static int send_custom_notification(RaftPkg& from,
+                                    RaftPkg& to,
+                                    custom_notification_msg::type type,
+                                    ulong term,
+                                    ptr<buffer> ctx,
+                                    bool parse_fails = false)
+{
+    custom_notification_msg msg(type);
+    msg.ctx_ = ctx;
+
+    ptr<req_msg> req = cs_new<req_msg>(term,
+                                       msg_type::custom_notification_request,
+                                       from.myId,
+                                       to.myId,
+                                       0,
+                                       from.raftServer->get_last_log_idx(),
+                                       from.raftServer->get_committed_log_idx());
+    req->log_entries().push_back(
+        cs_new<log_entry>(0, msg.serialize(), log_val_type::custom));
+
+    bool responded = false;
+    rpc_handler handler = [&](ptr<resp_msg>& resp, ptr<rpc_exception>&) {
+        responded = resp != nullptr;
+    };
+    ptr<FakeClient> client = from.fNet->findClient(to.myEndpoint);
+    CHK_NONNULL( client.get() );
+    CHK_EQ( 0, from.fNet->getNumPendingReqs(to.myEndpoint) );
+    client->send(req, handler);
+    if (parse_fails) {
+        bool thrown = false;
+        try {
+            from.fNet->delieverReqTo(to.myEndpoint);
+        } catch (const std::overflow_error&) {
+            thrown = true;
+        }
+        CHK_TRUE( thrown );
+        // A request whose processing threw stays queued.
+        CHK_TRUE( from.fNet->makeReqFail(to.myEndpoint) );
+        CHK_FALSE( responded );
+        return 0;
+    }
+    CHK_TRUE( from.fNet->delieverReqTo(to.myEndpoint) );
+    CHK_TRUE( from.fNet->handleRespFrom(to.myEndpoint) );
+    CHK_TRUE( responded );
+    return 0;
+}
+
+// Returns a copy of `buf` without its last byte.
+static ptr<buffer> drop_last_byte(ptr<buffer> buf) {
+    ptr<buffer> ret = buffer::alloc(buf->size() - 1);
+    memcpy(ret->data_begin(), buf->data_begin(), ret->size());
+    return ret;
+}
+
+int custom_notification_context_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    ulong term = s2.raftServer->get_term();
+    CHK_EQ( s1.myId, s2.raftServer->get_leader() );
+
+    const custom_notification_msg::type OOL =
+        custom_notification_msg::out_of_log_range_warning;
+    out_of_log_msg ool_msg;
+    ool_msg.start_idx_of_leader_ = 1;
+    ptr<buffer> ctx = ool_msg.serialize();
+
+    // Without a context, the warning is answered and ignored, even with a newer term.
+    CHK_Z( send_custom_notification(s1, s2, OOL, term + 1, nullptr) );
+    CHK_FALSE( s2.fNet->isServerOutOfLogRange(s2.raftServer.get()) );
+    CHK_EQ( term, s2.raftServer->get_term() );
+    CHK_EQ( s1.myId, s2.raftServer->get_leader() );
+
+    // A context one byte short fails to parse before the warning changes anything.
+    CHK_Z( send_custom_notification(s1, s2, OOL, term + 1, drop_last_byte(ctx), true) );
+    CHK_FALSE( s2.fNet->isServerOutOfLogRange(s2.raftServer.get()) );
+    CHK_EQ( term, s2.raftServer->get_term() );
+    CHK_EQ( s1.myId, s2.raftServer->get_leader() );
+
+    // The same for a backpressure request to the leader: a context with only
+    // the version byte fails to parse before the newer term steps it down.
+    slow_member_backpressure_msg bp_msg(true);
+    CHK_Z( send_custom_notification(s2, s1,
+                                    custom_notification_msg::set_slow_member_backpressure,
+                                    term + 1, drop_last_byte(bp_msg.serialize()), true) );
+    CHK_TRUE( s1.raftServer->is_leader() );
+    CHK_EQ( term, s1.raftServer->get_term() );
+
+    // The warning with its context and a newer term is handled.
+    CHK_Z( send_custom_notification(s1, s2, OOL, term + 1, ctx) );
+    CHK_TRUE( s2.fNet->isServerOutOfLogRange(s2.raftServer.get()) );
+    CHK_EQ( term + 1, s2.raftServer->get_term() );
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
 int uncommitted_conf_new_leader_test() {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -545,6 +663,535 @@ int removed_server_late_step_down_test() {
     s1.raftServer->shutdown();
     s2.raftServer->shutdown();
     s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+// S1 leads S2 and S3, which have committed S1's log up to `b`.
+static int start_group_for_leave_test(const std::vector<RaftPkg*>& pkgs, uint64_t& b) {
+    RaftPkg& s1 = *pkgs[0];
+
+    raft_params params;
+    params.with_election_timeout_lower(0);
+    params.with_election_timeout_upper(10000);
+    params.with_hb_interval(5000);
+    params.with_client_req_timeout(1000000);
+    params.with_reserved_log_items(0);
+    params.with_snapshot_enabled(0);
+    params.with_log_sync_stopping_gap(1);
+    CHK_Z( launch_servers(pkgs, &params) );
+    CHK_Z( make_group(pkgs) );
+
+    for (RaftPkg* pp: pkgs) {
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        pp->raftServer->update_params(param);
+    }
+
+    for (size_t ii = 0; ii < 3; ++ii) {
+        std::string msg_str = "base" + std::to_string(ii);
+        ptr<buffer> msg = buffer::alloc(msg_str.size() + 1);
+        msg->put(msg_str);
+        s1.raftServer->append_entries( {msg} );
+    }
+    b = s1.raftServer->get_last_log_idx();
+    for (size_t ii = 0; ii < 10; ++ii) {
+        bool done = true;
+        for (RaftPkg* pp: pkgs) {
+            if (pp->raftServer->get_target_committed_log_idx() < b) done = false;
+        }
+        if (done) break;
+        if (!s1.fNet->getNumPendingReqs(pkgs[1]->myEndpoint)) {
+            s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+        }
+        s1.fNet->execReqResp();
+    }
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+
+    for (RaftPkg* pp: pkgs) {
+        CHK_EQ( b, pp->raftServer->get_committed_log_idx() );
+        if (pp != &s1) CHK_OK( pp->getTestSm()->isSame( *s1.getTestSm() ) );
+    }
+    return 0;
+}
+
+// S1 resigns, and S2 is elected in the next term with S1's vote only.
+static int elect_s2_without_s3(RaftPkg& s1, RaftPkg& s2, RaftPkg& s3,
+                               uint64_t b, bool replicate_to_s1)
+{
+    uint64_t t1 = s1.raftServer->get_term();
+    s1.raftServer->yield_leadership(true);
+    CHK_FALSE( s1.raftServer->is_leader() );
+
+    s2.fTimer->invoke( timer_task_type::election_timer );
+    // Pre-vote, then vote, to S1.
+    for (size_t ii = 0; ii < 5 && !s2.raftServer->is_leader(); ++ii) {
+        s2.fNet->execReqResp(s1.myEndpoint);
+    }
+    s2.fNet->makeReqFailAll(s3.myEndpoint);
+
+    uint64_t t2 = s2.raftServer->get_term();
+    CHK_TRUE( s2.raftServer->is_leader() );
+    CHK_GT( t2, t1 );
+    CHK_EQ( t2, s1.raftServer->get_term() );
+    CHK_EQ( b, s1.raftServer->get_last_log_idx() );
+    CHK_EQ( b + 1, s2.raftServer->get_last_log_idx() );
+
+    if (replicate_to_s1) {
+        for (size_t ii = 0; ii < 5 && s1.raftServer->get_last_log_idx() <= b; ++ii) {
+            if (!s2.fNet->getNumPendingReqs(s1.myEndpoint)) {
+                s2.fTimer->invoke( timer_task_type::heartbeat_timer );
+            }
+            s2.fNet->execReqResp(s1.myEndpoint);
+        }
+        CHK_EQ( b + 1, s1.raftServer->get_last_log_idx() );
+    }
+    return 0;
+}
+
+// S2 commits client write "x" with S1 and S3; S1 must then match S2 from `b + 1` on.
+static int check_s1_follows_s2(const std::vector<RaftPkg*>& pkgs, uint64_t b) {
+    RaftPkg& s1 = *pkgs[0];
+    RaftPkg& s2 = *pkgs[1];
+    RaftPkg& s3 = *pkgs[2];
+
+    ptr<buffer> msg = buffer::alloc(2);
+    msg->put("x");
+    s2.raftServer->append_entries( {msg} );
+    uint64_t last = s2.raftServer->get_last_log_idx();
+    for (size_t ii = 0; ii < 20; ++ii) {
+        if ( s1.raftServer->get_target_committed_log_idx() >= last &&
+             s3.raftServer->get_target_committed_log_idx() >= last ) break;
+        for (RaftPkg* ff: {&s1, &s3}) {
+            if (!s2.fNet->getNumPendingReqs(ff->myEndpoint)) {
+                s2.fTimer->invoke( timer_task_type::heartbeat_timer );
+            }
+            s2.fNet->execReqResp(ff->myEndpoint);
+        }
+    }
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+
+    TestSuite::Msg mm;
+    for (RaftPkg* pp: pkgs) {
+        ptr<inmem_log_store> ls = pp->getTestMgr()->get_inmem_log_store();
+        mm << pp->myEndpoint << ": last idx " << pp->raftServer->get_last_log_idx()
+           << ", commit " << pp->raftServer->get_committed_log_idx()
+           << ", servers " << pp->raftServer->get_config()->get_servers().size()
+           << ", x at " << pp->getTestSm()->isCommitted("x") << ", entries";
+        for (uint64_t ii = b + 1; ii < ls->next_slot(); ++ii) {
+            ptr<log_entry> le = ls->entry_at(ii);
+            mm << " " << ii << ":" << le->get_term() << ":"
+               << (le->get_val_type() == log_val_type::conf ? "conf" : "app");
+        }
+        mm << std::endl;
+    }
+
+    CHK_EQ( last, s2.raftServer->get_committed_log_idx() );
+    CHK_GT( s3.getTestSm()->isCommitted("x"), 0 );
+    CHK_OK( s3.getTestSm()->isSame( *s2.getTestSm() ) );
+
+    CHK_NONNULL( s1.raftServer->get_config()->get_server(3).get() );
+    CHK_GT( s1.getTestSm()->isCommitted("x"), 0 );
+    CHK_OK( s1.getTestSm()->isSame( *s2.getTestSm() ) );
+    CHK_EQ( last, s1.raftServer->get_last_log_idx() );
+    for (uint64_t ii = b + 1; ii <= last; ++ii) {
+        ptr<log_entry> e1 = s1.getTestMgr()->get_inmem_log_store()->entry_at(ii);
+        ptr<log_entry> e2 = s2.getTestMgr()->get_inmem_log_store()->entry_at(ii);
+        TestSuite::setInfo("log idx %zu", (size_t)ii);
+        CHK_EQ( e2->get_term(), e1->get_term() );
+        CHK_EQ( (int)e2->get_val_type(), (int)e1->get_val_type() );
+        CHK_EQ( e2->get_buf().size(), e1->get_buf().size() );
+        CHK_Z( memcmp( e1->get_buf().data_begin(),
+                       e2->get_buf().data_begin(),
+                       e1->get_buf().size() ) );
+    }
+    return 0;
+}
+
+static void fail_pending_requests(const std::vector<RaftPkg*>& pkgs) {
+    for (RaftPkg* src: pkgs) {
+        for (RaftPkg* dst: pkgs) {
+            if (src != dst) src->fNet->makeReqFailAll(dst->myEndpoint);
+        }
+    }
+}
+
+int deposed_leader_ignores_leave_response_test(bool after_new_leader_entry) {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    uint64_t b = 0;
+    CHK_Z( start_group_for_leave_test(pkgs, b) );
+
+    CHK_TRUE( s1.raftServer->remove_srv(3)->get_accepted() );
+    ptr<req_msg> leave_req = s1.fNet->getFirstPendingReq(s3.myEndpoint);
+    CHK_NONNULL( leave_req.get() );
+    CHK_EQ( (int)msg_type::leave_cluster_request, (int)leave_req->get_type() );
+
+    // S3 accepts to leave, and its response is held.
+    CHK_TRUE( s1.fNet->delieverReqTo(s3.myEndpoint) );
+    CHK_EQ( 1, s1.fNet->getNumPendingResps(s3.myEndpoint) );
+
+    CHK_Z( elect_s2_without_s3(s1, s2, s3, b, after_new_leader_entry) );
+    uint64_t x0 = s1.raftServer->get_last_log_idx();
+
+    CHK_TRUE( s1.fNet->handleRespFrom(s3.myEndpoint) );
+    CHK_FALSE( s1.raftServer->is_leader() );
+    CHK_EQ( x0, s1.raftServer->get_last_log_idx() );
+
+    CHK_Z( check_s1_follows_s2(pkgs, b) );
+
+    print_stats(pkgs);
+
+    fail_pending_requests(pkgs);
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+int deposed_leader_ignores_leave_rpc_error_test(bool heartbeat_error) {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    uint64_t b = 0;
+    CHK_Z( start_group_for_leave_test(pkgs, b) );
+
+    if (heartbeat_error) {
+        // The leave request waits behind this heartbeat.
+        s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+        CHK_EQ( 1, s1.fNet->getNumPendingReqs(s3.myEndpoint) );
+    }
+    CHK_TRUE( s1.raftServer->remove_srv(3)->get_accepted() );
+    CHK_EQ( 1, s1.fNet->getNumPendingReqs(s3.myEndpoint) );
+    ptr<req_msg> pending = s1.fNet->getFirstPendingReq(s3.myEndpoint);
+    CHK_NONNULL( pending.get() );
+    CHK_EQ( (int)( heartbeat_error ? msg_type::append_entries_request
+                                   : msg_type::leave_cluster_request ),
+            (int)pending->get_type() );
+
+    CHK_Z( elect_s2_without_s3(s1, s2, s3, b, true) );
+    uint64_t x0 = s1.raftServer->get_last_log_idx();
+
+    CHK_TRUE( s1.fNet->makeReqFail(s3.myEndpoint) );
+    CHK_FALSE( s1.raftServer->is_leader() );
+    CHK_EQ( x0, s1.raftServer->get_last_log_idx() );
+
+    CHK_Z( check_s1_follows_s2(pkgs, b) );
+
+    print_stats(pkgs);
+
+    fail_pending_requests(pkgs);
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+// S1 resigns after storing the entry that removes S3.
+int deposed_leader_ends_its_removal_test(bool removal_committed) {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    uint64_t b = 0;
+    CHK_Z( start_group_for_leave_test(pkgs, b) );
+
+    CHK_TRUE( s1.raftServer->remove_srv(3)->get_accepted() );
+    CHK_TRUE( s1.fNet->delieverReqTo(s3.myEndpoint) );
+    CHK_TRUE( s1.fNet->handleRespFrom(s3.myEndpoint) );
+    CHK_EQ( b + 1, s1.raftServer->get_last_log_idx() );
+    ptr<peer> p3 = s1.fNet->getPeer(s1.raftServer.get(), 3);
+    CHK_NONNULL( p3.get() );
+    CHK_TRUE( p3 == s1.fNet->getSrvToLeave(s1.raftServer.get()) );
+
+    if (removal_committed) {
+        // S2 accepts the entry. S1 keeps S3 until S3 learns the commit.
+        CHK_TRUE( s1.fNet->execReqResp(s2.myEndpoint) );
+        CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+        CHK_EQ( b + 1, s1.raftServer->get_committed_log_idx() );
+        CHK_NULL( s1.raftServer->get_config()->get_server(3).get() );
+        CHK_TRUE( p3 == s1.fNet->getPeer(s1.raftServer.get(), 3) );
+    }
+
+    s1.raftServer->yield_leadership(true);
+    CHK_FALSE( s1.raftServer->is_leader() );
+    CHK_NULL( s1.fNet->getSrvToLeave(s1.raftServer.get()).get() );
+    if (removal_committed) {
+        CHK_NULL( s1.fNet->getPeer(s1.raftServer.get(), 3).get() );
+        CHK_EQ( 2, s1.fNet->getNumVotingMembers(s1.raftServer.get()) );
+    } else {
+        CHK_TRUE( p3 == s1.fNet->getPeer(s1.raftServer.get(), 3) );
+        CHK_EQ( 3, s1.fNet->getNumVotingMembers(s1.raftServer.get()) );
+    }
+
+    print_stats(pkgs);
+
+    fail_pending_requests(pkgs);
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+// S1 commits the removal of S4 while `srv_to_leave_` names S3.
+int removal_while_other_server_leaves_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    RaftPkg s4(f_base, 4, "S4");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3, &s4};
+
+    uint64_t b = 0;
+    CHK_Z( start_group_for_leave_test(pkgs, b) );
+
+    CHK_TRUE( s1.raftServer->remove_srv(4)->get_accepted() );
+    CHK_TRUE( s1.fNet->delieverReqTo(s4.myEndpoint) );
+    CHK_TRUE( s1.fNet->handleRespFrom(s4.myEndpoint) );
+    CHK_EQ( b + 1, s1.raftServer->get_last_log_idx() );
+    CHK_NONNULL( s1.fNet->getSrvToLeave(s1.raftServer.get()).get() );
+    CHK_EQ( 4, s1.fNet->getSrvToLeave(s1.raftServer.get())->get_id() );
+
+    // S1 never sends the target index of S3, so S3 stays in the peer list.
+    s1.fNet->setSrvToLeave(s1.raftServer.get(), 3, b + 2);
+    CHK_NONNULL( s1.fNet->getSrvToLeave(s1.raftServer.get()).get() );
+    CHK_EQ( 3, s1.fNet->getSrvToLeave(s1.raftServer.get())->get_id() );
+
+    // S2 and S3 accept the config without S4, S4 gets nothing.
+    CHK_TRUE( s1.fNet->execReqResp(s2.myEndpoint) );
+    CHK_TRUE( s1.fNet->execReqResp(s3.myEndpoint) );
+    CHK_Z( wait_for_sm_exec({&s1}, COMMIT_TIMEOUT_SEC) );
+    CHK_EQ( b + 1, s1.raftServer->get_committed_log_idx() );
+    CHK_NULL( s1.raftServer->get_config()->get_server(4).get() );
+    CHK_NONNULL( s1.fNet->getSrvToLeave(s1.raftServer.get()).get() );
+    CHK_EQ( 3, s1.fNet->getSrvToLeave(s1.raftServer.get())->get_id() );
+
+    // S4 is not `srv_to_leave_`, so nothing would remove it later.
+    CHK_NULL( s1.fNet->getPeer(s1.raftServer.get(), 4).get() );
+    CHK_NONNULL( s1.fNet->getPeer(s1.raftServer.get(), 3).get() );
+
+    print_stats(pkgs);
+
+    fail_pending_requests(pkgs);
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+    s4.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+// S1 asks S3 to leave, resigns, S2 leads term 2, and S1 is elected in term 3.
+int reelected_leader_ignores_old_leave_test(bool reserved) {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    uint64_t b = 0;
+    CHK_Z( start_group_for_leave_test(pkgs, b) );
+    int32 leave_limit = raft_server::get_raft_limits().leave_limit_;
+
+    if (reserved) {
+        // The leave request waits behind this heartbeat.
+        s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    }
+    CHK_TRUE( s1.raftServer->remove_srv(3)->get_accepted() );
+    ptr<peer> p3 = s1.fNet->getPeer(s1.raftServer.get(), 3);
+    CHK_NONNULL( p3.get() );
+    CHK_TRUE( p3->is_leave_flag_set() );
+    CHK_EQ( reserved, (bool)p3->get_rsv_msg() );
+
+    // S3 does not answer: the heartbeats since the leave request add up.
+    for (int32 ii = 0; ii < leave_limit - 1; ++ii) {
+        s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    }
+    CHK_EQ( leave_limit - 1, p3->get_hb_cnt_since_leave() );
+    CHK_EQ( b, s1.raftServer->get_last_log_idx() );
+
+    CHK_Z( elect_s2_without_s3(s1, s2, s3, b, true) );
+    // Committing a config marks the leader alive on S2: finish it before S2 resigns.
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    s1.fNet->makeReqFailAll(s2.myEndpoint);
+    s1.fNet->makeReqFailAll(s3.myEndpoint);
+    CHK_FALSE( p3->is_leave_flag_set() );
+    CHK_EQ( 0, p3->get_hb_cnt_since_leave() );
+    CHK_FALSE( (bool)p3->get_rsv_msg() );
+
+    uint64_t t2 = s2.raftServer->get_term();
+    s2.raftServer->yield_leadership(true);
+    CHK_FALSE( s2.raftServer->is_leader() );
+    s1.fTimer->invoke( timer_task_type::election_timer );
+    // Pre-vote, then vote, to S2.
+    for (size_t ii = 0; ii < 5 && !s1.raftServer->is_leader(); ++ii) {
+        s1.fNet->makeReqFailAll(s3.myEndpoint);
+        s1.fNet->execReqResp(s2.myEndpoint);
+    }
+    CHK_TRUE( s1.raftServer->is_leader() );
+    CHK_GT( s1.raftServer->get_term(), t2 );
+    CHK_EQ( b + 2, s1.raftServer->get_last_log_idx() );
+
+    // No leave request reaches S3 in this term.
+    if (!s1.fNet->getNumPendingReqs(s3.myEndpoint)) {
+        s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    }
+    ptr<req_msg> first = s1.fNet->getFirstPendingReq(s3.myEndpoint);
+    CHK_NONNULL( first.get() );
+    CHK_EQ( (int)msg_type::append_entries_request, (int)first->get_type() );
+
+    // Nor do the heartbeats of this term remove S3.
+    for (int32 ii = 0; ii < 2 * leave_limit; ++ii) {
+        s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+        s1.fNet->execReqResp();
+    }
+    CHK_TRUE( s1.raftServer->is_leader() );
+    CHK_EQ( b + 2, s1.raftServer->get_last_log_idx() );
+    CHK_NONNULL( s1.raftServer->get_config()->get_server(3).get() );
+    CHK_TRUE( p3 == s1.fNet->getPeer(s1.raftServer.get(), 3) );
+    CHK_EQ( 3, s1.fNet->getNumVotingMembers(s1.raftServer.get()) );
+
+    // This leadership can remove S3, and counts its heartbeats from zero.
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    CHK_TRUE( s1.raftServer->remove_srv(3)->get_accepted() );
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    CHK_EQ( 1, p3->get_hb_cnt_since_leave() );
+    CHK_EQ( b + 2, s1.raftServer->get_last_log_idx() );
+
+    print_stats(pkgs);
+
+    fail_pending_requests(pkgs);
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+// S1's leave request to S3 fails, and its retry is due after S1 resigns.
+int deposed_leader_drops_leave_retry_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    uint64_t b = 0;
+    CHK_Z( start_group_for_leave_test(pkgs, b) );
+
+    // A failed leave request is retried while the heartbeat interval of
+    // its peer is below `max_hb_interval()`, as with the default settings.
+    raft_params param = s1.raftServer->get_current_params();
+    param.election_timeout_lower_bound_ = 4 * param.heart_beat_interval_;
+    param.election_timeout_upper_bound_ = 5 * param.heart_beat_interval_;
+    s1.raftServer->update_params(param);
+    CHK_GT( param.max_hb_interval(), param.heart_beat_interval_ );
+
+    size_t num_tasks = s1.fTimer->getNumPendingTasks(0);
+    CHK_TRUE( s1.raftServer->remove_srv(3)->get_accepted() );
+    CHK_TRUE( s1.fNet->makeReqFail(s3.myEndpoint) );
+    CHK_EQ( num_tasks + 1, s1.fTimer->getNumPendingTasks(0) );
+    CHK_EQ( b, s1.raftServer->get_last_log_idx() );
+
+    CHK_Z( elect_s2_without_s3(s1, s2, s3, b, true) );
+    CHK_EQ( 0, s1.fNet->getNumPendingReqs(s3.myEndpoint) );
+
+    // A new connection to S3, as the next pre-vote of S1 makes.
+    CHK_TRUE( s1.fNet->forceRecreatePeerRpc(s1.raftServer.get(), 3) );
+    s1.fTimer->invoke( 0 );
+    CHK_EQ( num_tasks, s1.fTimer->getNumPendingTasks(0) );
+    CHK_EQ( 0, s1.fNet->getNumPendingReqs(s3.myEndpoint) );
+
+    print_stats(pkgs);
+
+    fail_pending_requests(pkgs);
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+// S1 asks S2 to leave, resigns, and S2 wins term 2 with S1's vote.
+int two_node_deposed_leader_ignores_leave_rpc_error_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2};
+
+    uint64_t b = 0;
+    CHK_Z( start_group_for_leave_test(pkgs, b) );
+
+    CHK_TRUE( s1.raftServer->remove_srv(2)->get_accepted() );
+    ptr<req_msg> leave_req = s1.fNet->getFirstPendingReq(s2.myEndpoint);
+    CHK_NONNULL( leave_req.get() );
+    CHK_EQ( (int)msg_type::leave_cluster_request, (int)leave_req->get_type() );
+
+    uint64_t t1 = s1.raftServer->get_term();
+    s1.raftServer->yield_leadership(true);
+    CHK_FALSE( s1.raftServer->is_leader() );
+    s2.fTimer->invoke( timer_task_type::election_timer );
+    for (size_t ii = 0; ii < 5 && !s2.raftServer->is_leader(); ++ii) {
+        s2.fNet->execReqResp(s1.myEndpoint);
+    }
+    CHK_TRUE( s2.raftServer->is_leader() );
+    CHK_GT( s2.raftServer->get_term(), t1 );
+    CHK_EQ( s2.raftServer->get_term(), s1.raftServer->get_term() );
+    CHK_EQ( b, s1.raftServer->get_last_log_idx() );
+
+    CHK_TRUE( s1.fNet->makeReqFail(s2.myEndpoint) );
+    CHK_NONNULL( s1.fNet->getPeer(s1.raftServer.get(), 2).get() );
+    CHK_EQ( b, s1.raftServer->get_last_log_idx() );
+
+    // S1 needs S2's vote.
+    s1.fTimer->invoke( timer_task_type::election_timer );
+    CHK_FALSE( s1.raftServer->is_leader() );
+
+    print_stats(pkgs);
+
+    fail_pending_requests(pkgs);
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
 
     f_base->destroy();
 
@@ -1523,11 +2170,39 @@ int main(int argc, char** argv) {
     ts.doTest( "force log compaction test",
                force_log_compaction_test );
 
+    ts.doTest( "custom notification context test",
+               custom_notification_context_test );
+
     ts.doTest( "uncommitted config for new leader test",
                uncommitted_conf_new_leader_test );
 
     ts.doTest( "removed server late step down test",
                removed_server_late_step_down_test );
+
+    ts.doTest( "deposed leader ignores leave response test",
+               deposed_leader_ignores_leave_response_test,
+               TestRange<bool>({false, true}) );
+
+    ts.doTest( "deposed leader ignores leave rpc error test",
+               deposed_leader_ignores_leave_rpc_error_test,
+               TestRange<bool>({false, true}) );
+
+    ts.doTest( "deposed leader ends its removal test",
+               deposed_leader_ends_its_removal_test,
+               TestRange<bool>({false, true}) );
+
+    ts.doTest( "removal while another server leaves test",
+               removal_while_other_server_leaves_test );
+
+    ts.doTest( "reelected leader ignores old leave test",
+               reelected_leader_ignores_old_leave_test,
+               TestRange<bool>({false, true}) );
+
+    ts.doTest( "deposed leader drops leave retry test",
+               deposed_leader_drops_leave_retry_test );
+
+    ts.doTest( "two node deposed leader ignores leave rpc error test",
+               two_node_deposed_leader_ignores_leave_rpc_error_test );
 
     ts.doTest( "remove server on pending configs test",
                remove_server_on_pending_configs_test );

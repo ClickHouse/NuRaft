@@ -163,6 +163,10 @@ void raft_server::append_entries_in_bg_exec() {
 }
 
 void raft_server::request_append_entries() {
+    if (role_ != srv_role::leader) {
+        return;
+    }
+
     // Special case:
     //   1) one-node cluster, OR
     //   2) quorum size == 1 (including leader).
