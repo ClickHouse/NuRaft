@@ -1905,7 +1905,8 @@ protected:
     /**
      * Term whose leader is proven invalid, because it tried to roll back
      * committed logs. All `AppendEntries` and leave requests of this term are
-     * denied, and a step-down that a leave of this term started is cancelled.
+     * denied, and a step-down that a leave of this term started is cancelled,
+     * unless a committed config has removed this server.
      * 0 if there is none. Accessed only under `lock_`.
      */
     ulong rejected_leader_term_;

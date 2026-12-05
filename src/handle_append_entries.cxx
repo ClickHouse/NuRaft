@@ -1187,8 +1187,11 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
                 // check at the top of this function.
                 rejected_leader_term_ = req.get_term();
 
-                // The leave request of this term came from the same invalid leader.
-                if (steps_to_down_ > 0 && accepted_leave_term_ == rejected_leader_term_) {
+                // The leave request of this term came from the same invalid
+                // leader. A committed removal of this server still stands.
+                if ( steps_to_down_ > 0 &&
+                     accepted_leave_term_ == rejected_leader_term_ &&
+                     get_config()->get_server(id_) ) {
                     p_wn("cancel the step-down started by the leave request of "
                          "invalid leader %d of term %" PRIu64,
                          req.get_src(), req.get_term());
