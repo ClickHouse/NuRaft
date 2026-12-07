@@ -275,6 +275,12 @@ ptr<resp_msg> raft_server::handle_join_cluster_req(req_msg& req) {
                            msg_type::join_cluster_response,
                            id_,
                            req.get_src() );
+    if (req.get_dst() != id_) {
+        p_wn("ignore join cluster request from %d to server %d, my id %d",
+             req.get_src(), req.get_dst(), id_);
+        return resp;
+    }
+
     if ( entries.size() != 1 ||
          entries[0]->get_val_type() != log_val_type::conf ) {
         p_in("receive an invalid JoinClusterRequest as the log entry value "
@@ -282,16 +288,19 @@ ptr<resp_msg> raft_server::handle_join_cluster_req(req_msg& req) {
         return resp;
     }
 
-    // A server alone in its configuration forms its own cluster:
-    // its term is unrelated to the sender's.
-    ptr<cluster_config> my_conf = get_config();
-    bool own_cluster = my_conf->get_servers().size() == 1 && my_conf->get_server(id_);
-    if (!own_cluster && req.get_term() < state_->get_term()) {
+    if (req.get_term() < state_->get_term()) {
         p_wn("ignore join cluster request from %d with stale term %" PRIu64
              ", my term %" PRIu64,
              req.get_src(), req.get_term(), state_->get_term());
         return resp;
     }
+
+    // The append check would deny the config that adds this server.
+    if (is_from_rejected_leader(req)) {
+        return resp;
+    }
+
+    ptr<cluster_config> c_config = cluster_config::deserialize(entries[0]->get_buf());
 
     // Handle Race Condition: Simultaneous Add Server
     // Problem: Two single-node clusters try to add each other at the same time.
@@ -299,24 +308,26 @@ ptr<resp_msg> raft_server::handle_join_cluster_req(req_msg& req) {
     // When they receive the request from the other, they must decide who yields.
 
     if (srv_to_join_) {
-        // Symmetry Breaking: Compare IDs.
-        // Rule: Higher ID yields to Lower ID.
-        if (id_ > req.get_src()) {
-            p_wn("Race condition detected: I (id %d) am adding server %d, "
-                 "but detected incoming join request from lower ID %d. "
+        // Symmetry Breaking: the higher term wins, then the lower ID.
+        // A join from a lower term was refused above.
+        if (req.get_term() > state_->get_term() || id_ > req.get_src()) {
+            p_wn("Race condition detected: I (id %d, term %" PRIu64 ") am "
+                 "adding server %d, but detected incoming join request from "
+                 "%d with term %" PRIu64 ". "
                  "Yielding (cancelling my operation) to join them.",
-                 id_, srv_to_join_->get_id(), req.get_src());
+                 id_, state_->get_term(), srv_to_join_->get_id(),
+                 req.get_src(), req.get_term());
 
             // Cancel my attempt to add them, so I can become their follower.
             reset_srv_to_join();
         } else {
             p_wn("Race condition detected: I (id %d) am adding server %d, "
-                 "and detected incoming join request from higher ID %d. "
-                 "Rejecting them so they can yield and join me.",
+                 "and detected incoming join request from higher ID %d "
+                 "with my term. Rejecting them so they can yield and join me.",
                  id_, srv_to_join_->get_id(), req.get_src());
 
-            // Reject their request. They will receive this, see my lower ID,
-            // and yield.
+            // Reject their request. They yield when my join request reaches
+            // them.
             return resp;
         }
     }
@@ -341,8 +352,13 @@ ptr<resp_msg> raft_server::handle_join_cluster_req(req_msg& req) {
     index_at_becoming_leader_ = 0;
     leader_ = req.get_src();
 
-    state_->set_voted_for(-1);
+    // As in `update_term`, the vote is cleared only together with a new term,
+    // so a join from the leader of my current term keeps the vote I cast in it.
+    if (req.get_term() != state_->get_term()) {
+        state_->set_voted_for(-1);
+    }
     state_->set_term(req.get_term());
+    drop_unfinished_snapshot_transfer();
     ctx_->state_mgr_->save_state(*state_);
 
     cb_func::Param follower_param(id_, leader_);
@@ -350,7 +366,6 @@ ptr<resp_msg> raft_server::handle_join_cluster_req(req_msg& req) {
     follower_param.ctx = &my_term;
     (void) ctx_->cb_func_.call(cb_func::BecomeFollower, &follower_param);
 
-    ptr<cluster_config> c_config = cluster_config::deserialize(entries[0]->get_buf());
     // WARNING: We should make cluster config durable here. Otherwise, if
     //          this server gets restarted before receiving the first
     //          committed config (the first config that includes this server),
@@ -621,6 +636,18 @@ ptr<resp_msg> raft_server::handle_log_sync_req(req_msg& req) {
 void raft_server::handle_log_sync_resp(resp_msg& resp) {
     if (srv_to_join_) {
         p_db("srv_to_join: %d\n", srv_to_join_->get_id());
+        // A refusal carries the joiner's own log end, not what it received.
+        if (!resp.get_accepted()) {
+            int32 joiner_id = srv_to_join_->get_id();
+            p_wn("new server (%d) refused the log sync, next log idx %" PRIu64
+                 ", give up",
+                 joiner_id, resp.get_next_idx());
+            reset_srv_to_join();
+
+            cb_func::Param param(id_, leader_, joiner_id);
+            invoke_callback(cb_func::ServerJoinFailed, &param);
+            return;
+        }
         // we are reusing heartbeat interval value to indicate when to stop retry
         srv_to_join_->resume_hb_speed();
         srv_to_join_->set_next_log_idx(resp.get_next_idx());
@@ -710,6 +737,11 @@ ptr<resp_msg> raft_server::handle_leave_cluster_req(req_msg& req) {
         return resp;
     }
 
+    // A leader that tried to roll back committed logs cannot remove this server.
+    if (is_from_rejected_leader(req)) {
+        return resp;
+    }
+
     if (!config_changing_) {
         p_db("leave cluster, set steps to down to 2");
         // NOTE: We don't call `RemovedFromCluster` callback here,
@@ -721,6 +753,7 @@ ptr<resp_msg> raft_server::handle_leave_cluster_req(req_msg& req) {
         //       the new leader's config log (containing this server) will clear
         //       `steps_to_down_` to 0.
         steps_to_down_ = 2;
+        accepted_leave_term_ = req.get_term();
         resp->accept(log_store_->next_slot());
     }
 

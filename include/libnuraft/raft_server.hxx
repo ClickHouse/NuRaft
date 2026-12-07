@@ -1098,6 +1098,11 @@ protected:
      */
     struct auto_fwd_pkg;
 
+    /**
+     * A request waiting for an auto-forwarding client, and its result.
+     */
+    struct auto_fwd_req_resp;
+
 protected:
     /**
      * Process Raft request.
@@ -1151,6 +1156,7 @@ protected:
         const std::function<void(const ptr<peer>&, int32_t)>& callback);
 
     ptr<resp_msg> handle_append_entries(req_msg& req);
+    bool is_from_rejected_leader(req_msg& req);
     ptr<resp_msg> handle_prevote_req(req_msg& req);
     ptr<resp_msg> handle_vote_req(req_msg& req);
     ptr<resp_msg> handle_cli_req_prelock(req_msg& req, const req_ext_params& ext_params);
@@ -1244,6 +1250,7 @@ protected:
     void commit(ulong target_idx);
     bool snapshot_and_compact(ulong committed_idx, bool forced_creation = false);
     bool update_term(ulong term);
+    void drop_unfinished_snapshot_transfer();
     void reconfigure(const ptr<cluster_config>& new_config);
     void update_target_priority();
     void decay_target_priority();
@@ -1283,6 +1290,8 @@ protected:
 
     virtual void commit_in_bg();
     bool commit_in_bg_exec(size_t timeout_ms = 0, bool initial_commit_exec = false);
+    bool is_sm_commit_paused() const;
+    void wake_up_sm_commit();
 
     virtual void append_entries_in_bg();
     void append_entries_in_bg_exec();
@@ -1301,7 +1310,8 @@ protected:
 
     bool reset_sm_commit_notifier_target_idx(uint64_t expected);
 
-    // nullptr if the leader is not in the committed config or the client cannot be created.
+    // nullptr after `shutdown`, if the leader is not in the committed config,
+    // or if the client cannot be created.
     ptr<rpc_client> create_leader_client(int32 leader_id);
 
     ptr< cmd_result< ptr<buffer> > >
@@ -1318,6 +1328,12 @@ protected:
                                ptr<resp_msg>& resp,
                                ptr<rpc_exception>& err);
     void cleanup_auto_fwd_pkgs();
+
+    // Sets `code` and `err` as the result of every request in `reqs` and
+    // returns their number. Hold no lock: a result handler may forward again.
+    size_t fail_auto_fwd_reqs(const std::list<auto_fwd_req_resp>& reqs,
+                              cmd_result_code code,
+                              const ptr<std::exception>& err);
 
     void set_config(const ptr<cluster_config>& new_config);
     ptr<snapshot> get_last_snapshot() const;
@@ -1545,6 +1561,12 @@ protected:
     std::atomic<bool> sm_commit_paused_;
 
     /**
+     * Number of snapshot installs that paused the state machine commit.
+     * Commit is paused while it is non-zero or `sm_commit_paused_` is set.
+     */
+    std::atomic<size_t> snp_install_pauses_;
+
+    /**
      * If `true`, the background thread is doing state machine execution.
      */
     std::atomic<bool> sm_commit_exec_in_progress_;
@@ -1698,6 +1720,11 @@ protected:
      * so that cannot send message before election timeout.
      */
     std::atomic<ulong> et_cnt_receiving_snapshot_;
+
+    /**
+     * Number of saved last snapshot objects, protected by `lock_`.
+     */
+    ulong last_snp_obj_saves_;
 
     /**
      * (Read-only)
@@ -1945,10 +1972,22 @@ protected:
 
     /**
      * Term whose leader is proven invalid, because it tried to roll back
-     * committed logs. All `AppendEntries` requests of this term are denied.
+     * committed logs. `is_from_rejected_leader` denies its `AppendEntries`,
+     * `InstallSnapshot`, join and leave requests, except snapshots to a server
+     * that was already catching up for a join when the marker was set. A
+     * step-down that a leave of this term started is cancelled, unless a
+     * committed config has removed this server. Set only by a refused append,
+     * so never while a snapshot is received. Kept only in memory, so it is
+     * lost at a restart.
      * 0 if there is none. Accessed only under `lock_`.
      */
     ulong rejected_leader_term_;
+
+    /**
+     * Term of the leave request that started the `steps_to_down_` countdown,
+     * 0 if none. Accessed only under `lock_`.
+     */
+    ulong accepted_leave_term_;
 
     /**
      * Timer that will be reset on receiving
