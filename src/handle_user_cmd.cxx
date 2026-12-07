@@ -29,6 +29,7 @@ limitations under the License.
 
 #include <cassert>
 #include <sstream>
+#include <vector>
 
 namespace nuraft {
 
@@ -410,8 +411,28 @@ void raft_server::auto_fwd_release_rpc_cli( ptr<auto_fwd_pkg> cur_pkg,
             }
             if (!rpc_cli) {
                 l.unlock();
+                // The queue is shared by all packages, and a client in use pops
+                // it when it is released, so it fails only if none is in use.
+                std::list<auto_fwd_req_resp> failed_reqs;
+                {   auto_lock(rpc_clients_lock_);
+                    std::vector<std::unique_lock<std::mutex>> pkg_locks;
+                    bool client_in_use = false;
+                    for (auto& entry: auto_fwd_pkgs_) {
+                        pkg_locks.emplace_back(entry.second->lock_);
+                        if (!entry.second->rpc_client_in_use_.empty()) {
+                            client_in_use = true;
+                            break;
+                        }
+                    }
+                    if (!client_in_use) {
+                        auto_lock(auto_fwd_reqs_lock_);
+                        failed_reqs.swap(auto_fwd_reqs_);
+                    }
+                }
+                if (failed_reqs.empty()) return;
                 // These requests were never sent.
-                size_t num_failed = fail_auto_fwd_reqs(cmd_result_code::NOT_LEADER);
+                size_t num_failed =
+                    fail_auto_fwd_reqs(failed_reqs, cmd_result_code::NOT_LEADER);
                 p_wn( "no client to leader %d (current leader %d), "
                       "%zu waiting requests failed",
                       cur_pkg->leader_id_, leader_.load(), num_failed );
@@ -486,6 +507,11 @@ size_t raft_server::fail_auto_fwd_reqs(cmd_result_code code) {
     {   auto_lock(auto_fwd_reqs_lock_);
         reqs.swap(auto_fwd_reqs_);
     }
+    return fail_auto_fwd_reqs(reqs, code);
+}
+
+size_t raft_server::fail_auto_fwd_reqs(std::list<auto_fwd_req_resp>& reqs,
+                                       cmd_result_code code) {
     for (auto& ee: reqs) {
         ptr<buffer> no_ctx;
         ptr<std::exception> no_err;
