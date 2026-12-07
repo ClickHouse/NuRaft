@@ -1676,7 +1676,7 @@ bool raft_server::request_leadership(int successor_id) {
 
     if (leader_ == id_) {
         auto resp = process_req(*req, req_ext_params());
-        return resp->get_result_code() == cmd_result_code::OK;
+        return resp && resp->get_result_code() == cmd_result_code::OK;
     } else {
         recur_lock(lock_);
         auto entry = peers_.find(leader_);
