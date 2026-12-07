@@ -3794,12 +3794,8 @@ int priority_change_after_losing_leadership_test() {
     CHK_Z( make_group( pkgs ) );
     CHK_TRUE( s1.raftServer->is_leader() );
 
-    raft_params param = s1.raftServer->get_current_params();
-    param.auto_forwarding_ = true;
-    s1.raftServer->update_params(param);
-
-    // A vote request of a higher term makes S1 a follower, and `leader_`
-    // still names S1.
+    // A vote request of a higher term makes S1 a follower that does not know
+    // the next leader yet.
     uint64_t term = s1.raftServer->get_term();
     uint64_t last_idx = s1.raftServer->get_last_log_idx();
     ptr<req_msg> vote_req = cs_new<req_msg>
