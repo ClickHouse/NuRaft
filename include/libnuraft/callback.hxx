@@ -193,7 +193,10 @@ public:
         AutoAdjustQuorum = 24,
 
         /**
-         * Adding a server failed due to RPC errors and timeout expiry.
+         * Adding a server failed due to RPC errors and timeout expiry,
+         * or because the server being added refused a request with a
+         * higher term. In that case this server steps down, and the server
+         * can be added again once this server is the leader again.
          * ctx: null
          */
         ServerJoinFailed = 25,

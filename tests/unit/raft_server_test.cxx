@@ -1547,10 +1547,100 @@ static int stale_term_join_mutual_add(bool s2_join_first)
     return 0;
 }
 
+// S1's election timer fires after S2's refusal, before S2's join arrives.
+static int stale_term_join_mutual_add_after_election()
+{
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2};
+
+    // `ServerJoinFailed` of each server for the other one.
+    std::atomic<int> s1_join_failed(0);
+    std::atomic<int> s2_join_failed(0);
+    auto join_failed_cb = [&](cb_func::Type type, cb_func::Param* param) {
+        if (type == cb_func::Type::ServerJoinFailed) {
+            if (param->myId == s1.myId && param->peerId == s2.myId) ++s1_join_failed;
+            if (param->myId == s2.myId && param->peerId == s1.myId) ++s2_join_failed;
+        }
+        return cb_default(type, param);
+    };
+    auto init_cb = [&](RaftPkg* pp) {
+        if (pp == &s2) {
+            pp->getTestMgr()->save_state(srv_state(5, -1, true, false, false));
+        }
+    };
+    CHK_Z( launch_servers( pkgs, nullptr, false, join_failed_cb, init_cb ) );
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    CHK_TRUE( s1.raftServer->is_leader() );
+    CHK_TRUE( s2.raftServer->is_leader() );
+    ulong s2_term = s2.raftServer->get_term();
+    CHK_GT( s2_term, s1.raftServer->get_term() );
+
+    s1.raftServer->add_srv( *(s2.getTestMgr()->get_srv_config()) );
+    s2.raftServer->add_srv( *(s1.getTestMgr()->get_srv_config()) );
+
+    // S2 refuses S1's join by term. S1 steps down, and its add ends.
+    CHK_TRUE( s1.fNet->delieverReqTo(s2_addr) );
+    CHK_TRUE( s1.fNet->handleRespFrom(s2_addr) );
+    CHK_FALSE( s1.raftServer->is_leader() );
+    CHK_EQ( s2_term, s1.raftServer->get_term() );
+    CHK_EQ( 1, s1_join_failed.load() );
+
+    // S1 is elected above S2's term before S2's join arrives, so S1 refuses
+    // it by term. S2 steps down, and its add ends too.
+    s1.fTimer->invoke( timer_task_type::election_timer );
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    CHK_TRUE( s1.raftServer->is_leader() );
+    ulong s1_term = s1.raftServer->get_term();
+    CHK_GT( s1_term, s2_term );
+    CHK_TRUE( s2.fNet->delieverReqTo(s1_addr) );
+    CHK_TRUE( s2.fNet->handleRespFrom(s1_addr) );
+    CHK_FALSE( s2.raftServer->is_leader() );
+    CHK_EQ( s1_term, s2.raftServer->get_term() );
+    CHK_EQ( 1, s2_join_failed.load() );
+    CHK_EQ( 1, s1_join_failed.load() );
+    CHK_NULL( s1.fNet->getServerToJoin(s1.raftServer.get()).get() );
+    CHK_NULL( s2.fNet->getServerToJoin(s2.raftServer.get()).get() );
+    CHK_EQ( 0, s1.fNet->getNumPendingReqs(s2_addr) );
+    CHK_EQ( 0, s2.fNet->getNumPendingReqs(s1_addr) );
+
+    // S1, the leader again, adds S2 again, and S2 accepts it in S1's term.
+    CHK_TRUE( s1.raftServer->add_srv( *(s2.getTestMgr()->get_srv_config()) )
+                  ->get_accepted() );
+    for (size_t ii = 0; ii < 10; ++ii) {
+        s1.fNet->execReqResp(s2_addr);
+        CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+        if ( 2 == s1.raftServer->get_config()->get_servers().size() &&
+             !s1.fNet->isConfigChanging(s1.raftServer.get()) ) break;
+        s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    }
+    CHK_EQ( 2, s1.raftServer->get_config()->get_servers().size() );
+    CHK_FALSE( s1.fNet->isConfigChanging(s1.raftServer.get()) );
+    CHK_TRUE( s1.raftServer->is_leader() );
+    CHK_EQ( s1_term, s1.raftServer->get_term() );
+    CHK_FALSE( s2.raftServer->is_leader() );
+    CHK_EQ( s1_term, s2.raftServer->get_term() );
+    CHK_EQ( s1.myId, s2.raftServer->get_leader() );
+    CHK_EQ( 1, s1_join_failed.load() );
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    f_base->destroy();
+
+    return 0;
+}
+
 int stale_term_join_mutual_add_test()
 {
     CHK_Z( stale_term_join_mutual_add(true) );
     CHK_Z( stale_term_join_mutual_add(false) );
+    CHK_Z( stale_term_join_mutual_add_after_election() );
     return 0;
 }
 
@@ -1574,7 +1664,15 @@ int stale_term_join_higher_term_joiner_test()
             pp->getTestMgr()->save_state(srv_state(5, -1, true, false, false));
         }
     };
-    CHK_Z( launch_servers( pkgs, nullptr, false, cb_default, init_cb ) );
+    std::atomic<int> join_failed(0);
+    auto join_failed_cb = [&](cb_func::Type type, cb_func::Param* param) {
+        if ( type == cb_func::Type::ServerJoinFailed &&
+             param->myId == s1.myId && param->peerId == s2.myId ) {
+            ++join_failed;
+        }
+        return cb_default(type, param);
+    };
+    CHK_Z( launch_servers( pkgs, nullptr, false, join_failed_cb, init_cb ) );
     CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
     CHK_TRUE( s1.raftServer->is_leader() );
     CHK_FALSE( s2.raftServer->is_leader() );
@@ -1590,13 +1688,15 @@ int stale_term_join_higher_term_joiner_test()
     CHK_EQ( 2, s2.raftServer->get_config()->get_servers().size() );
     CHK_FALSE( s2.raftServer->is_catching_up() );
 
-    // The refusal carries S2's term: S1 steps down to it and stops the add.
+    // The refusal carries S2's term: S1 steps down to it and ends the add.
+    CHK_Z( join_failed.load() );
     CHK_TRUE( s1.fNet->handleRespFrom(s2.myEndpoint) );
     CHK_FALSE( s1.raftServer->is_leader() );
     CHK_EQ( s2_term, s1.raftServer->get_term() );
     CHK_EQ( s2_term, s1.getTestMgr()->read_state()->get_term() );
     CHK_NULL( s1.fNet->getServerToJoin(s1.raftServer.get()).get() );
     CHK_EQ( 0, s1.fNet->getNumPendingReqs(s2.myEndpoint) );
+    CHK_EQ( 1, join_failed.load() );
 
     // S1 is elected above S2's term, and the retried add succeeds.
     s1.fTimer->invoke( timer_task_type::election_timer );

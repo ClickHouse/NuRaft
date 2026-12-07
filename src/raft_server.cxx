@@ -1991,7 +1991,11 @@ void raft_server::handle_ext_resp(ptr<resp_msg>& resp, ptr<rpc_exception>& err) 
               msg_type_to_string(resp->get_type()).c_str(),
               resp->get_term(),
               state_->get_term() );
+        int32 joiner_id = srv_to_join_->get_id();
+        // `become_follower` drops the join.
         update_term(resp->get_term());
+        cb_func::Param param(id_, leader_, joiner_id);
+        invoke_callback(cb_func::ServerJoinFailed, &param);
         return;
     }
     p_db("type: %d, err %s\n", (int)resp->get_type(), err ? "set" : "null");
