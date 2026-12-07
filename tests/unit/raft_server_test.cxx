@@ -2657,6 +2657,16 @@ int join_at_other_server_endpoint_test()
     RaftPkg s3(f_base, 3, "S3");
     std::vector<RaftPkg*> pkgs = {&s1, &s3};
 
+    std::atomic<int> join_failed(0);
+    auto join_failed_cb = [&](cb_func::Type type, cb_func::Param* param) {
+        if ( type == cb_func::Type::ServerJoinFailed &&
+             param->myId == s1.myId &&
+             param->peerId == 2 ) {
+            ++join_failed;
+        }
+        return cb_default(type, param);
+    };
+
     // Each server leads its own cluster. S1 has the higher term, so no
     // term check refuses its join.
     auto init_cb = [&](RaftPkg* pp) {
@@ -2664,13 +2674,14 @@ int join_at_other_server_endpoint_test()
             pp->getTestMgr()->save_state(srv_state(5, -1, true, false, false));
         }
     };
-    CHK_Z( launch_servers( pkgs, nullptr, false, cb_default, init_cb ) );
+    CHK_Z( launch_servers( pkgs, nullptr, false, join_failed_cb, init_cb ) );
     CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
     CHK_TRUE( s1.raftServer->is_leader() );
     CHK_TRUE( s3.raftServer->is_leader() );
     ulong s1_term = s1.raftServer->get_term();
     ulong s3_term = s3.raftServer->get_term();
     CHK_GT( s1_term, s3_term );
+    ulong s1_last_idx = s1.raftServer->get_last_log_idx();
 
     // S1 adds server 2 at S3's endpoint. S3 refuses the join, which is
     // addressed to server 2, and stays in its own cluster.
@@ -2688,39 +2699,47 @@ int join_at_other_server_endpoint_test()
     CHK_NONNULL( refusal.get() );
     CHK_FALSE( refusal->get_accepted() );
 
-    // S1 also drops an acceptance from S3, as a server without that check
-    // sends, and does not add server 2.
+    // S1 gets an acceptance from S3 instead, as a server without that check
+    // sends, for a joiner that has all of S1's log. S1 drops it, appends no
+    // configuration and ends the join.
     ptr<resp_msg> acceptance = cs_new<resp_msg>( refusal->get_term(),
                                                  msg_type::join_cluster_response,
                                                  s3.myId,
                                                  s1.myId );
-    acceptance->accept( s3.raftServer->get_committed_log_idx() + 1 );
+    acceptance->accept( s1_last_idx + 1 );
     CHK_TRUE( s1.fNet->replaceLastPendingResp(s3.myEndpoint, acceptance) );
     CHK_TRUE( s1.fNet->handleRespFrom(s3.myEndpoint) );
     CHK_TRUE( s1.raftServer->is_leader() );
     CHK_EQ( s1_term, s1.raftServer->get_term() );
-    CHK_FALSE( s1.fNet->isConfigChanging(s1.raftServer.get()) );
-    CHK_NULL( s1.fNet->getUncommittedConfig(s1.raftServer.get()).get() );
+    CHK_EQ( s1_last_idx, s1.raftServer->get_last_log_idx() );
     CHK_NULL( s1.raftServer->get_config()->get_server(2).get() );
+    CHK_NULL( s1.fNet->getServerToJoin(s1.raftServer.get()).get() );
+    CHK_EQ( 1, join_failed.load() );
     CHK_EQ( 0, s1.fNet->getNumPendingReqs(s3.myEndpoint) );
 
-    // The same for a catch-up answer from S3 on the joiner's peer.
+    // A new join of server 2 is admitted. A log-sync reply from S3 on the
+    // joiner's peer, injected as S1 sends no log-sync request here, ends it
+    // the same way and does not move the joiner's indexes.
+    CHK_TRUE( s1.raftServer->add_srv(s2_conf)->get_accepted() );
     ptr<peer> joiner = s1.fNet->getServerToJoin(s1.raftServer.get());
     CHK_NONNULL( joiner.get() );
-    ulong next_idx = s1.fNet->getServerToJoinNextLogIdx(s1.raftServer.get());
-    ulong matched_idx = s1.fNet->getServerToJoinMatchedIdx(s1.raftServer.get());
+    ulong next_idx = joiner->get_next_log_idx();
+    ulong matched_idx = joiner->get_matched_idx();
+    ulong forged_next_idx = s1_last_idx + 1;
+    CHK_GT( forged_next_idx, 1 );
     ptr<resp_msg> sync_resp = cs_new<resp_msg>( refusal->get_term(),
                                                 msg_type::sync_log_response,
                                                 s3.myId,
                                                 s1.myId,
-                                                next_idx + 1 );
-    sync_resp->accept( next_idx + 1 );
+                                                forged_next_idx );
+    sync_resp->accept( forged_next_idx );
     sync_resp->set_peer(joiner);
     s1.fNet->handleExtendedResp(s1.raftServer.get(), sync_resp);
-    CHK_EQ( next_idx, s1.fNet->getServerToJoinNextLogIdx(s1.raftServer.get()) );
-    CHK_EQ( matched_idx, s1.fNet->getServerToJoinMatchedIdx(s1.raftServer.get()) );
-    CHK_FALSE( s1.fNet->isConfigChanging(s1.raftServer.get()) );
-    CHK_EQ( 0, s1.fNet->getNumPendingReqs(s3.myEndpoint) );
+    CHK_EQ( s1_last_idx, s1.raftServer->get_last_log_idx() );
+    CHK_NULL( s1.fNet->getServerToJoin(s1.raftServer.get()).get() );
+    CHK_EQ( 2, join_failed.load() );
+    CHK_EQ( next_idx, joiner->get_next_log_idx() );
+    CHK_EQ( matched_idx, joiner->get_matched_idx() );
 
     s1.raftServer->shutdown();
     s3.raftServer->shutdown();
