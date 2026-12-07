@@ -3176,6 +3176,69 @@ int priority_v2_test() {
     return 0;
 }
 
+int priority_change_after_losing_leadership_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+    CHK_TRUE( s1.raftServer->is_leader() );
+
+    raft_params param = s1.raftServer->get_current_params();
+    param.auto_forwarding_ = true;
+    s1.raftServer->update_params(param);
+
+    // A vote request of a higher term makes S1 a follower, and `leader_`
+    // still names S1.
+    uint64_t term = s1.raftServer->get_term();
+    uint64_t last_idx = s1.raftServer->get_last_log_idx();
+    ptr<req_msg> vote_req = cs_new<req_msg>
+                            ( term + 1, msg_type::request_vote_request, 2, 1,
+                              s1.raftServer->get_last_log_term(), last_idx,
+                              s1.raftServer->get_committed_log_idx() );
+    bool accepted = true;
+    CHK_Z( deliver_by_hand(s2, s1, vote_req, accepted) );
+    CHK_EQ( term + 1, s1.raftServer->get_term() );
+    CHK_FALSE( s1.raftServer->is_leader() );
+
+    CHK_FALSE( s1.raftServer->set_priority_v2(2, 10) );
+    CHK_EQ( last_idx, s1.raftServer->get_last_log_idx() );
+
+    CHK_NEQ( raft_server::PrioritySetResult::SET,
+             s1.raftServer->set_priority(2, 10) );
+    CHK_EQ( last_idx, s1.raftServer->get_last_log_idx() );
+
+    // A priority change forwarded by S3.
+    ptr<req_msg> prio_req = cs_new<req_msg>
+                            ( term, msg_type::priority_change_request_v2, 3, 1,
+                              (ulong)0, (ulong)0, (ulong)0 );
+    ptr<buffer> buf = buffer::alloc(sz_int * 2);
+    buffer_serializer ss(buf);
+    ss.put_i32(2);
+    ss.put_i32(10);
+    prio_req->log_entries().push_back
+        ( cs_new<log_entry>(term, buf, log_val_type::custom) );
+    accepted = true;
+    CHK_Z( deliver_by_hand(s3, s1, prio_req, accepted) );
+    CHK_FALSE( accepted );
+    CHK_EQ( last_idx, s1.raftServer->get_last_log_idx() );
+
+    print_stats(pkgs);
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
 int auto_forwarding_to_leader_missing_from_config_test() {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -5418,6 +5481,9 @@ int main(int argc, char** argv) {
 
     ts.doTest( "priority v2 test",
                priority_v2_test );
+
+    ts.doTest( "priority change after losing leadership test",
+               priority_change_after_losing_leadership_test );
 
     ts.doTest( "auto forwarding to leader missing from config test",
                auto_forwarding_to_leader_missing_from_config_test );
