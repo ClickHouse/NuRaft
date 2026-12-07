@@ -1207,6 +1207,9 @@ void raft_server::reconfigure(const ptr<cluster_config>& new_config) {
     if ( role_ == srv_role::candidate &&
          takes_away_a_voter(*cur_config, *new_config) ) {
         // The round's tally may count a server that no longer votes.
+        p_in("config %" PRIu64 " takes away a voter, ending the election "
+             "round of term %" PRIu64,
+             new_config->get_log_idx(), state_->get_term());
         become_follower();
     }
     update_target_priority();

@@ -1422,6 +1422,36 @@ static bool handle_answer(RaftPkg& s2, const std::string& addr) {
     return s2.fNet->handleStaleRespFrom(addr) || s2.fNet->handleRespFrom(addr);
 }
 
+// S3 and S4 stop hearing the leader S1 and grant the pre-vote of S2, which
+// S1 denies, so S2 starts the vote. S1 does not answer the vote; the grants
+// of S3 and S4 stay in flight.
+static int open_vote_with_grants_in_flight(RaftPkg& s1, RaftPkg& s2,
+                                           RaftPkg& s3, RaftPkg& s4) {
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3, &s4};
+    std::vector<RaftPkg*> granting = {&s3, &s4};
+    const uint64_t term = s2.raftServer->get_term();
+    for (RaftPkg* pp: granting) stop_hearing_leader(*pp, pkgs);
+
+    s2.fTimer->invoke( timer_task_type::election_timer );
+    CHK_TRUE( s2.fNet->execReqResp(s1.myEndpoint) );
+    for (RaftPkg* pp: granting) {
+        CHK_TRUE( s2.fNet->execReqResp(pp->myEndpoint) );
+    }
+    CHK_EQ( term + 1, s2.raftServer->get_term() );
+    for (RaftPkg* pp: {&s1, &s3, &s4}) {
+        CHK_EQ( 1, s2.fNet->getNumPendingReqs(pp->myEndpoint) );
+        CHK_TRUE( s2.fNet->getFirstPendingReq(pp->myEndpoint)->get_type() ==
+                  msg_type::request_vote_request );
+    }
+
+    s2.fNet->makeReqFailAll(s1.myEndpoint);
+    for (RaftPkg* pp: granting) {
+        CHK_TRUE( s2.fNet->delieverReqTo(pp->myEndpoint) );
+        CHK_TRUE( s2.fNet->getFirstPendingResp(pp->myEndpoint)->get_accepted() );
+    }
+    return 0;
+}
+
 int pending_prevote_grant_after_leader_request_test(bool via_snapshot) {
     // A grant to a pre-vote that ended when the server got a request of the
     // leader must not count in its next pre-vote of the same term.
@@ -2019,9 +2049,10 @@ int prevote_resp_during_forced_vote_test() {
 int answers_after_config_apply_test(size_t mode) {
     // S2 applies a config that takes away voters while its election round
     // is open: the answers of that round must not count in the new config.
-    // Modes 0-2 make S3 and S4 learners. Mode 0: pre-vote grants in flight;
-    // mode 1: vote grants in flight; mode 2: S3's vote counted before the
-    // config, a deny after it. Mode 3: as mode 2, the config removes S3.
+    // Modes 0-2 make S3 and S4 learners. Mode 0: pre-vote grants in flight,
+    // S3's until the next round; mode 1: vote grants in flight; mode 2: S3's
+    // vote counted before the config, a deny after it. Mode 3: as mode 2,
+    // the config removes S3.
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
 
@@ -2149,9 +2180,8 @@ int answers_after_config_apply_test(size_t mode) {
     }
 
     if (mode == 0) {
-        for (const std::string& addr: granting) {
-            CHK_TRUE( handle_answer(s2, addr) );
-        }
+        // S4's grant arrives; S3's stays in flight until the next round.
+        CHK_TRUE( handle_answer(s2, s4_addr) );
         CHK_EQ( term, s2.raftServer->get_term() );
     } else if (mode == 1) {
         for (const std::string& addr: granting) {
@@ -2179,6 +2209,13 @@ int answers_after_config_apply_test(size_t mode) {
                   msg_type::pre_vote_request );
     } else {
         CHK_Z( s2.fNet->getNumPendingReqs(s4_addr) );
+    }
+
+    if (mode == 0) {
+        // With S2's own pre-vote, S3's grant would be a quorum of the new
+        // config: S2 must not start a vote.
+        CHK_TRUE( handle_answer(s2, s3_addr) );
+        CHK_EQ( term, s2.raftServer->get_term() );
     }
 
     s3.raftServer->resume_state_machine_execution();
@@ -2215,8 +2252,6 @@ int learner_flipped_during_vote_test() {
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
 
-    const uint64_t term = s2.raftServer->get_term();
-
     // S2 applies the new config only when its state machine resumes.
     s2.raftServer->pause_state_machine_execution();
     CHK_Z( make_learner(s1, 2) );
@@ -2227,30 +2262,7 @@ int learner_flipped_during_vote_test() {
             s2.raftServer->get_committed_log_idx() );
     CHK_FALSE( s2.raftServer->get_srv_config(2)->is_learner() );
 
-    stop_hearing_leader(s3, pkgs);
-    stop_hearing_leader(s4, pkgs);
-
-    // S1 denies the pre-vote of S2, S3 and S4 grant it: S2 starts the vote.
-    s2.fTimer->invoke( timer_task_type::election_timer );
-    CHK_TRUE( s2.fNet->execReqResp(s1_addr) );
-    for (const std::string& addr: granting) {
-        CHK_TRUE( s2.fNet->execReqResp(addr) );
-    }
-    CHK_EQ( term + 1, s2.raftServer->get_term() );
-    for (const std::string& addr: {s1_addr, s3_addr, s4_addr}) {
-        CHK_EQ( 1, s2.fNet->getNumPendingReqs(addr) );
-        CHK_TRUE( s2.fNet->getFirstPendingReq(addr)->get_type() ==
-                  msg_type::request_vote_request );
-    }
-
-    // S1 does not answer the vote.
-    s2.fNet->makeReqFailAll(s1_addr);
-
-    // S3 and S4 grant the vote, the grants stay in flight.
-    for (const std::string& addr: granting) {
-        CHK_TRUE( s2.fNet->delieverReqTo(addr) );
-        CHK_TRUE( s2.fNet->getFirstPendingResp(addr)->get_accepted() );
-    }
+    CHK_Z( open_vote_with_grants_in_flight(s1, s2, s3, s4) );
 
     s2.raftServer->resume_state_machine_execution();
     CHK_Z( wait_for_sm_exec({&s2}, COMMIT_TIMEOUT_SEC) );
@@ -2315,30 +2327,7 @@ int config_keeping_voters_keeps_vote_test() {
             s2.raftServer->get_committed_log_idx() );
     CHK_EQ( s4_priority, s2.raftServer->get_srv_config(4)->get_priority() );
 
-    stop_hearing_leader(s3, pkgs);
-    stop_hearing_leader(s4, pkgs);
-
-    // S1 denies the pre-vote of S2, S3 and S4 grant it: S2 starts the vote.
-    s2.fTimer->invoke( timer_task_type::election_timer );
-    CHK_TRUE( s2.fNet->execReqResp(s1_addr) );
-    for (const std::string& addr: granting) {
-        CHK_TRUE( s2.fNet->execReqResp(addr) );
-    }
-    CHK_EQ( term + 1, s2.raftServer->get_term() );
-    for (const std::string& addr: {s1_addr, s3_addr, s4_addr}) {
-        CHK_EQ( 1, s2.fNet->getNumPendingReqs(addr) );
-        CHK_TRUE( s2.fNet->getFirstPendingReq(addr)->get_type() ==
-                  msg_type::request_vote_request );
-    }
-
-    // S1 does not answer the vote.
-    s2.fNet->makeReqFailAll(s1_addr);
-
-    // S3 and S4 grant the vote, the grants stay in flight.
-    for (const std::string& addr: granting) {
-        CHK_TRUE( s2.fNet->delieverReqTo(addr) );
-        CHK_TRUE( s2.fNet->getFirstPendingResp(addr)->get_accepted() );
-    }
+    CHK_Z( open_vote_with_grants_in_flight(s1, s2, s3, s4) );
 
     // S2 applies the config: S3 and S4 are still voters.
     s2.raftServer->resume_state_machine_execution();
