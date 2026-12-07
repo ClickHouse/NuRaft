@@ -193,7 +193,10 @@ public:
         AutoAdjustQuorum = 24,
 
         /**
-         * Adding a server failed due to RPC errors and timeout expiry.
+         * Adding a server failed: the new server refused to join, its RPCs
+         * failed, or the join stopped advancing (see `raft_server::add_srv`).
+         * Invoked with the server lock held, on the thread of a response,
+         * a timer, or a membership change call such as `add_srv`.
          * ctx: null
          */
         ServerJoinFailed = 25,

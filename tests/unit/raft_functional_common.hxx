@@ -57,6 +57,7 @@ public:
         , targetSnpReadFailures(0)
         , snpDelayMs(0)
         , targetSnpObjRestarts(0)
+        , snpObjRestartTo(0)
         , numSnapshotCreations(0)
         , numSnapshotApplies(0)
         , myLog(logger)
@@ -120,9 +121,9 @@ public:
 
         if (!is_first_obj && targetSnpObjRestarts > 0) {
             // Like a state machine that lost its receive in progress:
-            // ask to restart the transfer.
+            // ask to restart the transfer, by default from the first object.
             targetSnpObjRestarts--;
-            obj_id = 0;
+            obj_id = snpObjRestartTo;
             return;
         }
 
@@ -440,8 +441,13 @@ public:
         snpDelayMs = delay_ms;
     }
 
-    void setSnpObjRestart(int num) {
+    void setSnpObjRestart(int num, ulong restart_to = 0) {
         targetSnpObjRestarts = num;
+        snpObjRestartTo = restart_to;
+    }
+
+    int getSnpObjRestart() const {
+        return targetSnpObjRestarts;
     }
 
     void setServersForCommit(const std::list<int>& src) {
@@ -491,6 +497,8 @@ private:
     std::atomic<size_t> snpDelayMs;
 
     std::atomic<int> targetSnpObjRestarts;
+
+    std::atomic<ulong> snpObjRestartTo;
 
     std::set<void*> openedUserCtxs;
     mutable std::mutex openedUserCtxsLock;

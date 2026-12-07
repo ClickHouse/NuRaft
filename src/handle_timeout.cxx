@@ -96,7 +96,6 @@ void raft_server::handle_hb_timeout(int32 srv_id) {
             if ( resp_timer_ms >= (uint64_t)params->heart_beat_interval_ *
                                   raft_server::raft_limits_.response_limit_ ) {
                 p_in("response timeout: %" PRIu64 " ms, will not retry", resp_timer_ms);
-                srv_to_join_snp_retry_required_ = false;
                 clear_snapshot_sync_ctx(*srv_to_join_);
                 return;
             }
@@ -107,7 +106,6 @@ void raft_server::handle_hb_timeout(int32 srv_id) {
             if (!succ) {
                 // Reconnection failed.
                 p_wn("reconnection failed, will not retry");
-                srv_to_join_snp_retry_required_ = false;
                 clear_snapshot_sync_ctx(*srv_to_join_);
                 return;
             }
