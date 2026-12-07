@@ -1614,6 +1614,98 @@ int stale_term_join_while_adding_test()
     return 0;
 }
 
+// Delivers `req` by hand and expects its processing to throw
+// `std::overflow_error`, which `rpc_session` would catch.
+static int deliver_by_hand_parse_fails(RaftPkg& src,
+                                       RaftPkg& dst,
+                                       ptr<req_msg> req)
+{
+    rpc_handler handler = [](ptr<resp_msg>&, ptr<rpc_exception>&) {};
+    ptr<FakeClient> client = src.fNet->findClient(dst.myEndpoint);
+    CHK_NONNULL( client.get() );
+    CHK_EQ( 0, src.fNet->getNumPendingReqs(dst.myEndpoint) );
+    client->send(req, handler);
+    bool thrown = false;
+    try {
+        src.fNet->delieverReqTo(dst.myEndpoint);
+    } catch (const std::overflow_error&) {
+        thrown = true;
+    }
+    CHK_TRUE( thrown );
+    // A request whose processing threw stays queued.
+    CHK_TRUE( src.fNet->makeReqFail(dst.myEndpoint) );
+    return 0;
+}
+
+int join_request_with_bad_config_test()
+{
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    // Each server leads its own single-server cluster.
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    CHK_TRUE( s2.raftServer->is_leader() );
+
+    // S2 is adding S3, and its join request to S3 is not delivered yet.
+    ptr<raft_result> ret =
+        s2.raftServer->add_srv( *(s3.getTestMgr()->get_srv_config()) );
+    CHK_TRUE( ret->get_accepted() );
+    ptr<peer> joiner = s2.fNet->getServerToJoin(s2.raftServer.get());
+    CHK_NONNULL( joiner.get() );
+
+    ulong term = s2.raftServer->get_term();
+    int voted_for = s2.getTestMgr()->read_state()->get_voted_for();
+    CHK_NEQ( -1, voted_for );
+    CHK_FALSE( s2.raftServer->is_catching_up() );
+
+    // A join request from S1, which has the lower ID, in a newer term,
+    // with the last byte of its configuration cut off.
+    s1.fNet->create_client(s2.myEndpoint);
+    ptr<buffer> conf = s1.raftServer->get_config()->serialize();
+    ptr<buffer> cut = buffer::alloc(conf->size() - 1);
+    memcpy(cut->data_begin(), conf->data_begin(), cut->size());
+    ptr<req_msg> bad_req = make_join_req(s1, s2, term + 1);
+    bad_req->log_entries()[0] =
+        cs_new<log_entry>(term + 1, cut, log_val_type::conf);
+
+    CHK_Z( deliver_by_hand_parse_fails(s1, s2, bad_req) );
+
+    // Nothing changed: S2 still leads in its term with its vote, is not
+    // catching up, and is still adding S3.
+    CHK_TRUE( s2.raftServer->is_leader() );
+    CHK_EQ( s2.myId, s2.raftServer->get_leader() );
+    CHK_EQ( term, s2.raftServer->get_term() );
+    CHK_EQ( term, s2.getTestMgr()->read_state()->get_term() );
+    CHK_EQ( voted_for, s2.getTestMgr()->read_state()->get_voted_for() );
+    CHK_FALSE( s2.raftServer->is_catching_up() );
+    CHK_FALSE( s2.getTestMgr()->read_state()->is_catching_up() );
+    CHK_TRUE( joiner == s2.fNet->getServerToJoin(s2.raftServer.get()) );
+
+    // The same request with the whole configuration is accepted: S2 yields
+    // its add to the lower ID and follows S1 in the newer term.
+    bool accepted = false;
+    CHK_Z( deliver_by_hand(s1, s2, make_join_req(s1, s2, term + 1), accepted) );
+    CHK_TRUE( accepted );
+    CHK_FALSE( s2.raftServer->is_leader() );
+    CHK_EQ( s1.myId, s2.raftServer->get_leader() );
+    CHK_EQ( term + 1, s2.raftServer->get_term() );
+    CHK_TRUE( s2.raftServer->is_catching_up() );
+    CHK_NULL( s2.fNet->getServerToJoin(s2.raftServer.get()).get() );
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+    f_base->destroy();
+
+    return 0;
+}
+
 int stale_term_catch_up_requests_test()
 {
     reset_log_files();
@@ -5355,6 +5447,9 @@ int main(int argc, char** argv) {
 
     ts.doTest( "stale term join while adding test",
                stale_term_join_while_adding_test );
+
+    ts.doTest( "join request with bad config test",
+               join_request_with_bad_config_test );
 
     ts.doTest( "stale term catch up requests test",
                stale_term_catch_up_requests_test );
