@@ -592,14 +592,12 @@ void raft_server::shutdown() {
         bg_append_thread_.join();
     }
 
-    {
-        auto_lock(auto_fwd_reqs_lock_);
-        p_in("clean up auto-forwarding queue: %zu elems", auto_fwd_reqs_.size());
-        auto_fwd_reqs_.clear();
-    }
-
     p_in("clean up auto-forwarding clients");
     cleanup_auto_fwd_pkgs();
+
+    // After `cleanup_auto_fwd_pkgs`: with no client in use, nothing is queued again.
+    size_t num_cancelled = fail_auto_fwd_reqs(cmd_result_code::CANCELLED);
+    p_in("cancelled %zu requests in the auto-forwarding queue", num_cancelled);
 
     p_in("raft_server shutdown completed.");
 }
