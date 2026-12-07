@@ -872,6 +872,75 @@ int request_leadership_after_stop_test() {
     return 0;
 }
 
+int request_leadership_refused_by_callback_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+    CHK_TRUE( s1.raftServer->is_leader() );
+
+    // A `ProcessReq` callback that returns `ReturnNull` makes `process_req`
+    // return null, as Keeper's does while it recovers.
+    bool refuse_request = true;
+    s1.ctx->set_cb_func([&](cb_func::Type t, cb_func::Param* p) -> cb_func::ReturnCode {
+        if (t == cb_func::Type::ProcessReq && refuse_request) {
+            req_msg* req = static_cast<req_msg*>(p->ctx);
+            if (req->get_type() == msg_type::custom_notification_request) {
+                return cb_func::ReturnCode::ReturnNull;
+            }
+        }
+        return cb_default(t, p);
+    });
+
+    CHK_FALSE( s1.raftServer->request_leadership(2) );
+
+    // Send heartbeat: S1 did not resign, so S2 starts no election.
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    s1.fNet->execReqResp();
+    s1.fNet->execReqResp();
+    CHK_TRUE( s1.raftServer->is_leader() );
+    CHK_Z( s2.fNet->getNumPendingReqs(s1.myEndpoint) );
+    CHK_Z( s2.fNet->getNumPendingReqs(s3.myEndpoint) );
+
+    refuse_request = false;
+    CHK_TRUE( s1.raftServer->request_leadership(2) );
+
+    // Send heartbeat.
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    s1.fNet->execReqResp();
+    // After getting response of heartbeat, S1 will resign.
+    s1.fNet->execReqResp();
+
+    // Send vote requests.
+    CHK_GT( s2.fNet->getNumPendingReqs(s1.myEndpoint), 0 );
+    s2.fNet->execReqResp();
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+
+    // Send new config as a new leader.
+    s2.fNet->execReqResp();
+    // Follow-up: commit.
+    s2.fNet->execReqResp();
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+
+    CHK_FALSE( s1.raftServer->is_leader() );
+    CHK_TRUE( s2.raftServer->is_leader() );
+    CHK_EQ( 2, s1.raftServer->get_leader() );
+    CHK_EQ( 2, s3.raftServer->get_leader() );
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+    f_base->destroy();
+
+    return 0;
+}
+
 int learner_not_chosen_as_yield_successor_test() {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -2061,6 +2130,9 @@ int main(int argc, char** argv) {
 
     ts.doTest( "request leadership after stop test",
                request_leadership_after_stop_test );
+
+    ts.doTest( "request leadership refused by callback test",
+               request_leadership_refused_by_callback_test );
 
     ts.doTest( "learner not chosen as yield successor test",
                learner_not_chosen_as_yield_successor_test );
