@@ -80,25 +80,20 @@ void raft_server::handle_join_hb_timeout(ulong join_seq, int32 srv_id) {
     p_in("retrying snapshot read for server %d", srv_id);
     if (srv_to_join_->need_to_reconnect()) {
         p_in("rpc client for %d needs reconnection", srv_id);
-
-        ptr<raft_params> params = ctx_->get_params();
-        uint64_t resp_timer_ms = srv_to_join_->get_resp_timer_us() / 1000;
-        if ( resp_timer_ms >= (uint64_t)params->heart_beat_interval_ *
-                              raft_server::raft_limits_.response_limit_ ) {
-            p_in("response timeout: %" PRIu64 " ms, abandon the join", resp_timer_ms);
-            end_join();
-            return;
-        }
-
         ptr<srv_config> s_config =
             srv_config::deserialize( *srv_to_join_->get_config().serialize() );
-        bool succ = srv_to_join_->recreate_rpc(s_config, *ctx_);
-        if (!succ) {
-            // Reconnection failed.
-            p_wn("reconnection failed, abandon the join");
+        srv_to_join_->recreate_rpc(s_config, *ctx_);
+    }
+
+    // No client yet: during the reconnection back-off, or none was created.
+    if (srv_to_join_->need_to_reconnect()) {
+        if (is_join_stalled()) {
             end_join();
             return;
         }
+        p_in("no rpc client for server %d yet, retry later", srv_id);
+        enable_hb_for_peer(*srv_to_join_);
+        return;
     }
     sync_log_to_new_srv(0);
 }

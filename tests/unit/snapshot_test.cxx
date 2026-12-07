@@ -446,8 +446,9 @@ int stalled_join_ends_test() {
     }
     CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
 
-    // A join whose failed send is not retried after the response timeout
-    // ends at once.
+    // A failed send is retried after the response timeout too. While no
+    // client to S5 can be created, the join is kept until its progress is
+    // older than the snapshot sync timeout.
     CHK_TRUE( s1.raftServer->add_srv(*s5.getTestMgr()->get_srv_config())
                   ->get_accepted() );
     for (size_t ii = 0; ii < 4; ++ii) {
@@ -455,9 +456,17 @@ int stalled_join_ends_test() {
     }
     CHK_TRUE( s1.fNet->makeReqFail(s5_addr) );
     s1.fNet->ageServerToJoinResponse(s1.raftServer.get(), 2 * response_ms);
+    f_base->removeNetwork(s5_addr);
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    s1.fNet->ageServerToJoinProgress(s1.raftServer.get(), 2 * response_ms);
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    CHK_NONNULL( s1.fNet->getServerToJoin(s1.raftServer.get()).get() );
+    CHK_EQ( 5, s1_join_failed_count.load() );
+    s1.fNet->ageServerToJoinProgress(s1.raftServer.get(), 5 * response_ms);
     s1.fTimer->invoke( timer_task_type::heartbeat_timer );
     CHK_EQ( 6, s1_join_failed_count.load() );
     CHK_NULL( s1.fNet->getServerToJoin(s1.raftServer.get()).get() );
+    f_base->addNetwork(s5.fNet);
     CHK_EQ( cmd_result_code::OK,
             s1.raftServer->flip_learner_flag(2, false)->get_result_code() );
     for (size_t ii = 0; ii < 5; ++ii) {
@@ -742,15 +751,21 @@ int stale_join_heartbeat_test() {
     };
 
     // The first join of S5 waits for the retry of a failed send when the
-    // next membership change ends it.
+    // next membership change ends it, which cancels its heartbeat task.
     CHK_Z( start_and_fail_send() );
     ptr<delayed_task> old_hb_task =
         s1.fNet->getServerToJoin(s1.raftServer.get())->get_hb_task();
     CHK_NONNULL( old_hb_task.get() );
+    CHK_TRUE( s1.fNet->isServerToJoinSnapshotRetryRequired(s1.raftServer.get()) );
+    size_t num_hb_tasks =
+        s1.fTimer->getNumPendingTasks(timer_task_type::heartbeat_timer);
     s1.fNet->ageServerToJoinProgress(s1.raftServer.get(), long_ago_ms);
     CHK_EQ( cmd_result_code::OK,
             s1.raftServer->flip_learner_flag(2, true)->get_result_code() );
     CHK_EQ( 1, s1_join_failed_count.load() );
+    CHK_EQ( num_hb_tasks - 1,
+            s1.fTimer->getNumPendingTasks(timer_task_type::heartbeat_timer) );
+    CHK_FALSE( s1.fNet->isServerToJoinSnapshotRetryRequired(s1.raftServer.get()) );
     for (size_t ii = 0; ii < 5; ++ii) {
         s1.fNet->execReqResp();
     }

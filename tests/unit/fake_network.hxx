@@ -445,6 +445,10 @@ public:
         return get_srv_to_join(srv);
     }
 
+    bool isServerToJoinSnapshotRetryRequired(raft_server* srv) {
+        return is_srv_to_join_snp_retry_required(srv);
+    }
+
     void ageServerToJoinProgress(raft_server* srv, int64_t ms) {
         age_join_progress(srv, ms);
     }
