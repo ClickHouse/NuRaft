@@ -4225,6 +4225,14 @@ int auto_forwarding_queue_after_leader_change_test() {
     return 0;
 }
 
+void record_error(ptr<raft_result>& ret, std::vector<std::string>& errs) {
+    raft_result::handler_type handler =
+        [&errs](ptr<buffer>&, ptr<std::exception>& err) {
+            errs.push_back( err ? err->what() : "" );
+        };
+    ret->when_ready(handler);
+}
+
 int auto_forwarding_queue_at_shutdown_test() {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -4261,6 +4269,9 @@ int auto_forwarding_queue_at_shutdown_test() {
             retry = append_one(s2, 8);
         };
     queued[0]->when_ready(forward_again);
+    std::vector<std::string> errs;
+    record_error(queued[1], errs);
+    record_error(queued[2], errs);
 
     s2.raftServer->shutdown();
 
@@ -4269,9 +4280,13 @@ int auto_forwarding_queue_at_shutdown_test() {
         CHK_FALSE( ret->get_accepted() );
         CHK_EQ( cmd_result_code::CANCELLED, ret->get_result_code() );
     }
+    CHK_EQ( 2, errs.size() );
+    for (auto& ee: errs) {
+        CHK_EQ( std::string("Request cancelled."), ee );
+    }
     CHK_NONNULL( retry.get() );
     CHK_TRUE( retry->has_result() );
-    CHK_EQ( cmd_result_code::NOT_LEADER, retry->get_result_code() );
+    CHK_EQ( cmd_result_code::CANCELLED, retry->get_result_code() );
     // The queued requests were never sent.
     CHK_EQ( 1, s2.fNet->getNumPendingReqs("S1") );
 
@@ -4335,6 +4350,84 @@ int auto_forwarding_queue_with_client_in_use_test() {
         CHK_EQ( cmd_result_code::OK, ret->get_result_code() );
     }
     CHK_Z( s2.fNet->getNumPendingReqs("S3") );
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+int auto_forwarding_queue_after_stop_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    for (auto& pp: pkgs) {
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        param.auto_forwarding_ = true;
+        param.auto_forwarding_max_connections_ = 1;
+        pp->raftServer->update_params(param);
+    }
+
+    // One request in flight, three queued.
+    ptr<raft_result> ret1 = append_one(s2, 8);
+    std::vector<ptr<raft_result>> queued;
+    for (size_t ii = 0; ii < 3; ++ii) {
+        queued.push_back(append_one(s2, 8));
+    }
+    CHK_EQ( 1, s2.fNet->getNumPendingReqs("S1") );
+    CHK_FALSE( queued[0]->has_result() );
+
+    // A handler that forwards again when its request is cancelled.
+    std::vector<std::string> errs;
+    ptr<raft_result> retry;
+    raft_result::handler_type forward_again =
+        [&errs, &retry, &s2](ptr<buffer>&, ptr<std::exception>& err) {
+            errs.push_back( err ? err->what() : "" );
+            retry = append_one(s2, 8);
+        };
+    queued[0]->when_ready(forward_again);
+    record_error(queued[1], errs);
+    record_error(queued[2], errs);
+
+    s2.raftServer->stop_server();
+
+    // A request forwarded now is cancelled at once.
+    ptr<raft_result> late = append_one(s2, 8);
+    CHK_TRUE( late->has_result() );
+    CHK_EQ( cmd_result_code::CANCELLED, late->get_result_code() );
+    record_error(late, errs);
+    CHK_EQ( 1, errs.size() );
+
+    // The reply of the request in flight cancels the queued requests, and
+    // nothing more is sent.
+    CHK_TRUE( s2.fNet->execReqResp("S1") );
+    CHK_TRUE( ret1->get_accepted() );
+    CHK_EQ( cmd_result_code::OK, ret1->get_result_code() );
+    for (auto& ret: queued) {
+        CHK_TRUE( ret->has_result() );
+        CHK_FALSE( ret->get_accepted() );
+        CHK_EQ( cmd_result_code::CANCELLED, ret->get_result_code() );
+    }
+    CHK_EQ( 4, errs.size() );
+    for (auto& ee: errs) {
+        CHK_EQ( std::string("Request cancelled."), ee );
+    }
+    CHK_NONNULL( retry.get() );
+    CHK_TRUE( retry->has_result() );
+    CHK_EQ( cmd_result_code::CANCELLED, retry->get_result_code() );
+    CHK_Z( s2.fNet->getNumPendingReqs("S1") );
 
     s1.raftServer->shutdown();
     s2.raftServer->shutdown();
@@ -6450,6 +6543,9 @@ int main(int argc, char** argv) {
 
     ts.doTest( "auto forwarding queue with client in use test",
                auto_forwarding_queue_with_client_in_use_test );
+
+    ts.doTest( "auto forwarding queue after stop test",
+               auto_forwarding_queue_after_stop_test );
 
     ts.doTest( "follower with zero commit quorum test",
                follower_with_zero_commit_quorum_test,
