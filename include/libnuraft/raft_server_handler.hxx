@@ -81,10 +81,15 @@ protected:
     }
 
     /**
-     * Starts the normal leader-side removal operation (for testing).
+     * Starts the normal leader-side removal operation, as the leader
+     * (for testing).
      */
     static void remove_server_from_cluster(raft_server* srv, int32 srv_id) {
+        std::lock_guard<std::recursive_mutex> guard(srv->lock_);
+        srv_role role = srv->role_;
+        srv->role_ = srv_role::leader;
         srv->rm_srv_from_cluster(srv_id);
+        srv->role_ = role;
     }
 
     /**

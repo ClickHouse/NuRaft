@@ -5876,6 +5876,118 @@ int late_snapshot_install_ack_future_format_test() {
     return 0;
 }
 
+// The index of the newest config entry at or below `idx` in `ls`.
+static ulong newest_conf_at_or_below(ptr<log_store> ls, ulong idx) {
+    for (ulong ii = idx; ii >= ls->start_index() && ii > 0; --ii) {
+        if (ls->is_conf(ii)) return ii;
+    }
+    return 0;
+}
+
+int snapshot_config_ignores_misplaced_config_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+    std::string s4_addr = "S4";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    RaftPkg s4(f_base, 4, s4_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3, &s4};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( {&s1, &s2} ) );
+
+    for (auto& pp: pkgs) {
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        param.snapshot_distance_ = 0;
+        param.reserved_log_items_ = 1000;
+        pp->raftServer->update_params(param);
+    }
+
+    auto commit_all = [&](const std::vector<RaftPkg*>& members) {
+        for (size_t round = 0; round < 3; ++round) {
+            s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+            for (size_t ii = 0; ii < 6; ++ii) {
+                s1.fNet->execReqResp();
+            }
+            CHK_Z( wait_for_sm_exec(members, COMMIT_TIMEOUT_SEC) );
+        }
+        return 0;
+    };
+    auto append_msg = [&](const std::string& test_msg) {
+        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
+        msg->put(test_msg);
+        return s1.raftServer->append_entries( {msg} )->get_accepted();
+    };
+
+    for (size_t ii = 0; ii < 4; ++ii) {
+        CHK_TRUE( append_msg("test" + std::to_string(ii)) );
+    }
+    CHK_Z( commit_all({&s1, &s2}) );
+
+    // A config entry stored one slot after the index it names, as older
+    // versions could write it. The index it names holds a client entry.
+    ptr<log_store> ls1 = s1.getTestMgr()->load_log_store();
+    ulong named_idx = ls1->next_slot() - 1;
+    CHK_FALSE( ls1->is_conf(named_idx) );
+    ptr<cluster_config> old_conf =
+        cluster_config::deserialize( *s1.raftServer->get_config()->serialize() );
+    old_conf->set_log_idx(named_idx);
+    ptr<log_entry> old_entry = cs_new<log_entry>( s1.raftServer->get_term(),
+                                                  old_conf->serialize(),
+                                                  log_val_type::conf );
+    ls1->append(old_entry);
+    CHK_TRUE( append_msg("last") );
+    CHK_Z( commit_all({&s1, &s2}) );
+    CHK_EQ( named_idx, s1.raftServer->get_config()->get_log_idx() );
+    ulong expected_conf_idx = newest_conf_at_or_below(ls1, named_idx);
+    CHK_GT( expected_conf_idx, 0 );
+
+    // S3 joins with that config, and S4 joins with the config that adds S3,
+    // which names the client entry as its previous config. Each creates its
+    // first snapshot at the index of that client entry.
+    std::vector<RaftPkg*> members = {&s1, &s2};
+    for (RaftPkg* joiner: {&s3, &s4}) {
+        raft_params param = joiner->raftServer->get_current_params();
+        param.snapshot_distance_ = named_idx;
+        joiner->raftServer->update_params(param);
+        members.push_back(joiner);
+        CHK_TRUE( s1.raftServer->add_srv( *joiner->getTestMgr()->get_srv_config() )
+                      ->get_accepted() );
+        CHK_Z( commit_all(members) );
+        CHK_NONNULL( s1.raftServer->get_config()->get_server(joiner->myId).get() );
+        if (joiner == &s3) {
+            CHK_EQ( named_idx, s1.raftServer->get_config()->get_prev_log_idx() );
+        }
+    }
+
+    // Each snapshot has the newest config entry at or below its index.
+    for (RaftPkg* joiner: {&s4, &s3}) {
+        TestSuite::setInfo("server id %d", joiner->myId);
+        ptr<snapshot> snp = s1.fNet->getLastSnapshot(joiner->raftServer.get());
+        CHK_NONNULL( snp.get() );
+        CHK_EQ( named_idx, snp->get_last_log_idx() );
+        CHK_EQ( expected_conf_idx, snp->get_last_config()->get_log_idx() );
+    }
+
+    print_stats(pkgs);
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+    s4.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
 } // namespace snapshot_test
 using namespace snapshot_test;
 
@@ -6058,6 +6170,9 @@ int main(int argc, char* argv[]) {
 
     ts.doTest( "late snapshot install ack future format test",
                late_snapshot_install_ack_future_format_test );
+
+    ts.doTest( "snapshot config ignores misplaced config test",
+               snapshot_config_ignores_misplaced_config_test );
 
 #ifdef ENABLE_RAFT_STATS
     _msg("raft stats: ENABLED\n");

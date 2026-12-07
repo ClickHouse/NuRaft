@@ -482,8 +482,7 @@ void raft_server::sync_log_to_new_srv(ulong start_idx) {
         }
 
         ptr<cluster_config> new_conf = cs_new<cluster_config>
-                                       ( log_store_->next_slot(),
-                                         cur_conf->get_log_idx() );
+                                       ( cur_conf->get_log_idx() );
         new_conf->get_servers().insert( new_conf->get_servers().end(),
                                         cur_conf->get_servers().begin(),
                                         cur_conf->get_servers().end() );
@@ -492,12 +491,7 @@ void raft_server::sync_log_to_new_srv(ulong start_idx) {
         new_conf->set_async_replication
                   ( cur_conf->is_async_replication() );
 
-        ptr<buffer> new_conf_buf(new_conf->serialize());
-        ptr<log_entry> entry( cs_new<log_entry>( state_->get_term(),
-                                                 new_conf_buf,
-                                                 log_val_type::conf,
-                                                 timer_helper::get_timeofday_us() ) );
-        store_log_entry(entry);
+        store_config_entry(new_conf);
         config_changing_ = true;
         uncommitted_config_ = new_conf;
         request_append_entries();
@@ -796,8 +790,7 @@ void raft_server::rm_srv_from_cluster(int32 srv_id) {
     }
 
     ptr<cluster_config> new_conf = cs_new<cluster_config>
-                                   ( log_store_->next_slot(),
-                                     cur_conf->get_log_idx() );
+                                   ( cur_conf->get_log_idx() );
     for (auto it = cur_conf->get_servers().cbegin();
           it != cur_conf->get_servers().cend();
           ++it ) {
@@ -809,19 +802,14 @@ void raft_server::rm_srv_from_cluster(int32 srv_id) {
     new_conf->set_async_replication
               ( cur_conf->is_async_replication() );
 
+    store_config_entry(new_conf);
+    config_changing_ = true;
+    uncommitted_config_ = new_conf;
+
     p_in( "removed server %d from configuration and "
           "save the configuration to log store at %" PRIu64,
           srv_id,
           new_conf->get_log_idx() );
-
-    config_changing_ = true;
-    uncommitted_config_ = new_conf;
-    ptr<buffer> new_conf_buf( new_conf->serialize() );
-    ptr<log_entry> entry( cs_new<log_entry>( state_->get_term(),
-                                             new_conf_buf,
-                                             log_val_type::conf,
-                                             timer_helper::get_timeofday_us() ) );
-    store_log_entry(entry);
 
     auto p_entry = peers_.find(srv_id);
     if (p_entry != peers_.end()) {
