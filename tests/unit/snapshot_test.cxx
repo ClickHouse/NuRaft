@@ -96,6 +96,8 @@ public:
     nuraft::EventAwaiter commitStarted;
     nuraft::EventAwaiter releaseCommit;
     std::map<ulong, nuraft::EventAwaiter> saved;
+    // Runs in the save of a first object that is not the last one, under `lock_`.
+    std::function<void()> inFirstObjSave;
 
     std::mutex recordLock;
     ulong pendingIdx = 0;
@@ -135,6 +137,7 @@ public:
             auto entry = saved.find(s.get_last_log_idx());
             if (entry != saved.end()) entry->second.invoke();
         }
+        if (is_first_obj && !is_last_obj && inFirstObjSave) inFirstObjSave();
     }
 
     bool apply_snapshot(snapshot& s) override
@@ -2941,20 +2944,22 @@ int snapshot_install_past_log_end_clears_config_change_test() {
     return 0;
 }
 
-// An install request carrying a whole single-object logical snapshot.
+// An install request carrying a whole single-object logical snapshot, or only
+// its first object if `done` is false.
 static ptr<req_msg> make_install_snapshot_req(ulong term,
                                               int src,
                                               int dst,
                                               ulong snp_idx,
                                               ulong snp_term,
-                                              const ptr<cluster_config>& conf) {
+                                              const ptr<cluster_config>& conf,
+                                              bool done = true) {
     ptr<snapshot> snp = cs_new<snapshot>( snp_idx, snp_term, conf, 0,
                                           snapshot::logical_object );
     ptr<buffer> data = buffer::alloc(sizeof(ulong) * 2);
     buffer_serializer bs(data);
     bs.put_u64(1);
     bs.put_u64(snp_idx);
-    snapshot_sync_req sync_req(snp, 0, data, true);
+    snapshot_sync_req sync_req(snp, 0, data, done);
     ptr<req_msg> req = cs_new<req_msg>( term,
                                         msg_type::install_snapshot_request,
                                         src,
@@ -2971,7 +2976,8 @@ static ptr<req_msg> make_install_snapshot_req(ulong term,
 
 // The newer request is: 0 - a newer leader's transfer, 1 - the same leader's
 // transfer after a reconnect, 2 - a newer leader's transfer of a snapshot
-// above the older one, 3 - a newer leader's heartbeat, which saves nothing.
+// above the older one, 3 - a newer leader's heartbeat, which saves nothing,
+// 4 - as 1, applied before the older request takes `lock_` back.
 int snapshot_last_object_saved_during_pause_test(size_t variant) {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -3019,7 +3025,8 @@ int snapshot_last_object_saved_during_pause_test(size_t variant) {
     // In variants 0 and 1 the older snapshot is above the newer one, so it is
     // not covered in either relock order. In variant 2 it is covered when the
     // newer one is applied first.
-    bool same_term = variant == 1;
+    bool newer_first = variant == 4;
+    bool same_term = variant == 1 || newer_first;
     bool term_only = variant == 3;
     ulong cur = s3.raftServer->get_term();
     ulong t1 = cur + 1;
@@ -3044,7 +3051,18 @@ int snapshot_last_object_saved_during_pause_test(size_t variant) {
     ptr<resp_msg> new_resp;
     std::thread old_thread([&]() { old_resp = s3.fNet->gotMsg(old_req); });
     s3_sm->saved.at(old_idx).wait_ms(LastObjectRaceSm::WAIT_LIMIT_MS);
-    std::thread new_thread([&]() { new_resp = s3.fNet->gotMsg(new_req); });
+    std::thread new_thread([&]() {
+        if (!newer_first) {
+            new_resp = s3.fNet->gotMsg(new_req);
+            return;
+        }
+        // The newer install runs in the handler of a first object, which
+        // holds `lock_` until the newer snapshot is applied.
+        ptr<req_msg> first_obj_req = make_install_snapshot_req
+                                     ( t2, new_src, 3, new_idx, cur, conf, false );
+        s3_sm->inFirstObjSave = [&]() { new_resp = s3.fNet->gotMsg(new_req); };
+        s3.fNet->gotMsg(first_obj_req);
+    });
     if (term_only) {
         new_thread.join();
     } else {
@@ -3064,6 +3082,8 @@ int snapshot_last_object_saved_during_pause_test(size_t variant) {
     CHK_NONNULL( old_resp.get() );
     CHK_FALSE( old_resp->get_accepted() );
     CHK_EQ( t2, old_resp->get_term() );
+    // The decline carries the next slot after the newer snapshot.
+    if (newer_first) CHK_EQ( new_idx + 1, old_resp->get_next_idx() );
     CHK_NONNULL( new_resp.get() );
     if (!term_only) CHK_TRUE( new_resp->get_accepted() );
     CHK_EQ( t2, s3.raftServer->get_term() );
@@ -5090,7 +5110,7 @@ int main(int argc, char* argv[]) {
 
     ts.doTest( "snapshot last object saved during pause test",
                snapshot_last_object_saved_during_pause_test,
-               TestRange<size_t>({0, 1, 2, 3}) );
+               TestRange<size_t>({0, 1, 2, 3, 4}) );
 
     ts.doTest( "snapshot install keeps commit pause test",
                snapshot_install_keeps_commit_pause_test );

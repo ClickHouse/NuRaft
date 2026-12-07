@@ -391,6 +391,7 @@ ptr<resp_msg> raft_server::handle_install_snapshot_req(req_msg& req, std::unique
 
     ptr<snapshot_sync_req> sync_req =
         snapshot_sync_req::deserialize(entries[0]->get_buf());
+    bool sync_declined = false;
     if (sync_req->get_snapshot().get_last_log_idx() <= quick_commit_index_) {
         p_wn( "received a snapshot (%" PRIu64 ") that is older than "
               "current commit idx (%" PRIu64 "), last log idx %" PRIu64,
@@ -421,10 +422,13 @@ ptr<resp_msg> raft_server::handle_install_snapshot_req(req_msg& req, std::unique
                                    sync_req->get_snapshot().get_last_log_idx() ) );
             }
         }
+    } else {
+        sync_declined = true;
     }
 
-    if (req.get_term() < state_->get_term()) {
-        // Reply at the current term, so that the deposed leader steps down.
+    // The last object releases `lock_`: reply at the current term, so that a
+    // deposed leader steps down, and with the current next slot.
+    if (sync_declined || req.get_term() < state_->get_term()) {
         resp = cs_new<resp_msg>( state_->get_term(),
                                  msg_type::install_snapshot_response,
                                  id_,
