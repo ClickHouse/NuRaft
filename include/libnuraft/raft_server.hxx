@@ -124,6 +124,7 @@ public:
             , busy_connection_limit_(20)
             , full_consensus_leader_limit_(4)
             , full_consensus_follower_limit_(2)
+            , join_snapshot_attempt_limit_(5)
             {}
 
         limits(const limits& src) {
@@ -142,6 +143,7 @@ public:
             busy_connection_limit_ = src.busy_connection_limit_.load();
             full_consensus_leader_limit_ = src.full_consensus_leader_limit_.load();
             full_consensus_follower_limit_ = src.full_consensus_follower_limit_.load();
+            join_snapshot_attempt_limit_ = src.join_snapshot_attempt_limit_.load();
             return *this;
         }
 
@@ -221,6 +223,13 @@ public:
          * heartbeat interval).
          */
         std::atomic<int32> full_consensus_follower_limit_;
+
+        /**
+         * A join is abandoned when the snapshot transfer to the joining
+         * server starts over more than this many times without getting
+         * past the most objects that an earlier attempt acknowledged.
+         */
+        std::atomic<int32> join_snapshot_attempt_limit_;
     };
 
     raft_server(context* ctx, const init_options& opt = init_options());
@@ -257,9 +266,15 @@ public:
      * Only leader will accept this operation.
      * It is rejected while another membership change is pending, with
      * `CONFIG_CHANGING`, `SERVER_IS_LEAVING` or `SERVER_IS_JOINING`.
-     * A join with no activity within its sync timeout is abandoned instead,
-     * and its `ServerJoinFailed` callback runs inside this call, on the
-     * caller's thread, with the server lock held.
+     * A join ends when the new server refuses it, when its RPCs fail or a
+     * server of another ID answers them, when it has not advanced within its
+     * sync timeout (`snapshot_sync_ctx_timeout_` while the new server needs a
+     * snapshot, else `response_limit_` heartbeats), or when its snapshot
+     * transfer starts over more than `join_snapshot_attempt_limit_` times
+     * without getting further.
+     * `ServerJoinFailed` is then invoked with the server lock held, on the
+     * thread of the response or timer that ended the join, or inside this
+     * call, on the caller's thread, when this call finds the join stalled.
      * Note that this is an asynchronous task so that needs more network
      * communications. Returning this function does not guarantee
      * adding the server.
@@ -1247,9 +1262,18 @@ protected:
     // `OK` if a membership change can be appended now. Caller holds `lock_`.
     cmd_result_code admit_membership_change();
     bool is_leave_pending() const;
+    // Records the progress of the join, `true` if it advanced.
+    bool record_join_progress(ulong start_idx);
+    void start_join_snapshot_attempt(ulong offset);
+    // `true` if the join has not advanced within its sync timeout, or its
+    // snapshot transfer started over too many times without getting further.
+    bool is_join_stalled();
+    // Resets `srv_to_join_`, then invokes `ServerJoinFailed`.
+    void end_join();
     void enable_hb_for_peer(peer& p);
     void stop_election_timer();
     void handle_hb_timeout(int32 srv_id);
+    void handle_join_hb_timeout(ulong join_seq, int32 srv_id);
     void reset_peer_info();
     void handle_election_timeout();
     void sync_log_to_new_srv(ulong start_idx);
@@ -1750,10 +1774,36 @@ protected:
     ptr<peer> srv_to_join_;
 
     /**
+     * Progress of the join of `srv_to_join_`, protected by `lock_`: the
+     * largest log index that the new server reported, the snapshot transfer
+     * of the current attempt, its last offset, the object IDs that the
+     * attempt acknowledged (including the one it started from) and their
+     * number, the most objects an attempt acknowledged and whether the
+     * current attempt got past that, the number of attempts that did not,
+     * and the time since the join last advanced.
+     */
+    ulong srv_to_join_log_idx_;
+    std::weak_ptr<snapshot_sync_ctx> srv_to_join_snp_ctx_;
+    ulong srv_to_join_snp_offset_;
+    std::unordered_set<ulong> srv_to_join_snp_acked_;
+    ulong srv_to_join_snp_acked_num_;
+    ulong srv_to_join_snp_best_;
+    bool srv_to_join_snp_past_best_;
+    int32 srv_to_join_snp_attempts_;
+    timer_helper srv_to_join_progress_timer_;
+
+    /**
      * `true` if `sync_log_to_new_srv` needs to be called again upon
-     * a temporary heartbeat.
+     * a temporary heartbeat of the current join.
      */
     std::atomic<bool> srv_to_join_snp_retry_required_;
+
+    /**
+     * Number of the join of `srv_to_join_`, protected by `lock_`. Its
+     * heartbeat task carries it, so that the task of an ended join does
+     * nothing for a later join of the same server.
+     */
+    ulong srv_to_join_seq_;
 
     /**
      * Server that is agreed to leave,

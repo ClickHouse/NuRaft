@@ -36,8 +36,12 @@ bool raft_server_handler::force_recreate_peer_rpc(raft_server* srv,
     return config && pp->recreate_rpc(config, *srv->ctx_, true);
 }
 
-void raft_server_handler::age_peer_activity(ptr<peer>& pp, int64_t ms) {
-    pp->last_active_timer_.reset(-ms);
+void raft_server_handler::age_join_progress(raft_server* srv, int64_t ms) {
+    srv->srv_to_join_progress_timer_.reset(-ms);
+}
+
+void raft_server_handler::age_peer_response(ptr<peer>& pp, int64_t ms) {
+    pp->last_resp_timer_.reset(-ms);
 }
 
 // === FakeNetworkBase

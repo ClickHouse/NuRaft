@@ -184,8 +184,11 @@ protected:
     /// Forces RPC-client recreation for a current peer (for testing).
     static bool force_recreate_peer_rpc(raft_server* srv, ptr<peer>& pp);
 
-    /// Moves a peer's last activity `ms` milliseconds into the past (for testing).
-    static void age_peer_activity(ptr<peer>& pp, int64_t ms);
+    /// Moves the last advance of the join `ms` milliseconds into the past (for testing).
+    static void age_join_progress(raft_server* srv, int64_t ms);
+
+    /// Moves a peer's last response `ms` milliseconds into the past (for testing).
+    static void age_peer_response(ptr<peer>& pp, int64_t ms);
 };
 
 }

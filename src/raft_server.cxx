@@ -98,7 +98,14 @@ raft_server::raft_server(context* ctx, const init_options& opt)
     , config_(ctx->state_mgr_->load_config())
     , uncommitted_config_(nullptr)
     , srv_to_join_(nullptr)
+    , srv_to_join_log_idx_(0)
+    , srv_to_join_snp_offset_(0)
+    , srv_to_join_snp_acked_num_(0)
+    , srv_to_join_snp_best_(0)
+    , srv_to_join_snp_past_best_(false)
+    , srv_to_join_snp_attempts_(0)
     , srv_to_join_snp_retry_required_(false)
+    , srv_to_join_seq_(0)
     , srv_to_leave_(nullptr)
     , srv_to_leave_target_idx_(0)
     , conf_to_add_(nullptr)
@@ -2017,11 +2024,7 @@ void raft_server::handle_ext_resp(ptr<resp_msg>& resp, ptr<rpc_exception>& err) 
              msg_type_to_string(resp->get_type()).c_str(),
              resp->get_src(), source_peer->get_id());
         if (source_peer == srv_to_join_) {
-            int32 joiner_id = srv_to_join_->get_id();
-            reset_srv_to_join();
-
-            cb_func::Param param(id_, leader_, joiner_id);
-            invoke_callback(cb_func::ServerJoinFailed, &param);
+            end_join();
         }
         return;
     }
@@ -2113,6 +2116,11 @@ void raft_server::handle_ext_resp_err(rpc_exception& err) {
                      "retry with temp heartbeat", srv_to_join_->get_id());
                 srv_to_join_snp_retry_required_ = true;
                 enable_hb_for_peer(*srv_to_join_);
+            } else {
+                p_wn("sending snapshot to joining server %d failed after "
+                     "its transfer timed out, abandon the join",
+                     srv_to_join_->get_id());
+                end_join();
             }
         }
     }

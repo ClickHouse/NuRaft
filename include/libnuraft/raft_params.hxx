@@ -458,6 +458,8 @@ public:
     /**
      * Timeout(ms) for snapshot_sync_ctx, if a single snapshot syncing request
      * exceeds this, it will be considered as timeout and ctx will be released.
+     * A join whose new server needs a snapshot is also abandoned when it has
+     * not advanced for this long.
      * 0 means it will be set to the default value
      * `heart_beat_interval_ * response_limit_`.
      */
