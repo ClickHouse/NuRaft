@@ -974,14 +974,16 @@ void raft_server::on_log_compacted(ulong log_idx,
 static bool same_members(const cluster_config& a, const cluster_config& b) {
     if (a.get_servers().size() != b.get_servers().size()) return false;
     for (const ptr<srv_config>& s: a.get_servers()) {
-        if (!b.get_server(s->get_id())) return false;
+        ptr<srv_config> o = b.get_server(s->get_id());
+        if ( !o || o->is_learner() != s->is_learner() ||
+             o->is_new_joiner() != s->is_new_joiner() ) return false;
     }
     return true;
 }
 
 // Whether `conf` is the newest membership change before the config entry
 // at `leader_idx` (appended by `become_leader`): no config entry between
-// them changes its members.
+// them changes its members or their learner or new-joiner flags.
 static bool is_newest_member_change(log_store& ls, ulong leader_idx,
                                     const cluster_config& conf) {
     if (conf.get_log_idx() >= leader_idx) return false;

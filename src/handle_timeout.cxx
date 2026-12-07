@@ -140,10 +140,13 @@ void raft_server::handle_hb_timeout(int32 srv_id) {
              removal_cnt >= raft_server::raft_limits_.response_limit_ ) {
             // Force remove the server.
             p_er("force remove peer %d", p->get_id());
-            handle_join_leave_rpc_err(msg_type::leave_cluster_request, p);
-            // A peer that is still in `peers_` needs the commit of the
-            // removal config created above.
-            if (peers_.find(p->get_id()) == peers_.end()) return;
+            if (removal_config) {
+                handle_join_leave_rpc_err(msg_type::leave_cluster_request, p);
+                return;
+            }
+            // The peer stays, also as the only peer, until it gets the
+            // commit of this config.
+            rm_srv_from_cluster(p->get_id());
         }
     }
 

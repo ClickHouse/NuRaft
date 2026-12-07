@@ -686,6 +686,9 @@ void raft_server::handle_leave_cluster_resp(resp_msg& resp) {
     }
 
     p_db("peer accepted to stepping down, removing this server from cluster");
+    // An accepted leave response restarts the response window, like an
+    // accepted append response.
+    pit->second->reset_resp_timer();
     rm_srv_from_cluster(resp.get_src());
 }
 
