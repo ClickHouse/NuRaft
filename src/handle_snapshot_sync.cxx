@@ -347,6 +347,18 @@ ptr<req_msg> raft_server::create_sync_snapshot_req(ptr<peer>& pp,
 }
 
 ptr<resp_msg> raft_server::handle_install_snapshot_req(req_msg& req, std::unique_lock<std::recursive_mutex>& guard) {
+    // A leader that tried to roll back committed logs is invalid for its term. Its
+    // joins are refused, so the exemption covers only a join accepted before the
+    // marker was set. Next index 0 makes the leader probe from its own log end
+    // instead of resending the snapshot.
+    if ( !state_->is_catching_up() && is_from_rejected_leader(req) ) {
+        return cs_new<resp_msg>( state_->get_term(),
+                                 msg_type::install_snapshot_response,
+                                 id_,
+                                 req.get_src(),
+                                 0 );
+    }
+
     if (req.get_term() == state_->get_term() && !state_->is_catching_up()) {
         if (role_ == srv_role::candidate) {
             become_follower();
@@ -391,6 +403,7 @@ ptr<resp_msg> raft_server::handle_install_snapshot_req(req_msg& req, std::unique
 
     ptr<snapshot_sync_req> sync_req =
         snapshot_sync_req::deserialize(entries[0]->get_buf());
+    bool sync_declined = false;
     if (sync_req->get_snapshot().get_last_log_idx() <= quick_commit_index_) {
         p_wn( "received a snapshot (%" PRIu64 ") that is older than "
               "current commit idx (%" PRIu64 "), last log idx %" PRIu64,
@@ -421,6 +434,18 @@ ptr<resp_msg> raft_server::handle_install_snapshot_req(req_msg& req, std::unique
                                    sync_req->get_snapshot().get_last_log_idx() ) );
             }
         }
+    } else {
+        sync_declined = true;
+    }
+
+    // The last object releases `lock_`: reply at the current term, so that a
+    // deposed leader steps down, and with the current next slot.
+    if (sync_declined || req.get_term() < state_->get_term()) {
+        resp = cs_new<resp_msg>( state_->get_term(),
+                                 msg_type::install_snapshot_response,
+                                 id_,
+                                 req.get_src(),
+                                 log_store_->next_slot() );
     }
 
     // Restart election timer here, as this function may take long time.
@@ -815,10 +840,12 @@ bool raft_server::handle_snapshot_sync_req(snapshot_sync_req& req, std::unique_l
     }
 
     if (is_last_obj) {
+        ulong last_obj_save = ++last_snp_obj_saves_;
+
         // let's pause committing in backgroud so it doesn't access logs
         // while they are being compacted
         guard.unlock();
-        pause_state_machine_execution();
+        snp_install_pauses_++;
         size_t wait_count = 0;
         while (!wait_for_state_machine_pause(500)) {
             p_in("waiting for state machine pause before applying snapshot: count %zu",
@@ -831,7 +858,10 @@ bool raft_server::handle_snapshot_sync_req(snapshot_sync_req& req, std::unique_l
             explicit ExecAutoResume(std::function<void()> func) : clean_func_(func) {}
             ~ExecAutoResume() { clean_func_(); }
             std::function<void()> clean_func_;
-        } exec_auto_resume([this](){ resume_state_machine_execution(); });
+        } exec_auto_resume([this](){
+            snp_install_pauses_--;
+            wake_up_sm_commit();
+        });
 
         // `lock_` was released above, `shutdown()` may have run meanwhile.
         if (stopping_) {
@@ -848,18 +878,18 @@ bool raft_server::handle_snapshot_sync_req(snapshot_sync_req& req, std::unique_l
             return true;
         }
 
+        if (last_snp_obj_saves_ != last_obj_save || role_ != srv_role::follower) {
+            p_wn( "another snapshot's last object was saved after this one, or "
+                  "this server is not a follower anymore, skip applying snapshot "
+                  "(idx %" PRIu64 ", term %" PRIu64 ")",
+                  req.get_snapshot().get_last_log_idx(),
+                  req.get_snapshot().get_last_log_term() );
+            return false;
+        }
+
         state_->set_receiving_snapshot(false);
         ctx_->state_mgr_->save_state(*state_);
         p_in("clear receiving snapshot flag");
-
-        // Only follower will run this piece of code, but let's check it again
-        if (role_ != srv_role::follower) {
-            // LCOV_EXCL_START
-            p_er("bad server role for applying a snapshot, exit for debugging");
-            ctx_->state_mgr_->system_exit(raft_err::N11_not_follower_for_snapshot);
-            _sys_exit(-1);
-            // LCOV_EXCL_STOP
-        }
 
         p_in( "successfully receive a snapshot (idx %" PRIu64 " term %" PRIu64
               ") from leader",

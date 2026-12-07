@@ -58,6 +58,7 @@ public:
         , snpDelayMs(0)
         , targetSnpObjRestarts(0)
         , snpObjRestartTo(0)
+        , keepReceivedSnapshotApart(false)
         , numSnapshotCreations(0)
         , numSnapshotApplies(0)
         , myLog(logger)
@@ -129,6 +130,7 @@ public:
 
         if (obj_id == 0) {
             // Special object containing metadata.
+            if (keepReceivedSnapshotApart) receivedCommits.clear();
             // Request next object.
             obj_id++;
             return;
@@ -153,10 +155,14 @@ public:
         ptr<buffer> data_commit = buffer::alloc(data_size);
         bs.get_buffer( data_commit );
 
-        commits[log_idx] = data_commit;
+        if (keepReceivedSnapshotApart) {
+            receivedCommits[log_idx] = data_commit;
+        } else {
+            commits[log_idx] = data_commit;
 
-        ptr<buffer> data_precommit = buffer::copy(*data_commit);
-        preCommits[log_idx] = data_precommit;
+            ptr<buffer> data_precommit = buffer::copy(*data_commit);
+            preCommits[log_idx] = data_precommit;
+        }
 
         // Request next object.
         obj_id++;
@@ -166,6 +172,11 @@ public:
         {   std::lock_guard<std::mutex> ll(dataLock);
             events.push_back("apply_snapshot " +
                              std::to_string(s.get_last_log_idx()));
+            for (auto& entry: receivedCommits) {
+                commits[entry.first] = entry.second;
+                preCommits[entry.first] = buffer::copy(*entry.second);
+            }
+            receivedCommits.clear();
         }
         std::lock_guard<std::mutex> ll(lastSnapshotLock);
         // NOTE: We only handle logical snapshot.
@@ -450,6 +461,14 @@ public:
         return targetSnpObjRestarts;
     }
 
+    bool keeps_received_snapshot_apart() {
+        return keepReceivedSnapshotApart;
+    }
+
+    void setKeepReceivedSnapshotApart(bool to) {
+        keepReceivedSnapshotApart = to;
+    }
+
     void setServersForCommit(const std::list<int>& src) {
         std::lock_guard<std::mutex> l(serversForCommitLock);
         serversForCommit = src;
@@ -481,6 +500,8 @@ private:
     uint64_t numRollbacksWithoutPreCommit = 0;
     uint64_t numRepeatedPreCommits = 0;
     std::map<uint64_t, ptr<buffer>> commits;
+    // Objects of the snapshot in transfer, see `keepReceivedSnapshotApart`.
+    std::map<uint64_t, ptr<buffer>> receivedCommits;
     std::list<uint64_t> rollbacks;
     std::list<std::string> events;
     mutable std::mutex dataLock;
@@ -499,6 +520,12 @@ private:
     std::atomic<int> targetSnpObjRestarts;
 
     std::atomic<ulong> snpObjRestartTo;
+
+    /**
+     * If `true`, received snapshot objects go to `receivedCommits`,
+     * and only `apply_snapshot` moves them to `commits`.
+     */
+    std::atomic<bool> keepReceivedSnapshotApart;
 
     std::set<void*> openedUserCtxs;
     mutable std::mutex openedUserCtxsLock;

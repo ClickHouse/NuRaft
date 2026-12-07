@@ -97,6 +97,11 @@ public:
         /**
          * Became a follower.
          * ctx: pointer to term number.
+         *
+         * Can be invoked by the thread that commits (the commit thread or a
+         * global worker) while it holds `commit_lock_`, when a candidate
+         * applies a config that takes away a voter: `create_snapshot()` with
+         * `serialize_commit_` or `shutdown()` hangs there.
          */
         BecomeFollower = 11,
 
@@ -193,8 +198,12 @@ public:
         AutoAdjustQuorum = 24,
 
         /**
-         * Adding a server failed: the new server refused to join, its RPCs
-         * failed, or the join stopped advancing (see `raft_server::add_srv`).
+         * Adding a server failed: the new server refused to join or to
+         * sync its log, its RPCs failed or a server of another ID answered
+         * them, or the join stopped advancing (see `raft_server::add_srv`).
+         * If the new server refused a request with a higher term, this
+         * server steps down, and the server can be added again once this
+         * server is the leader again.
          * Invoked with the server lock held, on the thread of a response,
          * a timer, or a membership change call such as `add_srv`.
          * ctx: null

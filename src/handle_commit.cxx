@@ -39,6 +39,17 @@ limitations under the License.
 
 namespace nuraft {
 
+// Whether a server that votes in `old_conf` does not vote in `new_conf`.
+static bool takes_away_a_voter(const cluster_config& old_conf,
+                               const cluster_config& new_conf) {
+    for (const ptr<srv_config>& s_old: old_conf.get_servers()) {
+        if (s_old->is_learner() || s_old->is_new_joiner()) continue;
+        ptr<srv_config> s_new = new_conf.get_server(s_old->get_id());
+        if (!s_new || s_new->is_learner() || s_new->is_new_joiner()) return true;
+    }
+    return false;
+}
+
 void raft_server::commit(ulong target_idx) {
     bool track_peers_sm_commit_idx = ctx_->get_params()->track_peers_sm_commit_idx_;
     if (target_idx > quick_commit_index_) {
@@ -123,11 +134,11 @@ void raft_server::commit_in_bg() {
 
      try {
         // WARNING:
-        //   If `sm_commit_paused_` is set, we shouldn't enter
+        //   If commit is paused, we shouldn't enter
         //   `commit_in_bg_exec()`, as it will cause an infinite loop.
         while ( ( quick_commit_index_ <= sm_commit_index_ ||
                   sm_commit_index_ >= log_store_->next_slot() - 1 ||
-                  sm_commit_paused_ ) &&
+                  is_sm_commit_paused() ) &&
                 sm_commit_notifier_target_idx_ == sm_commit_notifier_notified_idx_ ) {
             std::unique_lock<std::mutex> lock(commit_cv_lock_);
 
@@ -141,7 +152,7 @@ void raft_server::commit_in_bg() {
                 if (sm_commit_notifier_target_idx_ > sm_commit_notifier_notified_idx_) {
                     return true;
                 }
-                if (sm_commit_paused_) {
+                if (is_sm_commit_paused()) {
                     return false;
                 }
                 return ( log_store_->next_slot() - 1 > sm_commit_index_ &&
@@ -257,7 +268,7 @@ bool raft_server::commit_in_bg_exec(size_t timeout_ms, bool initial_commit_exec)
             return false;
 
         // Break the loop if state machine commit is paused.
-        if (sm_commit_paused_) {
+        if (is_sm_commit_paused()) {
             break;
         }
 
@@ -1191,6 +1202,14 @@ void raft_server::reconfigure(const ptr<cluster_config>& new_config) {
          new_config->get_log_idx(), new_config->get_prev_log_idx(),
          str_buf2.str().c_str(), id_, leader_.load(), state_->get_term());
 
+    if ( role_ == srv_role::candidate &&
+         takes_away_a_voter(*cur_config, *new_config) ) {
+        // The round's tally may count a server that no longer votes.
+        p_in("config %" PRIu64 " takes away a voter, ending the election "
+             "round of term %" PRIu64,
+             new_config->get_log_idx(), state_->get_term());
+        become_follower();
+    }
     update_target_priority();
 }
 
@@ -1225,7 +1244,10 @@ void raft_server::resume_state_machine_execution() {
           sm_commit_paused_ ? "PAUSED" : "ACTIVE",
           sm_commit_exec_in_progress_ ? "RUNNING" : "SLEEPING" );
     sm_commit_paused_ = false;
+    wake_up_sm_commit();
+}
 
+void raft_server::wake_up_sm_commit() {
     global_mgr* mgr = get_global_mgr();
     if (mgr) {
         // Global mgr.
@@ -1237,8 +1259,12 @@ void raft_server::resume_state_machine_execution() {
     }
 }
 
+bool raft_server::is_sm_commit_paused() const {
+    return sm_commit_paused_ || snp_install_pauses_;
+}
+
 bool raft_server::is_state_machine_execution_paused() const {
-    if (sm_commit_paused_ && !sm_commit_exec_in_progress_) {
+    if (is_sm_commit_paused() && !sm_commit_exec_in_progress_) {
         return true;
     }
     return false;
