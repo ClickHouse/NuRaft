@@ -638,14 +638,10 @@ void raft_server::handle_log_sync_resp(resp_msg& resp) {
         p_db("srv_to_join: %d\n", srv_to_join_->get_id());
         // A refusal carries the joiner's own log end, not what it received.
         if (!resp.get_accepted()) {
-            int32 joiner_id = srv_to_join_->get_id();
             p_wn("new server (%d) refused the log sync, next log idx %" PRIu64
                  ", give up",
-                 joiner_id, resp.get_next_idx());
-            reset_srv_to_join();
-
-            cb_func::Param param(id_, leader_, joiner_id);
-            invoke_callback(cb_func::ServerJoinFailed, &param);
+                 srv_to_join_->get_id(), resp.get_next_idx());
+            end_join();
             return;
         }
         // we are reusing heartbeat interval value to indicate when to stop retry

@@ -199,10 +199,11 @@ public:
 
         /**
          * Adding a server failed: the new server refused to join or to
-         * sync its log, its RPCs failed, or the join stopped advancing
-         * (see `raft_server::add_srv`). If the new server refused a request
-         * with a higher term, this server steps down, and the server can be
-         * added again once this server is the leader again.
+         * sync its log, its RPCs failed or a server of another ID answered
+         * them, or the join stopped advancing (see `raft_server::add_srv`).
+         * If the new server refused a request with a higher term, this
+         * server steps down, and the server can be added again once this
+         * server is the leader again.
          * Invoked with the server lock held, on the thread of a response,
          * a timer, or a membership change call such as `add_srv`.
          * ctx: null

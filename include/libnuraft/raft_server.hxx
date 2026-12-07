@@ -266,11 +266,12 @@ public:
      * Only leader will accept this operation.
      * It is rejected while another membership change is pending, with
      * `CONFIG_CHANGING`, `SERVER_IS_LEAVING` or `SERVER_IS_JOINING`.
-     * A join ends when the new server refuses it, when its RPCs fail, when
-     * it has not advanced within its sync timeout (`snapshot_sync_ctx_timeout_`
-     * while the new server needs a snapshot, else `response_limit_`
-     * heartbeats), or when its snapshot transfer starts over more than
-     * `join_snapshot_attempt_limit_` times without getting further.
+     * A join ends when the new server refuses it, when its RPCs fail or a
+     * server of another ID answers them, when it has not advanced within its
+     * sync timeout (`snapshot_sync_ctx_timeout_` while the new server needs a
+     * snapshot, else `response_limit_` heartbeats), or when its snapshot
+     * transfer starts over more than `join_snapshot_attempt_limit_` times
+     * without getting further.
      * `ServerJoinFailed` is then invoked with the server lock held, on the
      * thread of the response or timer that ended the join, or inside this
      * call, on the caller's thread, when this call finds the join stalled.

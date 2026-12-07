@@ -2023,11 +2023,7 @@ void raft_server::handle_ext_resp(ptr<resp_msg>& resp, ptr<rpc_exception>& err) 
              msg_type_to_string(resp->get_type()).c_str(),
              resp->get_src(), source_peer->get_id());
         if (source_peer == srv_to_join_) {
-            int32 joiner_id = srv_to_join_->get_id();
-            reset_srv_to_join();
-
-            cb_func::Param param(id_, leader_, joiner_id);
-            invoke_callback(cb_func::ServerJoinFailed, &param);
+            end_join();
         }
         return;
     }
