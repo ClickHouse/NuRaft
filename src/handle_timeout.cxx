@@ -62,6 +62,47 @@ void raft_server::check_srv_to_leave_timeout() {
     }
 }
 
+// Only the heartbeat task of the current join retries its snapshot read.
+void raft_server::handle_join_hb_timeout(ulong join_seq, int32 srv_id) {
+    recur_lock(lock_);
+
+    if (stopping_) {
+        p_wn("Triggered HB timer but server is shutting down");
+        return;
+    }
+
+    if (!srv_to_join_ || join_seq != srv_to_join_seq_) {
+        p_in("heartbeat task of an ended join of server %d, ignore it", srv_id);
+        return;
+    }
+    if (!srv_to_join_snp_retry_required_) return;
+
+    p_in("retrying snapshot read for server %d", srv_id);
+    if (srv_to_join_->need_to_reconnect()) {
+        p_in("rpc client for %d needs reconnection", srv_id);
+
+        ptr<raft_params> params = ctx_->get_params();
+        uint64_t resp_timer_ms = srv_to_join_->get_resp_timer_us() / 1000;
+        if ( resp_timer_ms >= (uint64_t)params->heart_beat_interval_ *
+                              raft_server::raft_limits_.response_limit_ ) {
+            p_in("response timeout: %" PRIu64 " ms, abandon the join", resp_timer_ms);
+            end_join();
+            return;
+        }
+
+        ptr<srv_config> s_config =
+            srv_config::deserialize( *srv_to_join_->get_config().serialize() );
+        bool succ = srv_to_join_->recreate_rpc(s_config, *ctx_);
+        if (!succ) {
+            // Reconnection failed.
+            p_wn("reconnection failed, abandon the join");
+            end_join();
+            return;
+        }
+    }
+    sync_log_to_new_srv(0);
+}
+
 void raft_server::handle_hb_timeout(int32 srv_id) {
     recur_lock(lock_);
 
@@ -81,36 +122,6 @@ void raft_server::handle_hb_timeout(int32 srv_id) {
 
         // Clear this flag to avoid pre-vote rejection.
         hb_alive_ = false;
-        return;
-    }
-
-    if ( srv_to_join_snp_retry_required_ &&
-         srv_to_join_ &&
-         srv_to_join_->get_id() == srv_id ) {
-        p_in("retrying snapshot read for server %d", srv_id);
-        if (srv_to_join_->need_to_reconnect()) {
-            p_in("rpc client for %d needs reconnection", srv_id);
-
-            ptr<raft_params> params = ctx_->get_params();
-            uint64_t resp_timer_ms = srv_to_join_->get_resp_timer_us() / 1000;
-            if ( resp_timer_ms >= (uint64_t)params->heart_beat_interval_ *
-                                  raft_server::raft_limits_.response_limit_ ) {
-                p_in("response timeout: %" PRIu64 " ms, will not retry", resp_timer_ms);
-                clear_snapshot_sync_ctx(*srv_to_join_);
-                return;
-            }
-
-            ptr<srv_config> s_config =
-                srv_config::deserialize( *srv_to_join_->get_config().serialize() );
-            bool succ = srv_to_join_->recreate_rpc(s_config, *ctx_);
-            if (!succ) {
-                // Reconnection failed.
-                p_wn("reconnection failed, will not retry");
-                clear_snapshot_sync_ctx(*srv_to_join_);
-                return;
-            }
-        }
-        sync_log_to_new_srv(0);
         return;
     }
 

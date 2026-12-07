@@ -830,17 +830,39 @@ bool raft_server::snapshot_and_compact(ulong committed_idx, bool forced_creation
             p_in("snapshot creation is scheduled by user");
         }
 
-        while ( conf->get_log_idx() > committed_idx &&
-                conf->get_prev_log_idx() >= log_store_->start_index() ) {
-            ptr<log_entry> conf_log
-                ( log_store_->entry_at( conf->get_prev_log_idx() ) );
-            conf = cluster_config::deserialize(conf_log->get_buf());
-        }
+        // Logs of older versions can store a config entry after the index it
+        // names, so take the latest config only if it is stored at that index
+        // or is the last snapshot's config, and is not newer than the snapshot.
+        // Else take the newest config entry above the last snapshot, or its config.
+        ulong conf_idx = conf->get_log_idx();
+        bool take_latest_conf =
+            conf_idx <= committed_idx &&
+            ( conf_idx >= log_store_->start_index()
+              ? log_store_->is_conf(conf_idx)
+              : ( local_snp &&
+                  local_snp->get_last_config()->get_log_idx() == conf_idx ) );
+        if (!take_latest_conf) {
+            ulong lowest_idx = log_store_->start_index();
+            if (local_snp) {
+                lowest_idx = std::max(lowest_idx, local_snp->get_last_log_idx() + 1);
+            }
+            ptr<cluster_config> found_conf;
+            for (ulong ii = committed_idx; ii >= lowest_idx && ii > 0; --ii) {
+                if (log_store_->is_conf(ii)) {
+                    found_conf = cluster_config::deserialize
+                                 ( log_store_->entry_at(ii)->get_buf() );
+                    break;
+                }
+            }
 
-        if ( conf->get_log_idx() > committed_idx &&
-             conf->get_prev_log_idx() > 0 &&
-             conf->get_prev_log_idx() < log_store_->start_index() ) {
-            if (!local_snp) {
+            if (found_conf) {
+                conf = found_conf;
+
+            } else if (local_snp) {
+                conf = local_snp->get_last_config();
+
+            } else if ( conf_idx > committed_idx &&
+                        log_store_->start_index() > 1 ) {
                 // LCOV_EXCL_START
                 p_er("No snapshot could be found while no configuration "
                      "cannot be found in current committed logs, "
@@ -849,22 +871,20 @@ bool raft_server::snapshot_and_compact(ulong committed_idx, bool forced_creation
                 _sys_exit(-1);
                 return false;
                 // LCOV_EXCL_STOP
-            }
-            conf = local_snp->get_last_config();
 
-        } else if ( conf->get_log_idx() > committed_idx &&
-                    conf->get_prev_log_idx() == 0 ) {
-            // Modified by Jung-Sang Ahn in May, 2018:
-            //  Since we remove configure from state machine
-            //  (necessary when we clone a node to another node),
-            //  config at log idx 1 may not be visiable in some condition.
-            p_wn("config at log idx 1 is not availabe, "
-                 "config log idx %" PRIu64 ", prev log idx %" PRIu64
-                 ", committed idx %" PRIu64,
-                 conf->get_log_idx(), conf->get_prev_log_idx(), committed_idx);
-            //ctx_->state_mgr_->system_exit(raft_err::N7_no_config_at_idx_one);
-            //_sys_exit(-1);
-            //return;
+            } else if (conf_idx > committed_idx) {
+                // Modified by Jung-Sang Ahn in May, 2018:
+                //  Since we remove configure from state machine
+                //  (necessary when we clone a node to another node),
+                //  config at log idx 1 may not be visiable in some condition.
+                p_wn("config at log idx 1 is not availabe, "
+                     "config log idx %" PRIu64 ", prev log idx %" PRIu64
+                     ", committed idx %" PRIu64,
+                     conf->get_log_idx(), conf->get_prev_log_idx(), committed_idx);
+                //ctx_->state_mgr_->system_exit(raft_err::N7_no_config_at_idx_one);
+                //_sys_exit(-1);
+                //return;
+            }
         }
 
         ulong log_term_to_compact = log_store_->term_at(committed_idx);
@@ -1093,9 +1113,7 @@ void raft_server::reconfigure(const ptr<cluster_config>& new_config) {
             enable_hb_for_peer(*p);
             if (srv_to_join_ && srv_to_join_->get_id() == p->get_id()) {
                 p->set_next_log_idx(srv_to_join_->get_next_log_idx());
-                clear_snapshot_sync_ctx(*srv_to_join_);
-                srv_to_join_->shutdown();
-                srv_to_join_.reset();
+                reset_srv_to_join();
             }
         }
     }

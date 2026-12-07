@@ -452,10 +452,14 @@ public:
         }
     }
 
-    void ageServerToJoinActivity(raft_server* srv, int64_t ms) {
+    void ageServerToJoinProgress(raft_server* srv, int64_t ms) {
+        age_join_progress(srv, ms);
+    }
+
+    void ageServerToJoinResponse(raft_server* srv, int64_t ms) {
         ptr<peer> joiner = get_srv_to_join(srv);
         if (joiner) {
-            age_peer_activity(joiner, ms);
+            age_peer_response(joiner, ms);
         }
     }
 

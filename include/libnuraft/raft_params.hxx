@@ -54,6 +54,12 @@ struct raft_params {
         /**
          * `append_entries()` and background worker threads will
          * use separate mutexes.
+         *
+         * On the leader, `append_entries()` holds its mutex from the
+         * `PreAppendLogLeader` callback to the `AppendLogs` callback, across
+         * the log store append and `pre_commit`. Those calls must not call a
+         * function that takes the mutex of the background threads, such as a
+         * config change, or they may deadlock.
          */
         dual_mutex = 0x1,
 
@@ -458,6 +464,8 @@ public:
     /**
      * Timeout(ms) for snapshot_sync_ctx, if a single snapshot syncing request
      * exceeds this, it will be considered as timeout and ctx will be released.
+     * A join whose new server needs a snapshot is also abandoned when it has
+     * not advanced for this long.
      * 0 means it will be set to the default value
      * `heart_beat_interval_ * response_limit_`.
      */
