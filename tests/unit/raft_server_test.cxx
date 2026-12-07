@@ -1409,6 +1409,25 @@ static ptr<req_msg> make_join_req(RaftPkg& src, RaftPkg& dst, ulong term)
     return req;
 }
 
+// A vote request from `src` in `term`, at the log position of `dst`.
+static ptr<req_msg> make_vote_req(RaftPkg& src, RaftPkg& dst, ulong term)
+{
+    ulong last_idx = dst.raftServer->get_last_log_idx();
+    ulong last_term = dst.raftServer->get_last_log_term();
+    // A log store compacted up to its last entry has only a dummy entry.
+    ptr<snapshot> snp = dst.sm->last_snapshot();
+    if (snp && snp->get_last_log_idx() == last_idx) {
+        last_term = snp->get_last_log_term();
+    }
+    return cs_new<req_msg>(term,
+                           msg_type::request_vote_request,
+                           src.myId,
+                           dst.myId,
+                           last_term,
+                           last_idx,
+                           dst.raftServer->get_committed_log_idx());
+}
+
 // A custom notification from `src` in `term`, built as the leader builds it.
 static ptr<req_msg> make_notification_req(RaftPkg& src,
                                           RaftPkg& dst,
@@ -1455,20 +1474,12 @@ int stale_term_join_request_test()
     CHK_EQ( s2.myId, s3.raftServer->get_leader() );
     CHK_FALSE( accepted );
 
-    // S3 cannot vote twice in `new_term`: it denies S1 first, then grants the
-    // same request to S2, which it voted for, so the denial is not the log check.
-    auto make_vote_req = [&](RaftPkg& candidate) {
-        return cs_new<req_msg>(new_term,
-                               msg_type::request_vote_request,
-                               candidate.myId,
-                               s3.myId,
-                               s3.raftServer->get_last_log_term(),
-                               s3.raftServer->get_last_log_idx(),
-                               s3.raftServer->get_committed_log_idx());
-    };
-    CHK_Z( deliver_by_hand(s1, s3, make_vote_req(s1), accepted) );
+    // S3 cannot vote twice in `new_term`: it denies S1 first, then grants S2,
+    // which it voted for, a request with the same log position, so the denial
+    // is not the log check.
+    CHK_Z( deliver_by_hand(s1, s3, make_vote_req(s1, s3, new_term), accepted) );
     CHK_FALSE( accepted );
-    CHK_Z( deliver_by_hand(s2, s3, make_vote_req(s2), accepted) );
+    CHK_Z( deliver_by_hand(s2, s3, make_vote_req(s2, s3, new_term), accepted) );
     CHK_TRUE( accepted );
 
     s1.raftServer->shutdown();
@@ -2144,29 +2155,47 @@ int equal_term_join_keeps_vote_test()
     ulong new_term = 0;
     CHK_Z( hand_leadership_to_s2(pkgs, old_term, new_term) );
 
-    // S2 invites S3 again in `new_term`, as after removing it. S3 accepts
-    // the join and keeps its vote for S2.
-    bool accepted = false;
-    CHK_Z( deliver_by_hand(s2, s3, make_join_req(s2, s3, new_term), accepted) );
-    CHK_TRUE( accepted );
+    // S2 removes S3 and adds it again in `new_term`.
+    s2.raftServer->remove_srv(s3.myId);
+    s2.fNet->execReqResp();
+    s2.fNet->execReqResp();
+    s2.fNet->execReqResp();
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    CHK_EQ( 2, s2.raftServer->get_config()->get_servers().size() );
+
+    ptr<raft_result> ret =
+        s2.raftServer->add_srv( *(s3.getTestMgr()->get_srv_config()) );
+    CHK_TRUE( ret->get_accepted() );
+    CHK_TRUE( s2.fNet->delieverReqTo(s3.myEndpoint) );
+    CHK_TRUE( s2.fNet->handleRespFrom(s3.myEndpoint) );
+
+    // S3 accepted the join, is catching up, and keeps its vote for S2.
+    CHK_EQ( new_term, s2.raftServer->get_term() );
+    CHK_TRUE( s3.raftServer->is_catching_up() );
     CHK_EQ( new_term, s3.getTestMgr()->read_state()->get_term() );
     CHK_EQ( s2.myId, s3.getTestMgr()->read_state()->get_voted_for() );
 
-    // S3 cannot vote twice in `new_term`: it denies S1, then grants the same
-    // request to S2, so the denial is not the log check.
-    auto make_vote_req = [&](RaftPkg& candidate) {
-        return cs_new<req_msg>(new_term,
-                               msg_type::request_vote_request,
-                               candidate.myId,
-                               s3.myId,
-                               s3.raftServer->get_last_log_term(),
-                               s3.raftServer->get_last_log_idx(),
-                               s3.raftServer->get_committed_log_idx());
-    };
-    CHK_Z( deliver_by_hand(s1, s3, make_vote_req(s1), accepted) );
+    // S3 cannot vote twice in `new_term`: it denies S1, then grants S2, which
+    // it voted for, a request with the same log position, so the denial is
+    // not the log check.
+    bool accepted = true;
+    CHK_Z( deliver_by_hand(s1, s3, make_vote_req(s1, s3, new_term), accepted) );
     CHK_FALSE( accepted );
-    CHK_Z( deliver_by_hand(s2, s3, make_vote_req(s2), accepted) );
+    CHK_Z( deliver_by_hand(s2, s3, make_vote_req(s2, s3, new_term), accepted) );
     CHK_TRUE( accepted );
+
+    // S3 finishes catching up and is in S2's configuration again.
+    for (size_t ii = 0; ii < 4; ++ii) {
+        s2.fNet->execReqResp();
+    }
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    for (size_t ii = 0; ii < 2; ++ii) {
+        s2.fTimer->invoke(timer_task_type::heartbeat_timer);
+        s2.fNet->execReqResp();
+        CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    }
+    CHK_EQ( 3, s2.raftServer->get_config()->get_servers().size() );
+    CHK_FALSE( s3.raftServer->is_catching_up() );
 
     // S4 voted for itself in its own lower term. Joining S2 moves it to
     // `new_term`, where it has not voted.
@@ -2174,8 +2203,7 @@ int equal_term_join_keeps_vote_test()
     CHK_Z( wait_for_sm_exec( {&s4}, COMMIT_TIMEOUT_SEC ) );
     CHK_EQ( s4.myId, s4.getTestMgr()->read_state()->get_voted_for() );
     CHK_GT( new_term, s4.raftServer->get_term() );
-    ptr<raft_result> ret =
-        s2.raftServer->add_srv( *(s4.getTestMgr()->get_srv_config()) );
+    ret = s2.raftServer->add_srv( *(s4.getTestMgr()->get_srv_config()) );
     CHK_TRUE( ret->get_accepted() );
     CHK_TRUE( s2.fNet->delieverReqTo(s4.myEndpoint) );
     CHK_TRUE( s2.fNet->handleRespFrom(s4.myEndpoint) );

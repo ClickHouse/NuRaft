@@ -265,6 +265,8 @@ ptr<resp_msg> raft_server::handle_join_cluster_req(req_msg& req) {
     index_at_becoming_leader_ = 0;
     leader_ = req.get_src();
 
+    // As in `update_term`, the vote is cleared only together with a new term,
+    // so a join from the leader of my current term keeps the vote I cast in it.
     if (req.get_term() != state_->get_term()) {
         state_->set_voted_for(-1);
     }
