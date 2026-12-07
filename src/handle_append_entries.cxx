@@ -827,6 +827,23 @@ void raft_server::rollback_log_entry(ulong idx, const ptr<log_entry>& entry) {
     }
 }
 
+// Logs at most one warning per second, the rest at trace level.
+bool raft_server::is_from_rejected_leader(req_msg& req) {
+    if ( !rejected_leader_term_ ||
+         req.get_term() != rejected_leader_term_ ) {
+        return false;
+    }
+    static timer_helper invalid_leader_log_timer(1000 * 1000, true);
+    int invalid_leader_log_lv =
+        invalid_leader_log_timer.timeout_and_reset() ? L_WARN : L_TRACE;
+    p_lv( invalid_leader_log_lv,
+          "deny %s from invalid leader %d of term %" PRIu64
+          ", it tried to roll back committed logs",
+          msg_type_to_string(req.get_type()).c_str(),
+          req.get_src(), req.get_term() );
+    return true;
+}
+
 ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
 {
     ptr<raft_params> params = ctx_->get_params();
@@ -911,16 +928,7 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
     // a valid leader. Do this before any state change: a denied request must
     // not mark the heartbeat alive (`update_target_priority`), as that makes
     // this node reject pre-votes from the other nodes.
-    if ( rejected_leader_term_ &&
-         req.get_term() == rejected_leader_term_ ) {
-        static timer_helper invalid_leader_log_timer(1000 * 1000, true);
-        int invalid_leader_log_lv =
-            invalid_leader_log_timer.timeout_and_reset() ? L_WARN : L_TRACE;
-        p_lv( invalid_leader_log_lv,
-              "deny request from invalid leader %d of term %" PRIu64
-              ", it tried to roll back committed logs",
-              req.get_src(), req.get_term() );
-
+    if ( is_from_rejected_leader(req) ) {
         ptr<resp_msg> invalid_leader_resp = cs_new<resp_msg>(
             state_->get_term(),
             msg_type::append_entries_response,
@@ -1181,11 +1189,24 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
                 cb_func::Param reject_param(id_, leader_, req.get_src(), &reject_args);
                 ctx_->cb_func_.call(cb_func::RejectedCommittedLogRollback, &reject_param);
 
-                // Deny without changing state. `resp` is already
-                // not-accepted, with next_idx_ at our own log tail.
-                // All later requests of this term are denied by the early
-                // check at the top of this function.
+                // Deny without changing the log or the commit index. `resp` is
+                // already not-accepted, with next_idx_ at our own log tail.
+                // Later requests of this term are denied by
+                // `is_from_rejected_leader`. This term has no valid leader,
+                // so do not deny pre-votes for it.
                 rejected_leader_term_ = req.get_term();
+                hb_alive_ = false;
+
+                // The leave request of this term came from the same invalid
+                // leader. A committed removal of this server still stands.
+                if ( steps_to_down_ > 0 &&
+                     accepted_leave_term_ == rejected_leader_term_ &&
+                     get_config()->get_server(id_) ) {
+                    p_wn("cancel the step-down started by the leave request of "
+                         "invalid leader %d of term %" PRIu64,
+                         req.get_src(), req.get_term());
+                    steps_to_down_ = 0;
+                }
                 deny_not_rewind(*resp);
 
                 // Do NOT restart the election timer: the sender is not a
@@ -1194,7 +1215,30 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
 
                 return resp;
             }
+            rollback_in_progress = true;
+        }
 
+        // Parse the config entries before the first rollback or store: a
+        // stored config entry that does not parse exits the process later, in
+        // `commit_conf`. The check above comes first, so that a leader that
+        // rolls back committed logs is rejected for its term either way.
+        for (size_t ii = 0; ii < req.log_entries().size(); ++ii) {
+            ptr<log_entry>& entry = req.log_entries().at(ii);
+            if (entry->get_val_type() != log_val_type::conf) continue;
+            try {
+                cluster_config::deserialize(entry->get_buf());
+            } catch (std::exception& ex) {
+                p_er( "config entry %" PRIu64 " of term %" PRIu64
+                      " from peer %d does not parse: %s",
+                      req.get_last_log_idx() + 1 + ii,
+                      entry->get_term(),
+                      req.get_src(),
+                      ex.what() );
+                throw;
+            }
+        }
+
+        if (rollback_in_progress) {
             p_in( "rollback logs: %" PRIu64 " - %" PRIu64
                   ", commit idx req %" PRIu64 ", quick %" PRIu64 ", sm %" PRIu64 ", "
                   "num log entries %zu, current count %zu",
@@ -1205,7 +1249,6 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
                   sm_commit_index_.load(),
                   req.log_entries().size(),
                   cnt );
-            rollback_in_progress = true;
 
             // Fail any pending async append_entries requests: any entries they refer to
             // are likely being rolled back, and leader term has changed.

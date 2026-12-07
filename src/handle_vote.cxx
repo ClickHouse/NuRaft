@@ -245,6 +245,7 @@ void raft_server::initiate_vote(bool force_vote) {
         //  2) I'm the only node in the group.
         state_->inc_term();
         state_->set_voted_for(-1);
+        drop_unfinished_snapshot_transfer();
         role_ = srv_role::candidate;
         index_at_becoming_leader_ = 0;
         votes_granted_ = 0;

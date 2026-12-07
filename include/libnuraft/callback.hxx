@@ -97,6 +97,11 @@ public:
         /**
          * Became a follower.
          * ctx: pointer to term number.
+         *
+         * Can be invoked by the thread that commits (the commit thread or a
+         * global worker) while it holds `commit_lock_`, when a candidate
+         * applies a config that takes away a voter: `create_snapshot()` with
+         * `serialize_commit_` or `shutdown()` hangs there.
          */
         BecomeFollower = 11,
 
@@ -193,7 +198,11 @@ public:
         AutoAdjustQuorum = 24,
 
         /**
-         * Adding a server failed due to RPC errors and timeout expiry.
+         * Adding a server failed due to RPC errors, timeout expiry, a
+         * refused log sync, or because the server being added refused a
+         * request with a higher term. In that case this server steps down,
+         * and the server can be added again once this server is the leader
+         * again.
          * ctx: null
          */
         ServerJoinFailed = 25,
