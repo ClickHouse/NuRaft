@@ -1874,6 +1874,9 @@ int prevote_grant_after_out_of_log_range_warning_test() {
 
     // The warning ended the candidacy of S2.
     CHK_TRUE( s2.fNet->getServerRole(s2.raftServer.get()) == srv_role::follower );
+
+    // S2 heard S1, and denies a fresh pre-vote of S3.
+    CHK_Z( deny_fresh_prevote(s2, s3, pkgs) );
     s2.fNet->makeReqFailAll(s3_addr);
 
     print_stats(pkgs);
@@ -1935,7 +1938,8 @@ int prevote_grant_after_config_commit_test(bool out_of_log_range) {
         CHK_Z( s2.fNet->getNumPendingReqs(s1_addr) );
         CHK_Z( s2.fNet->getNumPendingReqs(s3_addr) );
     } else {
-        // S3 still hears S1, and denies the pre-vote of S2.
+        // S3 has not timed out since it heard S1, and it applied the config
+        // while it heard S1, so it denies the pre-vote of S2.
         CHK_NONNULL( s2.fNet->getFirstPendingReq(s3_addr).get() );
         CHK_TRUE( s2.fNet->getFirstPendingReq(s3_addr)->get_type() ==
                   msg_type::pre_vote_request );
