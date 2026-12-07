@@ -1409,6 +1409,25 @@ static ptr<req_msg> make_join_req(RaftPkg& src, RaftPkg& dst, ulong term)
     return req;
 }
 
+// A vote request from `src` in `term`, at the log position of `dst`.
+static ptr<req_msg> make_vote_req(RaftPkg& src, RaftPkg& dst, ulong term)
+{
+    ulong last_idx = dst.raftServer->get_last_log_idx();
+    ulong last_term = dst.raftServer->get_last_log_term();
+    // A log store compacted up to its last entry has only a dummy entry.
+    ptr<snapshot> snp = dst.sm->last_snapshot();
+    if (snp && snp->get_last_log_idx() == last_idx) {
+        last_term = snp->get_last_log_term();
+    }
+    return cs_new<req_msg>(term,
+                           msg_type::request_vote_request,
+                           src.myId,
+                           dst.myId,
+                           last_term,
+                           last_idx,
+                           dst.raftServer->get_committed_log_idx());
+}
+
 // A custom notification from `src` in `term`, built as the leader builds it.
 static ptr<req_msg> make_notification_req(RaftPkg& src,
                                           RaftPkg& dst,
@@ -1455,20 +1474,12 @@ int stale_term_join_request_test()
     CHK_EQ( s2.myId, s3.raftServer->get_leader() );
     CHK_FALSE( accepted );
 
-    // S3 cannot vote twice in `new_term`: it denies S1 first, then grants the
-    // same request to S2, which it voted for, so the denial is not the log check.
-    auto make_vote_req = [&](RaftPkg& candidate) {
-        return cs_new<req_msg>(new_term,
-                               msg_type::request_vote_request,
-                               candidate.myId,
-                               s3.myId,
-                               s3.raftServer->get_last_log_term(),
-                               s3.raftServer->get_last_log_idx(),
-                               s3.raftServer->get_committed_log_idx());
-    };
-    CHK_Z( deliver_by_hand(s1, s3, make_vote_req(s1), accepted) );
+    // S3 cannot vote twice in `new_term`: it denies S1 first, then grants S2,
+    // which it voted for, a request with the same log position, so the denial
+    // is not the log check.
+    CHK_Z( deliver_by_hand(s1, s3, make_vote_req(s1, s3, new_term), accepted) );
     CHK_FALSE( accepted );
-    CHK_Z( deliver_by_hand(s2, s3, make_vote_req(s2), accepted) );
+    CHK_Z( deliver_by_hand(s2, s3, make_vote_req(s2, s3, new_term), accepted) );
     CHK_TRUE( accepted );
 
     s1.raftServer->shutdown();
@@ -2119,6 +2130,86 @@ int join_drops_unfinished_snapshot_transfer_test(bool keep_apart)
     CHK_EQ( !keep_apart,
             s4.getTestMgr()->read_state()->is_receiving_snapshot() );
     CHK_EQ( !keep_apart, s4.raftServer->is_receiving_snapshot() );
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+    s4.raftServer->shutdown();
+    f_base->destroy();
+
+    return 0;
+}
+
+int equal_term_join_keeps_vote_test()
+{
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    RaftPkg s4(f_base, 4, "S4");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    ulong old_term = 0;
+    ulong new_term = 0;
+    CHK_Z( hand_leadership_to_s2(pkgs, old_term, new_term) );
+
+    // S2 removes S3 and adds it again in `new_term`.
+    s2.raftServer->remove_srv(s3.myId);
+    s2.fNet->execReqResp();
+    s2.fNet->execReqResp();
+    s2.fNet->execReqResp();
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    CHK_EQ( 2, s2.raftServer->get_config()->get_servers().size() );
+
+    ptr<raft_result> ret =
+        s2.raftServer->add_srv( *(s3.getTestMgr()->get_srv_config()) );
+    CHK_TRUE( ret->get_accepted() );
+    CHK_TRUE( s2.fNet->delieverReqTo(s3.myEndpoint) );
+    CHK_TRUE( s2.fNet->handleRespFrom(s3.myEndpoint) );
+
+    // S3 accepted the join, is catching up, and keeps its vote for S2.
+    CHK_EQ( new_term, s2.raftServer->get_term() );
+    CHK_TRUE( s3.raftServer->is_catching_up() );
+    CHK_EQ( new_term, s3.getTestMgr()->read_state()->get_term() );
+    CHK_EQ( s2.myId, s3.getTestMgr()->read_state()->get_voted_for() );
+
+    // S3 cannot vote twice in `new_term`: it denies S1, then grants S2, which
+    // it voted for, a request with the same log position, so the denial is
+    // not the log check.
+    bool accepted = true;
+    CHK_Z( deliver_by_hand(s1, s3, make_vote_req(s1, s3, new_term), accepted) );
+    CHK_FALSE( accepted );
+    CHK_Z( deliver_by_hand(s2, s3, make_vote_req(s2, s3, new_term), accepted) );
+    CHK_TRUE( accepted );
+
+    // S3 finishes catching up and is in S2's configuration again.
+    for (size_t ii = 0; ii < 4; ++ii) {
+        s2.fNet->execReqResp();
+    }
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    for (size_t ii = 0; ii < 2; ++ii) {
+        s2.fTimer->invoke(timer_task_type::heartbeat_timer);
+        s2.fNet->execReqResp();
+        CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    }
+    CHK_EQ( 3, s2.raftServer->get_config()->get_servers().size() );
+    CHK_FALSE( s3.raftServer->is_catching_up() );
+
+    // S4 voted for itself in its own lower term. Joining S2 moves it to
+    // `new_term`, where it has not voted.
+    CHK_Z( launch_servers( {&s4} ) );
+    CHK_Z( wait_for_sm_exec( {&s4}, COMMIT_TIMEOUT_SEC ) );
+    CHK_EQ( s4.myId, s4.getTestMgr()->read_state()->get_voted_for() );
+    CHK_GT( new_term, s4.raftServer->get_term() );
+    ret = s2.raftServer->add_srv( *(s4.getTestMgr()->get_srv_config()) );
+    CHK_TRUE( ret->get_accepted() );
+    CHK_TRUE( s2.fNet->delieverReqTo(s4.myEndpoint) );
+    CHK_TRUE( s2.fNet->handleRespFrom(s4.myEndpoint) );
+    CHK_TRUE( s4.getTestMgr()->read_state()->is_catching_up() );
+    CHK_EQ( new_term, s4.getTestMgr()->read_state()->get_term() );
+    CHK_EQ( -1, s4.getTestMgr()->read_state()->get_voted_for() );
 
     s1.raftServer->shutdown();
     s2.raftServer->shutdown();
@@ -6393,6 +6484,9 @@ int main(int argc, char** argv) {
     ts.doTest( "join drops unfinished snapshot transfer test",
                join_drops_unfinished_snapshot_transfer_test,
                TestRange<bool>( {false, true} ) );
+
+    ts.doTest( "equal term join keeps vote test",
+               equal_term_join_keeps_vote_test );
 
     ts.doTest( "stale term leave request test",
                stale_term_leave_request_test );
