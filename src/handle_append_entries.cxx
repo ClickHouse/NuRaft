@@ -1059,13 +1059,6 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
 
     // --- Now this node is a follower, and given log is okay. ---
 
-    // A config entry that does not parse throws here, before anything is stored.
-    for (const ptr<log_entry>& entry: req.log_entries()) {
-        if (entry->get_val_type() == log_val_type::conf) {
-            cluster_config::deserialize(entry->get_buf());
-        }
-    }
-
     // set initialized flag
     if (!initialized_) initialized_ = true;
 
@@ -1201,7 +1194,30 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
 
                 return resp;
             }
+            rollback_in_progress = true;
+        }
 
+        // Parse the config entries before the first rollback or store: a
+        // stored config entry that does not parse exits the process later, in
+        // `commit_conf`. The check above comes first, so that a leader that
+        // rolls back committed logs is rejected for its term either way.
+        for (size_t ii = 0; ii < req.log_entries().size(); ++ii) {
+            ptr<log_entry>& entry = req.log_entries().at(ii);
+            if (entry->get_val_type() != log_val_type::conf) continue;
+            try {
+                cluster_config::deserialize(entry->get_buf());
+            } catch (std::exception& ex) {
+                p_er( "config entry %" PRIu64 " of term %" PRIu64
+                      " from peer %d does not parse: %s",
+                      req.get_last_log_idx() + 1 + ii,
+                      entry->get_term(),
+                      req.get_src(),
+                      ex.what() );
+                throw;
+            }
+        }
+
+        if (rollback_in_progress) {
             p_in( "rollback logs: %" PRIu64 " - %" PRIu64
                   ", commit idx req %" PRIu64 ", quick %" PRIu64 ", sm %" PRIu64 ", "
                   "num log entries %zu, current count %zu",
@@ -1212,7 +1228,6 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
                   sm_commit_index_.load(),
                   req.log_entries().size(),
                   cnt );
-            rollback_in_progress = true;
 
             // Fail any pending async append_entries requests: any entries they refer to
             // are likely being rolled back, and leader term has changed.
