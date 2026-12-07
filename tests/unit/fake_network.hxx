@@ -76,7 +76,7 @@ public:
 
     // Similar to `deliverReqTo`, but delivers request from the stale connections.
     // The response as a result of the request will be ignored.
-    bool delieverStaleReqTo(const std::string& endpoint);
+    bool delieverStaleReqTo(const std::string& endpoint, bool keep_resp = false);
 
     void delieverAllTo(const std::string& endpoint);
 
@@ -210,6 +210,11 @@ public:
     }
 
     bool isOnline() const { return online; }
+
+    // Clients of this network fail every `send` inline and become abandoned.
+    void setFailSendsInline(bool to) { failSendsInline = to; }
+
+    bool failsSendsInline() const { return failSendsInline; }
 
     void stop();
 
@@ -525,6 +530,7 @@ private:
     std::mutex clientsLock;
     std::list< ptr<FakeClient> > staleClients;
     bool online;
+    bool failSendsInline;
 };
 
 class FakeNetworkBase {

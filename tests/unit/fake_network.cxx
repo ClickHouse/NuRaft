@@ -86,6 +86,7 @@ FakeNetwork::FakeNetwork(const std::string& _endpoint,
     , base(_base)
     , handler(nullptr)
     , online(true)
+    , failSendsInline(false)
 {}
 
 ptr<rpc_client> FakeNetwork::create_client(const std::string& endpoint) {
@@ -196,7 +197,7 @@ bool FakeNetwork::delieverReqTo(const std::string& endpoint,
     return true;
 }
 
-bool FakeNetwork::delieverStaleReqTo(const std::string& endpoint)
+bool FakeNetwork::delieverStaleReqTo(const std::string& endpoint, bool keep_resp)
 {
     SimpleLogger* ll = base->getLogger();
 
@@ -205,7 +206,8 @@ bool FakeNetwork::delieverStaleReqTo(const std::string& endpoint)
 
     ptr<FakeClient> conn = nullptr;
     for (auto& entry: staleClients) {
-        if (entry->dstNet->getEndpoint() == endpoint && entry->isDstOnline()) {
+        if (entry->dstNet->getEndpoint() == endpoint && entry->isDstOnline() &&
+            !entry->pendingReqs.empty()) {
             conn = entry;
             break;
         }
@@ -228,7 +230,10 @@ bool FakeNetwork::delieverStaleReqTo(const std::string& endpoint)
               myEndpoint.c_str(), endpoint.c_str(),
               msg_type_to_string( pkg.req->get_type() ).c_str() );
 
-    // Ignore the response, just remove the request.
+    // Unless asked to keep it for `handleStaleRespFrom`, ignore the response.
+    if (keep_resp) {
+        conn->pendingResps.push_back( FakeNetwork::RespPkg(resp, pkg.whenDone) );
+    }
     conn->pendingReqs.erase(pkg_entry);
     return true;
 }
@@ -418,6 +423,14 @@ void FakeClient::send(ptr<req_msg>& req,
               motherNet->getEndpoint().c_str(),
               dstNet->getEndpoint().c_str(),
               msg_type_to_string( req->get_type() ).c_str() );
+    if (abandoned || motherNet->failsSendsInline()) {
+        // Like `asio_rpc_client`: abandoned on failure, fails the request at once.
+        abandoned = true;
+        ptr<resp_msg> rsp;
+        ptr<rpc_exception> exp( cs_new<rpc_exception>("abandoned client", req) );
+        when_done(rsp, exp);
+        return;
+    }
     pendingReqs.push_back( FakeNetwork::ReqPkg(req, when_done) );
 }
 
