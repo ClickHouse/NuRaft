@@ -1460,6 +1460,7 @@ int snapshot_receiver_drops_transfer_on_new_term_test() {
 
     // The transfer of S1 ended with its term.
     CHK_FALSE( s3.raftServer->is_receiving_snapshot() );
+    CHK_FALSE( s3.getTestMgr()->read_state()->is_receiving_snapshot() );
 
     // A new log can be committed only with the ack of S3.
     s1.fNet->goesOffline();
