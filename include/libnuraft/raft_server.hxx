@@ -1307,12 +1307,11 @@ protected:
                                ptr<rpc_exception>& err);
     void cleanup_auto_fwd_pkgs();
 
-    // Sets `code` as the result of every queued request, or of every request in
-    // `reqs`, and returns their number. Hold no lock: a result handler may forward
-    // again.
-    size_t fail_auto_fwd_reqs(cmd_result_code code);
-    size_t fail_auto_fwd_reqs(std::list<auto_fwd_req_resp>& reqs,
-                              cmd_result_code code);
+    // Sets `code` and `err` as the result of every request in `reqs` and
+    // returns their number. Hold no lock: a result handler may forward again.
+    size_t fail_auto_fwd_reqs(const std::list<auto_fwd_req_resp>& reqs,
+                              cmd_result_code code,
+                              const ptr<std::exception>& err);
 
     void set_config(const ptr<cluster_config>& new_config);
     ptr<snapshot> get_last_snapshot() const;
