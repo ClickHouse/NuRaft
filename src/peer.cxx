@@ -178,6 +178,7 @@ void peer::handle_rpc_result( ptr<peer> myself,
         resp->set_peer(myself);
         resp->set_rpc_client_id(my_rpc_client_id);
         resp->set_req_send_time_us(req_send_time_us);
+        resp->set_req_commit_idx(req->get_commit_idx());
         try {
             pending_result->set_result(resp, no_except);
         } catch (...) {

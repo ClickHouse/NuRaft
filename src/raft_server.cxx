@@ -114,6 +114,7 @@ raft_server::raft_server(context* ctx, const init_options& opt)
     , self_mark_down_(false)
     , excluded_from_the_quorum_(false)
     , rejected_leader_term_(0)
+    , accepted_leave_term_(0)
     , sm_commit_notifier_target_idx_(0)
     , sm_commit_notifier_notified_idx_(0)
 {
@@ -591,14 +592,12 @@ void raft_server::shutdown() {
         bg_append_thread_.join();
     }
 
-    {
-        auto_lock(auto_fwd_reqs_lock_);
-        p_in("clean up auto-forwarding queue: %zu elems", auto_fwd_reqs_.size());
-        auto_fwd_reqs_.clear();
-    }
-
     p_in("clean up auto-forwarding clients");
     cleanup_auto_fwd_pkgs();
+
+    // After `cleanup_auto_fwd_pkgs`: with no client in use, nothing is queued again.
+    size_t num_cancelled = fail_auto_fwd_reqs(cmd_result_code::CANCELLED);
+    p_in("cancelled %zu requests in the auto-forwarding queue", num_cancelled);
 
     p_in("raft_server shutdown completed.");
 }
@@ -1788,6 +1787,7 @@ void raft_server::become_follower() {
     // stop hb for all peers
     p_in("[BECOME FOLLOWER] term %" PRIu64 "", state_->get_term());
     ptr<raft_params> params = ctx_->get_params();
+    const bool was_candidate = role_ == srv_role::candidate;
 
     // Only a leader acts on the slow member backpressure, so a server that is
     // no longer the leader must not keep reporting it as on. Together with the
@@ -1870,6 +1870,21 @@ void raft_server::become_follower() {
 
         // NOTE: sm watchers are not reset here, as state machine commit can be
         //       executed regardless of the role.
+    }
+
+    if (was_candidate) {
+        // Leaving the candidate role ends the pre-vote: reset it, and drop its
+        // answers still in flight with a new client for every peer, voter or not.
+        pre_vote_.reset(state_->get_term());
+        ptr<cluster_config> c_config = get_config();
+        for (auto& entry: peers_) {
+            ptr<peer> pp = entry.second;
+            ptr<srv_config> s_config = c_config->get_server(pp->get_id());
+            if (!s_config) continue;
+            p_in("reset RPC client for peer %d, as the pre-vote has ended",
+                 pp->get_id());
+            pp->recreate_rpc(s_config, *ctx_, true);
+        }
     }
 
     restart_election_timer();
@@ -2227,8 +2242,9 @@ bool raft_server::update_srv_config(const srv_config& new_config) {
         return false;
     }
 
-    if (config_changing_) {
-        p_wn("cannot update server config: previous config has not committed yet");
+    cmd_result_code admission = admit_membership_change();
+    if (admission != cmd_result_code::OK) {
+        p_wn("cannot update server config: refused with code %d", (int)admission);
         return false;
     }
 

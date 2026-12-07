@@ -852,8 +852,21 @@ int remove_and_then_add_test() {
     // Wait for bg commit for configuration change.
     CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
 
+    // S2 was busy, so its leave request goes out with the next heartbeat.
+    // Adding a server is refused until S2 has the config that removes it.
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    s1.fNet->execReqResp();
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    CHK_EQ( cmd_result_code::SERVER_IS_LEAVING,
+            s1.raftServer->add_srv( *(s3.getTestMgr()->get_srv_config()) )
+                ->get_result_code() );
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    s1.fNet->execReqResp();
+    CHK_EQ(1, s1.raftServer->get_config()->get_servers().size());
+
     // Now add S3 to leader.
-    s1.raftServer->add_srv( *(s3.getTestMgr()->get_srv_config()) );
+    CHK_TRUE( s1.raftServer->add_srv( *(s3.getTestMgr()->get_srv_config()) )
+                  ->get_accepted() );
     s1.fNet->execReqResp();
     // Send the entire snapshot.
     do {
@@ -1601,6 +1614,98 @@ int stale_term_join_while_adding_test()
     return 0;
 }
 
+// Delivers `req` by hand and expects its processing to throw
+// `std::overflow_error`, which `rpc_session` would catch.
+static int deliver_by_hand_parse_fails(RaftPkg& src,
+                                       RaftPkg& dst,
+                                       ptr<req_msg> req)
+{
+    rpc_handler handler = [](ptr<resp_msg>&, ptr<rpc_exception>&) {};
+    ptr<FakeClient> client = src.fNet->findClient(dst.myEndpoint);
+    CHK_NONNULL( client.get() );
+    CHK_EQ( 0, src.fNet->getNumPendingReqs(dst.myEndpoint) );
+    client->send(req, handler);
+    bool thrown = false;
+    try {
+        src.fNet->delieverReqTo(dst.myEndpoint);
+    } catch (const std::overflow_error&) {
+        thrown = true;
+    }
+    CHK_TRUE( thrown );
+    // A request whose processing threw stays queued.
+    CHK_TRUE( src.fNet->makeReqFail(dst.myEndpoint) );
+    return 0;
+}
+
+int join_request_with_bad_config_test()
+{
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    // Each server leads its own single-server cluster.
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    CHK_TRUE( s2.raftServer->is_leader() );
+
+    // S2 is adding S3, and its join request to S3 is not delivered yet.
+    ptr<raft_result> ret =
+        s2.raftServer->add_srv( *(s3.getTestMgr()->get_srv_config()) );
+    CHK_TRUE( ret->get_accepted() );
+    ptr<peer> joiner = s2.fNet->getServerToJoin(s2.raftServer.get());
+    CHK_NONNULL( joiner.get() );
+
+    ulong term = s2.raftServer->get_term();
+    int voted_for = s2.getTestMgr()->read_state()->get_voted_for();
+    CHK_NEQ( -1, voted_for );
+    CHK_FALSE( s2.raftServer->is_catching_up() );
+
+    // A join request from S1, which has the lower ID, in a newer term,
+    // with the last byte of its configuration cut off.
+    s1.fNet->create_client(s2.myEndpoint);
+    ptr<buffer> conf = s1.raftServer->get_config()->serialize();
+    ptr<buffer> cut = buffer::alloc(conf->size() - 1);
+    memcpy(cut->data_begin(), conf->data_begin(), cut->size());
+    ptr<req_msg> bad_req = make_join_req(s1, s2, term + 1);
+    bad_req->log_entries()[0] =
+        cs_new<log_entry>(term + 1, cut, log_val_type::conf);
+
+    CHK_Z( deliver_by_hand_parse_fails(s1, s2, bad_req) );
+
+    // Nothing changed: S2 still leads in its term with its vote, is not
+    // catching up, and is still adding S3.
+    CHK_TRUE( s2.raftServer->is_leader() );
+    CHK_EQ( s2.myId, s2.raftServer->get_leader() );
+    CHK_EQ( term, s2.raftServer->get_term() );
+    CHK_EQ( term, s2.getTestMgr()->read_state()->get_term() );
+    CHK_EQ( voted_for, s2.getTestMgr()->read_state()->get_voted_for() );
+    CHK_FALSE( s2.raftServer->is_catching_up() );
+    CHK_FALSE( s2.getTestMgr()->read_state()->is_catching_up() );
+    CHK_TRUE( joiner == s2.fNet->getServerToJoin(s2.raftServer.get()) );
+
+    // The same request with the whole configuration is accepted: S2 yields
+    // its add to the lower ID and follows S1 in the newer term.
+    bool accepted = false;
+    CHK_Z( deliver_by_hand(s1, s2, make_join_req(s1, s2, term + 1), accepted) );
+    CHK_TRUE( accepted );
+    CHK_FALSE( s2.raftServer->is_leader() );
+    CHK_EQ( s1.myId, s2.raftServer->get_leader() );
+    CHK_EQ( term + 1, s2.raftServer->get_term() );
+    CHK_TRUE( s2.raftServer->is_catching_up() );
+    CHK_NULL( s2.fNet->getServerToJoin(s2.raftServer.get()).get() );
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+    f_base->destroy();
+
+    return 0;
+}
+
 int stale_term_catch_up_requests_test()
 {
     reset_log_files();
@@ -1840,8 +1945,19 @@ int removed_peer_response_during_rejoin_test()
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
 
+    // Remove S2, then S3, so S1's active configuration becomes {S1} while
+    // S2 retains its old peer object for S3.
+    s1.raftServer->remove_srv(s2.myId);
+    for (size_t ii = 0; ii < 3; ++ii)
+    {
+        s1.fNet->execReqResp();
+    }
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+
     // Keep an accepted pre-vote response from S3 in flight on S2's original
-    // peer object. S3 will later be removed from S2's configuration.
+    // peer object. S3 will later be removed from S2's configuration. S2 is
+    // out of the configuration of S1 now, so no request of S1 ends this
+    // pre-vote.
     ulong stale_prevote_term = s2.raftServer->get_term();
     s2.fNet->requestPreVote(s2.raftServer.get());
     CHK_TRUE( s2.fNet->delieverReqTo(s3.myEndpoint) );
@@ -1853,15 +1969,6 @@ int removed_peer_response_during_rejoin_test()
     stale_prevote_resp->accept(1);
     CHK_TRUE( s2.fNet->replaceLastPendingResp(
         s3.myEndpoint, stale_prevote_resp) );
-
-    // Remove S2, then S3, so S1's active configuration becomes {S1} while
-    // S2 retains its old peer object for S3.
-    s1.raftServer->remove_srv(s2.myId);
-    for (size_t ii = 0; ii < 3; ++ii)
-    {
-        s1.fNet->execReqResp();
-    }
-    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
 
     s1.raftServer->remove_srv(s3.myId);
     for (size_t ii = 0; ii < 3; ++ii)
@@ -3161,6 +3268,69 @@ int priority_v2_test() {
     return 0;
 }
 
+int priority_change_after_losing_leadership_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+    CHK_TRUE( s1.raftServer->is_leader() );
+
+    raft_params param = s1.raftServer->get_current_params();
+    param.auto_forwarding_ = true;
+    s1.raftServer->update_params(param);
+
+    // A vote request of a higher term makes S1 a follower, and `leader_`
+    // still names S1.
+    uint64_t term = s1.raftServer->get_term();
+    uint64_t last_idx = s1.raftServer->get_last_log_idx();
+    ptr<req_msg> vote_req = cs_new<req_msg>
+                            ( term + 1, msg_type::request_vote_request, 2, 1,
+                              s1.raftServer->get_last_log_term(), last_idx,
+                              s1.raftServer->get_committed_log_idx() );
+    bool accepted = true;
+    CHK_Z( deliver_by_hand(s2, s1, vote_req, accepted) );
+    CHK_EQ( term + 1, s1.raftServer->get_term() );
+    CHK_FALSE( s1.raftServer->is_leader() );
+
+    CHK_FALSE( s1.raftServer->set_priority_v2(2, 10) );
+    CHK_EQ( last_idx, s1.raftServer->get_last_log_idx() );
+
+    CHK_NEQ( raft_server::PrioritySetResult::SET,
+             s1.raftServer->set_priority(2, 10) );
+    CHK_EQ( last_idx, s1.raftServer->get_last_log_idx() );
+
+    // A priority change forwarded by S3.
+    ptr<req_msg> prio_req = cs_new<req_msg>
+                            ( term, msg_type::priority_change_request_v2, 3, 1,
+                              (ulong)0, (ulong)0, (ulong)0 );
+    ptr<buffer> buf = buffer::alloc(sz_int * 2);
+    buffer_serializer ss(buf);
+    ss.put_i32(2);
+    ss.put_i32(10);
+    prio_req->log_entries().push_back
+        ( cs_new<log_entry>(term, buf, log_val_type::custom) );
+    accepted = true;
+    CHK_Z( deliver_by_hand(s3, s1, prio_req, accepted) );
+    CHK_FALSE( accepted );
+    CHK_EQ( last_idx, s1.raftServer->get_last_log_idx() );
+
+    print_stats(pkgs);
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
 int auto_forwarding_to_leader_missing_from_config_test() {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -3539,6 +3709,64 @@ int auto_forwarding_queue_after_leader_change_test() {
 
     s1.raftServer->shutdown();
     s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+int auto_forwarding_queue_at_shutdown_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    for (auto& pp: pkgs) {
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        param.auto_forwarding_ = true;
+        param.auto_forwarding_max_connections_ = 1;
+        pp->raftServer->update_params(param);
+    }
+
+    // One request in flight, three queued.
+    ptr<raft_result> ret1 = append_one(s2, 8);
+    std::vector<ptr<raft_result>> queued;
+    for (size_t ii = 0; ii < 3; ++ii) {
+        queued.push_back(append_one(s2, 8));
+    }
+    CHK_EQ( 1, s2.fNet->getNumPendingReqs("S1") );
+    CHK_FALSE( queued[0]->has_result() );
+
+    // A handler that forwards again while `shutdown` cancels the queue.
+    ptr<raft_result> retry;
+    raft_result::handler_type forward_again =
+        [&retry, &s2](ptr<buffer>&, ptr<std::exception>&) {
+            retry = append_one(s2, 8);
+        };
+    queued[0]->when_ready(forward_again);
+
+    s2.raftServer->shutdown();
+
+    for (auto& ret: queued) {
+        CHK_TRUE( ret->has_result() );
+        CHK_FALSE( ret->get_accepted() );
+        CHK_EQ( cmd_result_code::CANCELLED, ret->get_result_code() );
+    }
+    CHK_NONNULL( retry.get() );
+    CHK_TRUE( retry->has_result() );
+    CHK_EQ( cmd_result_code::NOT_LEADER, retry->get_result_code() );
+    // The queued requests were never sent.
+    CHK_EQ( 1, s2.fNet->getNumPendingReqs("S1") );
+
+    s1.raftServer->shutdown();
     s3.raftServer->shutdown();
 
     f_base->destroy();
@@ -4121,6 +4349,238 @@ int config_change_refused_during_handoff_test() {
     s1.raftServer->shutdown();
     s2.raftServer->shutdown();
     s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+// Runs once, from the next `ServerJoinFailed` callback on S1.
+static std::function<void()> on_join_failed;
+static std::atomic<int> join_failed_count(0);
+
+static cb_func::ReturnCode join_failed_cb(cb_func::Type type, cb_func::Param* param) {
+    if (type == cb_func::Type::ServerJoinFailed && param && param->myId == 1) {
+        ++join_failed_count;
+        std::function<void()> action;
+        std::swap(action, on_join_failed);
+        if (action) action();
+    }
+    return cb_default(type, param);
+}
+
+int membership_change_while_joining_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+    std::string s4_addr = "S4";
+    std::string s5_addr = "S5";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    RaftPkg s4(f_base, 4, s4_addr);
+    RaftPkg s5(f_base, 5, s5_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3, &s4, &s5};
+
+    on_join_failed = nullptr;
+    join_failed_count = 0;
+    CHK_Z( launch_servers( pkgs, nullptr, false, join_failed_cb ) );
+    CHK_Z( make_group( {&s1, &s2} ) );
+
+    raft_params param = s1.raftServer->get_current_params();
+    param.return_method_ = raft_params::async_handler;
+    s1.raftServer->update_params(param);
+    CHK_TRUE( append_one(s1, 8)->get_accepted() );
+    CHK_Z( commit_all(s1, {&s1, &s2}) );
+
+    // S3's join is accepted and its log sync is in flight.
+    ptr<raft_result> ret = s1.raftServer->add_srv(*s3.getTestMgr()->get_srv_config());
+    CHK_TRUE( ret->get_accepted() );
+    s1.fNet->execReqResp(s3_addr);
+    CHK_EQ( 1, s1.fNet->getNumPendingReqs(s3_addr) );
+    CHK_EQ( msg_type::sync_log_request,
+            s1.fNet->getFirstPendingReq(s3_addr)->get_type() );
+
+    ulong last_idx = s1.raftServer->get_last_log_idx();
+    CHK_EQ( cmd_result_code::SERVER_IS_JOINING,
+            s1.raftServer->remove_srv(s2.myId)->get_result_code() );
+    CHK_FALSE( s1.raftServer->update_srv_config(*srv_config_with_aux(s1, 2, "a2")) );
+    CHK_EQ( cmd_result_code::SERVER_IS_JOINING,
+            s1.raftServer->flip_learner_flag(2, true)->get_result_code() );
+    CHK_EQ( last_idx, s1.raftServer->get_last_log_idx() );
+
+    // Once S3 has joined, the same changes are accepted one at a time.
+    std::vector<RaftPkg*> members = {&s1, &s2, &s3};
+    CHK_Z( drain_and_commit(s1, members) );
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    CHK_Z( commit_all(s1, members) );
+    CHK_NONNULL( s1.raftServer->get_config()->get_server(3).get() );
+
+    CHK_TRUE( s1.raftServer->update_srv_config(*srv_config_with_aux(s1, 2, "a2")) );
+    CHK_Z( commit_all(s1, members) );
+    CHK_EQ( cmd_result_code::OK,
+            s1.raftServer->flip_learner_flag(2, true)->get_result_code() );
+    CHK_Z( commit_all(s1, members) );
+
+    // A join with no activity within the sync timeout is abandoned. Its
+    // `ServerJoinFailed` callback starts S5's join and runs longer than the
+    // sync timeout. S5's join is kept, and it blocks the change again.
+    raft_server* leader = s1.raftServer.get();
+    ptr<FakeNetwork> leader_net = s1.fNet;
+    ptr<srv_config> s5_conf = s5.getTestMgr()->get_srv_config();
+    int64_t sync_timeout_ms =
+        (int64_t)raft_server::get_raft_limits().response_limit_ *
+        s1.raftServer->get_current_params().heart_beat_interval_;
+    on_join_failed = [leader, leader_net, s5_conf, sync_timeout_ms]() {
+        leader->add_srv(*s5_conf);
+        leader_net->ageServerToJoinActivity(leader, sync_timeout_ms + 1);
+    };
+    ret = s1.raftServer->add_srv(*s4.getTestMgr()->get_srv_config());
+    CHK_TRUE( ret->get_accepted() );
+    s1.fNet->ageServerToJoinActivity(s1.raftServer.get(), sync_timeout_ms + 1);
+    CHK_FALSE( s1.raftServer->update_srv_config(*srv_config_with_aux(s1, 2, "b2")) );
+    CHK_EQ( 1, join_failed_count.load() );
+    ptr<peer> joiner = s1.fNet->getServerToJoin(s1.raftServer.get());
+    CHK_NONNULL( joiner.get() );
+    CHK_EQ( s5.myId, joiner->get_id() );
+    joiner.reset();
+
+    // When that callback appends a config entry instead, the change is refused too.
+    ptr<srv_config> c2_conf = srv_config_with_aux(s1, 2, "c2");
+    on_join_failed = [leader, c2_conf]() { leader->update_srv_config(*c2_conf); };
+    last_idx = s1.raftServer->get_last_log_idx();
+    s1.fNet->ageServerToJoinActivity(s1.raftServer.get(), sync_timeout_ms + 1);
+    CHK_EQ( cmd_result_code::CONFIG_CHANGING,
+            s1.raftServer->flip_learner_flag(2, false)->get_result_code() );
+    CHK_EQ( 2, join_failed_count.load() );
+    CHK_NULL( s1.fNet->getServerToJoin(s1.raftServer.get()).get() );
+    CHK_EQ( last_idx + 1, s1.raftServer->get_last_log_idx() );
+    CHK_Z( commit_all(s1, members) );
+    CHK_EQ( std::string("c2"),
+            s1.raftServer->get_config()->get_server(2)->get_aux() );
+
+    CHK_TRUE( s1.raftServer->update_srv_config(*srv_config_with_aux(s1, 2, "b2")) );
+    CHK_Z( commit_all(s1, members) );
+    CHK_TRUE( s1.raftServer->remove_srv(s2.myId)->get_accepted() );
+
+    print_stats(pkgs);
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+    s4.raftServer->shutdown();
+    s5.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+int join_failed_callback_yields_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    on_join_failed = nullptr;
+    join_failed_count = 0;
+    CHK_Z( launch_servers( pkgs, nullptr, false, join_failed_cb ) );
+    CHK_Z( make_group( {&s1, &s2} ) );
+
+    // S3's join has no activity within the sync timeout, and its
+    // `ServerJoinFailed` callback starts a leadership handoff.
+    raft_server* leader = s1.raftServer.get();
+    on_join_failed = [leader]() { leader->yield_leadership(); };
+    CHK_TRUE( s1.raftServer->add_srv(*s3.getTestMgr()->get_srv_config())->get_accepted() );
+    int64_t sync_timeout_ms =
+        (int64_t)raft_server::get_raft_limits().response_limit_ *
+        s1.raftServer->get_current_params().heart_beat_interval_;
+    s1.fNet->ageServerToJoinActivity(s1.raftServer.get(), sync_timeout_ms + 1);
+
+    ulong last_idx = s1.raftServer->get_last_log_idx();
+    CHK_EQ( cmd_result_code::NOT_LEADER,
+            s1.raftServer->flip_learner_flag(2, true)->get_result_code() );
+    CHK_EQ( 1, join_failed_count.load() );
+    CHK_EQ( last_idx, s1.raftServer->get_last_log_idx() );
+    CHK_FALSE( s1.raftServer->get_srv_config(2)->is_learner() );
+
+    print_stats(pkgs);
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+int membership_change_while_leaving_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s3_addr = "S3";
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, s3_addr);
+    RaftPkg s4(f_base, 4, "S4");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3, &s4};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( {&s1, &s2, &s3} ) );
+
+    raft_params param = s1.raftServer->get_current_params();
+    param.return_method_ = raft_params::async_handler;
+    s1.raftServer->update_params(param);
+    std::vector<RaftPkg*> members = {&s1, &s2, &s3};
+    CHK_TRUE( append_one(s1, 8)->get_accepted() );
+    CHK_Z( commit_all(s1, members) );
+
+    // S3's leave request is sent, and not answered yet.
+    CHK_TRUE( s1.raftServer->remove_srv(s3.myId)->get_accepted() );
+    CHK_EQ( 1, s1.fNet->getNumPendingReqs(s3_addr) );
+    CHK_EQ( msg_type::leave_cluster_request,
+            s1.fNet->getFirstPendingReq(s3_addr)->get_type() );
+
+    ulong last_idx = s1.raftServer->get_last_log_idx();
+    CHK_EQ( cmd_result_code::SERVER_IS_LEAVING,
+            s1.raftServer->add_srv(*s4.getTestMgr()->get_srv_config())
+                ->get_result_code() );
+    CHK_FALSE( s1.raftServer->update_srv_config(*srv_config_with_aux(s1, 2, "a2")) );
+    CHK_EQ( cmd_result_code::SERVER_IS_LEAVING,
+            s1.raftServer->flip_learner_flag(2, true)->get_result_code() );
+    CHK_EQ( last_idx, s1.raftServer->get_last_log_idx() );
+    CHK_NULL( s1.fNet->getServerToJoin(s1.raftServer.get()).get() );
+
+    // Once S3 has left, the same changes are accepted one at a time.
+    CHK_Z( drain_and_commit(s1, members) );
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    CHK_Z( drain_and_commit(s1, members) );
+    CHK_NULL( s1.raftServer->get_config()->get_server(3).get() );
+
+    members = {&s1, &s2};
+    CHK_TRUE( s1.raftServer->update_srv_config(*srv_config_with_aux(s1, 2, "a2")) );
+    CHK_Z( commit_all(s1, members) );
+    CHK_EQ( cmd_result_code::OK,
+            s1.raftServer->flip_learner_flag(2, true)->get_result_code() );
+    CHK_Z( commit_all(s1, members) );
+    CHK_TRUE( s1.raftServer->add_srv(*s4.getTestMgr()->get_srv_config())
+                  ->get_accepted() );
+
+    print_stats(pkgs);
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+    s4.raftServer->shutdown();
 
     f_base->destroy();
 
@@ -5316,6 +5776,9 @@ int main(int argc, char** argv) {
     ts.doTest( "stale term join while adding test",
                stale_term_join_while_adding_test );
 
+    ts.doTest( "join request with bad config test",
+               join_request_with_bad_config_test );
+
     ts.doTest( "stale term catch up requests test",
                stale_term_catch_up_requests_test );
 
@@ -5391,6 +5854,15 @@ int main(int argc, char** argv) {
     ts.doTest( "config change refused during handoff test",
                config_change_refused_during_handoff_test );
 
+    ts.doTest( "membership change while joining test",
+               membership_change_while_joining_test );
+
+    ts.doTest( "join failed callback yields test",
+               join_failed_callback_yields_test );
+
+    ts.doTest( "membership change while leaving test",
+               membership_change_while_leaving_test );
+
     ts.doTest( "follower reconnect test",
                follower_reconnect_test );
 
@@ -5433,6 +5905,9 @@ int main(int argc, char** argv) {
     ts.doTest( "priority v2 test",
                priority_v2_test );
 
+    ts.doTest( "priority change after losing leadership test",
+               priority_change_after_losing_leadership_test );
+
     ts.doTest( "auto forwarding to leader missing from config test",
                auto_forwarding_to_leader_missing_from_config_test );
 
@@ -5444,6 +5919,9 @@ int main(int argc, char** argv) {
 
     ts.doTest( "auto forwarding queue after leader change test",
                auto_forwarding_queue_after_leader_change_test );
+
+    ts.doTest( "auto forwarding queue at shutdown test",
+               auto_forwarding_queue_at_shutdown_test );
 
     ts.doTest( "auto forwarding queue with client in use test",
                auto_forwarding_queue_with_client_in_use_test );

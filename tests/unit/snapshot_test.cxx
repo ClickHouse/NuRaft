@@ -2353,17 +2353,6 @@ int snapshot_append_rejection_compacted_boundary_test() {
     return 0;
 }
 
-// Delivers the requests to `ep` and handles the responses until both queues
-// are empty. Returns the number of steps, or -1 if `max_steps` is reached.
-static int drain_peer(RaftPkg& leader, const std::string& ep, size_t max_steps) {
-    for (size_t steps = 0; steps < max_steps; ++steps) {
-        bool delivered = leader.fNet->delieverReqTo(ep);
-        bool handled = leader.fNet->handleRespFrom(ep);
-        if (!delivered && !handled) return (int)steps;
-    }
-    return -1;
-}
-
 int snapshot_stops_stream_mode_test() {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
