@@ -958,14 +958,13 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
                 p_wn("callback function returned response, send it back");
             }
             return req_resp.resp;
-
-        } else {
-            update_target_priority();
-            // Modified by JungSang Ahn, Mar 28 2018:
-            //   As we have `serving_req_` flag, restarting election timer
-            //   should be move to the end of this function.
-            // restart_election_timer();
         }
+
+        update_target_priority();
+        // Modified by JungSang Ahn, Mar 28 2018:
+        //   As we have `serving_req_` flag, restarting election timer
+        //   should be move to the end of this function.
+        // restart_election_timer();
     }
 
     // After a snapshot the req.get_last_log_idx() may less than

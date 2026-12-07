@@ -1548,6 +1548,25 @@ static int open_vote_with_grants_in_flight(RaftPkg& s1, RaftPkg& s2,
     return 0;
 }
 
+// The voter heard its leader, so it denies a fresh pre-vote of the
+// candidate, which heard none.
+static int deny_fresh_prevote(RaftPkg& voter, RaftPkg& candidate,
+                              const std::vector<RaftPkg*>& pkgs) {
+    const std::string& voter_addr = voter.myEndpoint;
+    candidate.fTimer->invoke( timer_task_type::election_timer );
+    CHK_NONNULL( candidate.fNet->getFirstPendingReq(voter_addr).get() );
+    CHK_TRUE( candidate.fNet->getFirstPendingReq(voter_addr)->get_type() ==
+              msg_type::pre_vote_request );
+    CHK_TRUE( candidate.fNet->delieverReqTo(voter_addr) );
+    CHK_NONNULL( candidate.fNet->getFirstPendingResp(voter_addr).get() );
+    CHK_FALSE( candidate.fNet->getFirstPendingResp(voter_addr)->get_accepted() );
+    CHK_TRUE( candidate.fNet->handleRespFrom(voter_addr) );
+    for (RaftPkg* dst: pkgs) {
+        if (dst != &candidate) candidate.fNet->makeReqFailAll(dst->myEndpoint);
+    }
+    return 0;
+}
+
 // S2, still a follower, falls behind the log start of S1, which also loses
 // its snapshot: S1 queues the out-of-log-range warning for S2, and delivers
 // it if asked.
@@ -1618,6 +1637,9 @@ int pending_prevote_grant_after_leader_request_test(bool via_snapshot) {
 
     CHK_Z( receive_leader_request(s1, s2, via_snapshot) );
     CHK_EQ( term, s2.raftServer->get_term() );
+
+    // S2 heard S1, and denies a fresh pre-vote of S3.
+    CHK_Z( deny_fresh_prevote(s2, s3, pkgs) );
 
     // S2 times out before the next request of S1.
     // Its new pre-vote reaches every peer.
