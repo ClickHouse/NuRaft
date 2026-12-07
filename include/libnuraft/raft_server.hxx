@@ -1236,6 +1236,7 @@ protected:
     void commit(ulong target_idx);
     bool snapshot_and_compact(ulong committed_idx, bool forced_creation = false);
     bool update_term(ulong term);
+    void drop_unfinished_snapshot_transfer();
     void reconfigure(const ptr<cluster_config>& new_config);
     void update_target_priority();
     void decay_target_priority();

@@ -267,6 +267,7 @@ ptr<resp_msg> raft_server::handle_join_cluster_req(req_msg& req) {
 
     state_->set_voted_for(-1);
     state_->set_term(req.get_term());
+    drop_unfinished_snapshot_transfer();
     ctx_->state_mgr_->save_state(*state_);
 
     cb_func::Param follower_param(id_, leader_);

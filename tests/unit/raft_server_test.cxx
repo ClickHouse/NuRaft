@@ -2004,6 +2004,87 @@ int stale_term_catch_up_requests_test()
     return 0;
 }
 
+int join_drops_unfinished_snapshot_transfer_test(bool keep_apart)
+{
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    RaftPkg s4(f_base, 4, "S4");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    ulong old_term = 0;
+    ulong new_term = 0;
+    CHK_Z( hand_leadership_to_s2(pkgs, old_term, new_term) );
+
+    // S2 compacts its log, so that it sends a snapshot to a joiner.
+    raft_params param = s2.raftServer->get_current_params();
+    param.return_method_ = raft_params::async_handler;
+    s2.raftServer->update_params(param);
+    for (size_t ii = 0; ii < 10; ++ii) {
+        std::string test_msg = "test" + std::to_string(ii);
+        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
+        msg->put(test_msg);
+        CHK_TRUE( s2.raftServer->append_entries( {msg} )->get_accepted() );
+    }
+    s2.fNet->execReqResp();
+    s2.fNet->execReqResp();
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    CHK_GT( s2.getTestMgr()->load_log_store()->start_index(), 1 );
+
+    // S4 accepts S2's join and saves the first object of S2's snapshot.
+    CHK_Z( launch_servers( {&s4} ) );
+    CHK_Z( wait_for_sm_exec( {&s4}, COMMIT_TIMEOUT_SEC ) );
+    s4.getTestSm()->setKeepReceivedSnapshotApart(keep_apart);
+    ptr<raft_result> ret =
+        s2.raftServer->add_srv( *(s4.getTestMgr()->get_srv_config()) );
+    CHK_TRUE( ret->get_accepted() );
+    CHK_TRUE( s2.fNet->delieverReqTo(s4.myEndpoint) );
+    CHK_TRUE( s2.fNet->handleRespFrom(s4.myEndpoint) );
+    CHK_TRUE( s2.fNet->delieverReqTo(s4.myEndpoint) );
+    CHK_TRUE( s4.getTestMgr()->read_state()->is_receiving_snapshot() );
+
+    // S2 hands leadership to S1 before the transfer ends.
+    s2.raftServer->yield_leadership(false, s1.myId);
+    s2.fTimer->invoke(timer_task_type::heartbeat_timer);
+    for (size_t ii = 0; ii < 2; ++ii) {
+        s2.fNet->execReqResp(s1.myEndpoint);
+        s2.fNet->execReqResp(s3.myEndpoint);
+    }
+    s1.fNet->execReqResp();
+    CHK_TRUE( s1.raftServer->is_leader() );
+    for (size_t ii = 0; ii < 2; ++ii) {
+        s1.fTimer->invoke(timer_task_type::heartbeat_timer);
+        s1.fNet->execReqResp();
+        s1.fNet->execReqResp();
+        CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    }
+    ulong next_term = s1.raftServer->get_term();
+    CHK_GT( next_term, new_term );
+    CHK_EQ( new_term, s4.raftServer->get_term() );
+
+    // S1 sends S4 a new join. With a state machine that keeps received
+    // objects apart, S4 saves the cleared flag with the new term.
+    ret = s1.raftServer->add_srv( *(s4.getTestMgr()->get_srv_config()) );
+    CHK_TRUE( ret->get_accepted() );
+    CHK_TRUE( s1.fNet->delieverReqTo(s4.myEndpoint) );
+    CHK_EQ( next_term, s4.getTestMgr()->read_state()->get_term() );
+    CHK_TRUE( s4.getTestMgr()->read_state()->is_catching_up() );
+    CHK_EQ( !keep_apart,
+            s4.getTestMgr()->read_state()->is_receiving_snapshot() );
+    CHK_EQ( !keep_apart, s4.raftServer->is_receiving_snapshot() );
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+    s4.raftServer->shutdown();
+    f_base->destroy();
+
+    return 0;
+}
+
 int stale_term_leave_request_test()
 {
     reset_log_files();
@@ -6172,6 +6253,10 @@ int main(int argc, char** argv) {
 
     ts.doTest( "stale term catch up requests test",
                stale_term_catch_up_requests_test );
+
+    ts.doTest( "join drops unfinished snapshot transfer test",
+               join_drops_unfinished_snapshot_transfer_test,
+               TestRange<bool>( {false, true} ) );
 
     ts.doTest( "stale term leave request test",
                stale_term_leave_request_test );
