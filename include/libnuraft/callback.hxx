@@ -193,7 +193,8 @@ public:
         AutoAdjustQuorum = 24,
 
         /**
-         * Adding a server failed due to RPC errors and timeout expiry.
+         * Adding a server failed due to RPC errors, timeout expiry or a
+         * refused log sync.
          * ctx: null
          */
         ServerJoinFailed = 25,

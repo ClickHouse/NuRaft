@@ -2192,7 +2192,8 @@ static int rejoiner_with_replaced_tail(RaftPkg& s1,
                                        size_t tail_len,
                                        raft_params& params,
                                        uint64_t& idx_before_div,
-                                       uint64_t& idx_after_div)
+                                       uint64_t& idx_after_div,
+                                       cb_func::func_type callback = cb_default)
 {
     std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
     const std::string& s1_addr = s1.myEndpoint;
@@ -2207,7 +2208,7 @@ static int rejoiner_with_replaced_tail(RaftPkg& s1,
     params.with_snapshot_enabled(0);
     params.with_log_sync_stopping_gap(1);
     params.with_log_sync_batch_size((int32)log_sync_batch_size);
-    CHK_Z( launch_servers( pkgs, &params ) );
+    CHK_Z( launch_servers( pkgs, &params, false, callback ) );
     CHK_Z( make_group( pkgs ) );
     CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
 
@@ -2384,6 +2385,18 @@ int log_sync_rolls_back_replaced_entries_test(size_t log_sync_batch_size)
     return 0;
 }
 
+// Counts the `ServerJoinFailed` callbacks of S2.
+static std::atomic<int> s2_log_sync_join_failed_count(0);
+
+static cb_func::ReturnCode s2_log_sync_join_failed_cb(cb_func::Type type,
+                                                      cb_func::Param* param)
+{
+    if (type == cb_func::Type::ServerJoinFailed && param && param->myId == 2) {
+        ++s2_log_sync_join_failed_count;
+    }
+    return cb_default(type, param);
+}
+
 int log_sync_refusal_from_joiner_without_state_test()
 {
     reset_log_files();
@@ -2396,12 +2409,16 @@ int log_sync_refusal_from_joiner_without_state_test()
     RaftPkg s1(f_base, 1, s1_addr);
     RaftPkg s2(f_base, 2, s2_addr);
     RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     raft_params params;
     uint64_t idx_before_div = 0;
     uint64_t idx_after_div = 0;
-    CHK_Z( rejoiner_with_replaced_tail( s1, s2, s3, 1, 3,
-                                        params, idx_before_div, idx_after_div ) );
+    const size_t MORE1 = 3;
+    s2_log_sync_join_failed_count = 0;
+    CHK_Z( rejoiner_with_replaced_tail( s1, s2, s3, 1, MORE1,
+                                        params, idx_before_div, idx_after_div,
+                                        s2_log_sync_join_failed_cb ) );
 
     // The join answer starts the sync at S1's commit index + 1, far enough
     // from S2's commit index to send a pack. A sync from the end of S1's tail
@@ -2423,8 +2440,6 @@ int log_sync_refusal_from_joiner_without_state_test()
     CHK_NONNULL( sync_req.get() );
     CHK_EQ( msg_type::sync_log_request, sync_req->get_type() );
     CHK_EQ( start, sync_req->get_last_log_idx() + 1 );
-    ulong next_before = s2.fNet->getServerToJoinNextLogIdx( s2.raftServer.get() );
-    ulong matched_before = s2.fNet->getServerToJoinMatchedIdx( s2.raftServer.get() );
     uint64_t s2_last = s2.raftServer->get_last_log_idx();
     CHK_FALSE( s2.fNet->isConfigChanging( s2.raftServer.get() ) );
 
@@ -2449,16 +2464,59 @@ int log_sync_refusal_from_joiner_without_state_test()
     CHK_EQ( tail_next, resp->get_next_idx() );
     CHK_TRUE( s2.fNet->handleRespFrom( s1_addr ) );
 
-    // S2 does not take the refusal as progress, and adds no config for S1.
+    // S2 ends the join at once, without taking the refusal as progress or
+    // adding a config for S1.
+    CHK_NULL( s2.fNet->getServerToJoin( s2.raftServer.get() ).get() );
+    CHK_EQ( 1, s2_log_sync_join_failed_count.load() );
     CHK_FALSE( s2.fNet->isConfigChanging( s2.raftServer.get() ) );
     CHK_NULL( s2.fNet->getUncommittedConfig( s2.raftServer.get() ).get() );
     CHK_EQ( s2_last, s2.raftServer->get_last_log_idx() );
     CHK_EQ( 0, s2.fNet->getNumPendingReqs( s3_addr ) );
-    CHK_EQ( next_before, s2.fNet->getServerToJoinNextLogIdx( s2.raftServer.get() ) );
-    CHK_EQ( matched_before,
-            s2.fNet->getServerToJoinMatchedIdx( s2.raftServer.get() ) );
     CHK_EQ( 0, s2.fNet->getNumPendingReqs( s1_addr ) );
-    CHK_NONNULL( s2.fNet->getServerToJoin( s2.raftServer.get() ).get() );
+
+    // S2 adds S1 again at once, and the new join starts at S1's commit
+    // index + 1.
+    CHK_TRUE( s2.raftServer->add_srv( *s1.getTestMgr()->get_srv_config() )
+                  ->get_accepted() );
+    CHK_TRUE( s2.fNet->delieverReqTo( s1_addr ) );
+    CHK_TRUE( s2.fNet->handleRespFrom( s1_addr ) );
+    sync_req = s2.fNet->getFirstPendingReq( s1_addr );
+    CHK_NONNULL( sync_req.get() );
+    CHK_EQ( msg_type::sync_log_request, sync_req->get_type() );
+    CHK_EQ( start, sync_req->get_last_log_idx() + 1 );
+
+    // Finish the join.
+    for (size_t ii = 0; ii < 20; ++ii)
+    {
+        s2.fNet->execReqResp();
+        CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+        if ( !s2.fNet->getNumPendingReqs(s1_addr) &&
+             !s2.fNet->getNumPendingResps(s1_addr) ) break;
+    }
+    for (size_t ii = 0; ii < 2; ++ii)
+    {
+        s2.fTimer->invoke(timer_task_type::heartbeat_timer);
+        s2.fNet->execReqResp();
+        CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    }
+    CHK_NONNULL( s2.raftServer->get_config()->get_server(s1.myId).get() );
+    CHK_FALSE( s1.raftServer->is_catching_up() );
+    CHK_EQ( 1, s2_log_sync_join_failed_count.load() );
+
+    // S1 rolled back its replaced tail, backwards, and its state machine is
+    // the same as S2's.
+    const std::list<uint64_t>& r_idxs = s1.getTestSm()->getRollbackIdxs();
+    CHK_EQ( MORE1, r_idxs.size() );
+    uint64_t r_expected = idx_after_div;
+    for (uint64_t idx: r_idxs)
+    {
+        CHK_EQ( r_expected--, idx );
+    }
+    CHK_EQ( idx_before_div, r_expected );
+    CHK_Z( s1.getTestSm()->getNumCommitsWithoutPreCommit() );
+    CHK_Z( s1.getTestSm()->getNumRollbacksWithoutPreCommit() );
+    CHK_Z( s1.getTestSm()->getNumRepeatedPreCommits() );
+    CHK_TRUE( s1.getTestSm()->isSame(*s2.getTestSm(), true) );
 
     s1.raftServer->shutdown();
     s2.raftServer->shutdown();
