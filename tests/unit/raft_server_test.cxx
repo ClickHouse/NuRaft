@@ -3479,6 +3479,22 @@ int auto_forwarding_queue_after_abandoned_client_test() {
     return 0;
 }
 
+// S3 becomes the leader, and S2 follows it.
+int move_leadership_to_s3(RaftPkg& s1, RaftPkg& s2, RaftPkg& s3) {
+    s1.raftServer->yield_leadership(false, s3.myId);
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    s1.fNet->execReqResp();
+    s1.fNet->execReqResp();
+    s3.fNet->execReqResp();
+    CHK_TRUE( s3.raftServer->is_leader() );
+    for (size_t ii = 0; ii < 5 && s2.raftServer->get_leader() != s3.myId; ++ii) {
+        s3.fTimer->invoke( timer_task_type::heartbeat_timer );
+        s3.fNet->execReqResp();
+    }
+    CHK_EQ( s3.myId, s2.raftServer->get_leader() );
+    return 0;
+}
+
 int auto_forwarding_queue_after_leader_change_test() {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -3508,21 +3524,10 @@ int auto_forwarding_queue_after_leader_change_test() {
     ptr<FakeClient> old_client = s2.fNet->findClient("S1");
     CHK_NONNULL( old_client.get() );
 
-    // S3 becomes the leader, and S2 follows it.
-    s1.raftServer->yield_leadership(false, s3.myId);
-    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
-    s1.fNet->execReqResp();
-    s1.fNet->execReqResp();
-    s3.fNet->execReqResp();
-    CHK_TRUE( s3.raftServer->is_leader() );
-    for (size_t ii = 0; ii < 5 && s2.raftServer->get_leader() != s3.myId; ++ii) {
-        s3.fTimer->invoke( timer_task_type::heartbeat_timer );
-        s3.fNet->execReqResp();
-    }
-    CHK_EQ( s3.myId, s2.raftServer->get_leader() );
+    CHK_Z( move_leadership_to_s3(s1, s2, s3) );
 
-    // The client to the old leader fails: the queued requests fail at once,
-    // with no new connection to the old leader.
+    // The client to the old leader fails, and no other client is in use: the
+    // queued requests fail at once, with no new connection to the old leader.
     old_client->setAbandoned(true);
     s2.fNet->makeReqFail("S1");
     CHK_EQ( cmd_result_code::FAILED, ret1->get_result_code() );
@@ -3531,6 +3536,68 @@ int auto_forwarding_queue_after_leader_change_test() {
         CHK_EQ( cmd_result_code::NOT_LEADER, ret->get_result_code() );
     }
     CHK_TRUE( s2.fNet->findClient("S1") == old_client );
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+int auto_forwarding_queue_with_client_in_use_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    for (auto& pp: pkgs) {
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        param.auto_forwarding_ = true;
+        param.auto_forwarding_max_connections_ = 1;
+        pp->raftServer->update_params(param);
+    }
+
+    // One request in flight to S1, one queued.
+    ptr<raft_result> ret1 = append_one(s2, 8);
+    ptr<raft_result> ret2 = append_one(s2, 8);
+    CHK_EQ( 1, s2.fNet->getNumPendingReqs("S1") );
+    ptr<FakeClient> old_client = s2.fNet->findClient("S1");
+    CHK_NONNULL( old_client.get() );
+
+    CHK_Z( move_leadership_to_s3(s1, s2, s3) );
+
+    // One request in flight to S3, one queued.
+    ptr<raft_result> ret3 = append_one(s2, 8);
+    ptr<raft_result> ret4 = append_one(s2, 8);
+    CHK_EQ( 1, s2.fNet->getNumPendingReqs("S3") );
+    CHK_FALSE( ret4->has_result() );
+
+    // The client to S1 fails while the client to S3 is in use: the queued
+    // requests wait for the client to S3.
+    old_client->setAbandoned(true);
+    s2.fNet->makeReqFail("S1");
+    CHK_EQ( cmd_result_code::FAILED, ret1->get_result_code() );
+    CHK_FALSE( ret2->has_result() );
+    CHK_FALSE( ret4->has_result() );
+    CHK_TRUE( s2.fNet->findClient("S1") == old_client );
+
+    for (size_t ii = 0; ii < 10 && !ret4->has_result(); ++ii) {
+        s2.fNet->execReqResp();
+    }
+    for (auto& ret: {ret2, ret3, ret4}) {
+        CHK_TRUE( ret->get_accepted() );
+        CHK_EQ( cmd_result_code::OK, ret->get_result_code() );
+    }
+    CHK_Z( s2.fNet->getNumPendingReqs("S3") );
 
     s1.raftServer->shutdown();
     s2.raftServer->shutdown();
@@ -5377,6 +5444,9 @@ int main(int argc, char** argv) {
 
     ts.doTest( "auto forwarding queue after leader change test",
                auto_forwarding_queue_after_leader_change_test );
+
+    ts.doTest( "auto forwarding queue with client in use test",
+               auto_forwarding_queue_with_client_in_use_test );
 
     ts.doTest( "follower with zero commit quorum test",
                follower_with_zero_commit_quorum_test,
