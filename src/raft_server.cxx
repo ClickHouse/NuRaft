@@ -1994,6 +1994,27 @@ void raft_server::handle_ext_resp(ptr<resp_msg>& resp, ptr<rpc_exception>& err) 
         handle_ext_resp_err(*err);
         return;
     }
+
+    // The server being added is not a member yet, but an operator asked
+    // for the add, so its newer term counts as a member's would.
+    if ( !resp->get_accepted() &&
+         resp->get_term() > state_->get_term() &&
+         srv_to_join_ &&
+         source_peer == srv_to_join_ &&
+         resp->get_src() == srv_to_join_->get_id() ) {
+        p_wn( "server %d refused %s with a higher term %" PRIu64
+              ", my term %" PRIu64 ", step down",
+              resp->get_src(),
+              msg_type_to_string(resp->get_type()).c_str(),
+              resp->get_term(),
+              state_->get_term() );
+        int32 joiner_id = srv_to_join_->get_id();
+        // `become_follower` drops the join.
+        update_term(resp->get_term());
+        cb_func::Param param(id_, get_leader(), joiner_id);
+        invoke_callback(cb_func::ServerJoinFailed, &param);
+        return;
+    }
     p_db("type: %d, err %s\n", (int)resp->get_type(), err ? "set" : "null");
 
     p_db( "Receive an extended %s message from peer %d with Result=%d, "

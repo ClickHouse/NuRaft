@@ -201,11 +201,7 @@ ptr<resp_msg> raft_server::handle_join_cluster_req(req_msg& req) {
         return resp;
     }
 
-    // A server alone in its configuration forms its own cluster:
-    // its term is unrelated to the sender's.
-    ptr<cluster_config> my_conf = get_config();
-    bool own_cluster = my_conf->get_servers().size() == 1 && my_conf->get_server(id_);
-    if (!own_cluster && req.get_term() < state_->get_term()) {
+    if (req.get_term() < state_->get_term()) {
         p_wn("ignore join cluster request from %d with stale term %" PRIu64
              ", my term %" PRIu64,
              req.get_src(), req.get_term(), state_->get_term());
@@ -220,24 +216,26 @@ ptr<resp_msg> raft_server::handle_join_cluster_req(req_msg& req) {
     // When they receive the request from the other, they must decide who yields.
 
     if (srv_to_join_) {
-        // Symmetry Breaking: Compare IDs.
-        // Rule: Higher ID yields to Lower ID.
-        if (id_ > req.get_src()) {
-            p_wn("Race condition detected: I (id %d) am adding server %d, "
-                 "but detected incoming join request from lower ID %d. "
+        // Symmetry Breaking: the higher term wins, then the lower ID.
+        // A join from a lower term was refused above.
+        if (req.get_term() > state_->get_term() || id_ > req.get_src()) {
+            p_wn("Race condition detected: I (id %d, term %" PRIu64 ") am "
+                 "adding server %d, but detected incoming join request from "
+                 "%d with term %" PRIu64 ". "
                  "Yielding (cancelling my operation) to join them.",
-                 id_, srv_to_join_->get_id(), req.get_src());
+                 id_, state_->get_term(), srv_to_join_->get_id(),
+                 req.get_src(), req.get_term());
 
             // Cancel my attempt to add them, so I can become their follower.
             reset_srv_to_join();
         } else {
             p_wn("Race condition detected: I (id %d) am adding server %d, "
-                 "and detected incoming join request from higher ID %d. "
-                 "Rejecting them so they can yield and join me.",
+                 "and detected incoming join request from higher ID %d "
+                 "with my term. Rejecting them so they can yield and join me.",
                  id_, srv_to_join_->get_id(), req.get_src());
 
-            // Reject their request. They will receive this, see my lower ID,
-            // and yield.
+            // Reject their request. They yield when my join request reaches
+            // them.
             return resp;
         }
     }
