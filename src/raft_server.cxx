@@ -103,6 +103,7 @@ raft_server::raft_server(context* ctx, const init_options& opt)
     , srv_to_join_snp_past_best_(false)
     , srv_to_join_snp_attempts_(0)
     , srv_to_join_snp_retry_required_(false)
+    , srv_to_join_seq_(0)
     , srv_to_leave_(nullptr)
     , srv_to_leave_target_idx_(0)
     , conf_to_add_(nullptr)
@@ -2061,6 +2062,11 @@ void raft_server::handle_ext_resp_err(rpc_exception& err) {
                      "retry with temp heartbeat", srv_to_join_->get_id());
                 srv_to_join_snp_retry_required_ = true;
                 enable_hb_for_peer(*srv_to_join_);
+            } else {
+                p_wn("sending snapshot to joining server %d failed after "
+                     "its transfer timed out, abandon the join",
+                     srv_to_join_->get_id());
+                end_join();
             }
         }
     }

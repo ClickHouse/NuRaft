@@ -84,8 +84,9 @@ ptr<resp_msg> raft_server::handle_add_srv_req(req_msg& req) {
     conf_to_add_ = std::move(srv_conf);
     timer_task<int32>::executor exec =
         (timer_task<int32>::executor)
-        std::bind( &raft_server::handle_hb_timeout,
+        std::bind( &raft_server::handle_join_hb_timeout,
                    this,
+                   ++srv_to_join_seq_,
                    std::placeholders::_1 );
     srv_to_join_ = cs_new< peer,
                            ptr<srv_config>&,
@@ -873,6 +874,7 @@ void raft_server::handle_join_leave_rpc_err(msg_type t_msg, ptr<peer> p) {
 }
 
 void raft_server::reset_srv_to_join() {
+    srv_to_join_->enable_hb(false);
     clear_snapshot_sync_ctx(*srv_to_join_);
     srv_to_join_->shutdown();
     srv_to_join_.reset();

@@ -1265,6 +1265,7 @@ protected:
     void enable_hb_for_peer(peer& p);
     void stop_election_timer();
     void handle_hb_timeout(int32 srv_id);
+    void handle_join_hb_timeout(ulong join_seq, int32 srv_id);
     void reset_peer_info();
     void handle_election_timeout();
     void sync_log_to_new_srv(ulong start_idx);
@@ -1765,9 +1766,16 @@ protected:
 
     /**
      * `true` if `sync_log_to_new_srv` needs to be called again upon
-     * a temporary heartbeat.
+     * a temporary heartbeat of the current join.
      */
     std::atomic<bool> srv_to_join_snp_retry_required_;
+
+    /**
+     * Number of the join of `srv_to_join_`, protected by `lock_`. Its
+     * heartbeat task carries it, so that the task of an ended join does
+     * nothing for a later join of the same server.
+     */
+    ulong srv_to_join_seq_;
 
     /**
      * Server that is agreed to leave,
