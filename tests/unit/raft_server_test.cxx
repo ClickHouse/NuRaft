@@ -1330,6 +1330,55 @@ int rejoin_discards_pending_removal_config_test()
     return 0;
 }
 
+int rejoin_cancels_heartbeat_of_leaving_peer_test()
+{
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    // The leader S1 starts to remove S3, which keeps S3's peer and its
+    // heartbeat task until S3 leaves.
+    s1.fNet->removeServerFromCluster(s1.raftServer.get(), s3.myId);
+    CHK_NONNULL( s1.fNet->getSrvToLeave(s1.raftServer.get()).get() );
+    CHK_EQ( 2, s1.fTimer->getNumPendingTasks(timer_task_type::heartbeat_timer) );
+
+    // A join request of a later term, with a config that still has S3.
+    // The join shuts both old peers down, also the leaving one, and no
+    // heartbeat task of theirs is left.
+    ptr<req_msg> join_req = cs_new<req_msg>(
+        s1.raftServer->get_term() + 1,
+        msg_type::join_cluster_request,
+        s2.myId,
+        s1.myId,
+        0,
+        s2.raftServer->get_last_log_idx(),
+        s2.raftServer->get_committed_log_idx());
+    join_req->log_entries().push_back(
+        cs_new<log_entry>(s1.raftServer->get_term() + 1,
+                          s2.raftServer->get_config()->serialize(),
+                          log_val_type::conf));
+    rpc_handler ignore_join_response =
+        [](ptr<resp_msg>&, ptr<rpc_exception>&) { return 0; };
+    s2.fNet->findClient(s1.myEndpoint)->send(join_req, ignore_join_response);
+    CHK_TRUE( s2.fNet->delieverReqTo(s1.myEndpoint) );
+    CHK_NULL( s1.fNet->getSrvToLeave(s1.raftServer.get()).get() );
+    CHK_Z( s1.fTimer->getNumPendingTasks(timer_task_type::heartbeat_timer) );
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+    f_base->destroy();
+
+    return 0;
+}
+
 // S1 leads S1, S2 and S3, then hands leadership over to S2. On return S2 leads
 // in `new_term` > `old_term`, and S3 has voted for S2 and follows it.
 static int hand_leadership_to_s2(const std::vector<RaftPkg*>& pkgs,
@@ -6775,6 +6824,9 @@ int main(int argc, char** argv) {
 
     ts.doTest( "rejoin discards pending removal config test",
                rejoin_discards_pending_removal_config_test );
+
+    ts.doTest( "rejoin cancels heartbeat of leaving peer test",
+               rejoin_cancels_heartbeat_of_leaving_peer_test );
 
     ts.doTest( "stale term join request test",
                stale_term_join_request_test );

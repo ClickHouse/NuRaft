@@ -367,9 +367,6 @@ void raft_server::cancel_schedulers() {
 
     for (peer_itor it = peers_.begin(); it != peers_.end(); ++it) {
         const ptr<peer>& p = it->second;
-        if (p->get_hb_task()) {
-            cancel_task(p->get_hb_task());
-        }
         // Shutdown peer to cut off smart pointers.
         p_tr("cancel_schedulers shutdown peer: %d", p->get_id());
         p->shutdown();
