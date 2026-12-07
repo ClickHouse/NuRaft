@@ -1665,10 +1665,12 @@ int stale_term_join_higher_term_joiner_test()
         }
     };
     std::atomic<int> join_failed(0);
+    std::atomic<int> join_failed_leader(0);
     auto join_failed_cb = [&](cb_func::Type type, cb_func::Param* param) {
         if ( type == cb_func::Type::ServerJoinFailed &&
              param->myId == s1.myId && param->peerId == s2.myId ) {
             ++join_failed;
+            join_failed_leader = param->leaderId;
         }
         return cb_default(type, param);
     };
@@ -1697,6 +1699,9 @@ int stale_term_join_higher_term_joiner_test()
     CHK_NULL( s1.fNet->getServerToJoin(s1.raftServer.get()).get() );
     CHK_EQ( 0, s1.fNet->getNumPendingReqs(s2.myEndpoint) );
     CHK_EQ( 1, join_failed.load() );
+    // S1 knows no leader now, and the callback says so.
+    CHK_EQ( -1, join_failed_leader.load() );
+    CHK_EQ( -1, s1.raftServer->get_leader() );
 
     // S1 is elected above S2's term, and the retried add succeeds.
     s1.fTimer->invoke( timer_task_type::election_timer );
