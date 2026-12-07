@@ -827,6 +827,23 @@ void raft_server::rollback_log_entry(ulong idx, const ptr<log_entry>& entry) {
     }
 }
 
+// Logs at most one warning per second, the rest at trace level.
+bool raft_server::is_from_rejected_leader(req_msg& req) {
+    if ( !rejected_leader_term_ ||
+         req.get_term() != rejected_leader_term_ ) {
+        return false;
+    }
+    static timer_helper invalid_leader_log_timer(1000 * 1000, true);
+    int invalid_leader_log_lv =
+        invalid_leader_log_timer.timeout_and_reset() ? L_WARN : L_TRACE;
+    p_lv( invalid_leader_log_lv,
+          "deny %s from invalid leader %d of term %" PRIu64
+          ", it tried to roll back committed logs",
+          msg_type_to_string(req.get_type()).c_str(),
+          req.get_src(), req.get_term() );
+    return true;
+}
+
 ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
 {
     ptr<raft_params> params = ctx_->get_params();
@@ -911,16 +928,7 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
     // a valid leader. Do this before any state change: a denied request must
     // not mark the heartbeat alive (`update_target_priority`), as that makes
     // this node reject pre-votes from the other nodes.
-    if ( rejected_leader_term_ &&
-         req.get_term() == rejected_leader_term_ ) {
-        static timer_helper invalid_leader_log_timer(1000 * 1000, true);
-        int invalid_leader_log_lv =
-            invalid_leader_log_timer.timeout_and_reset() ? L_WARN : L_TRACE;
-        p_lv( invalid_leader_log_lv,
-              "deny request from invalid leader %d of term %" PRIu64
-              ", it tried to roll back committed logs",
-              req.get_src(), req.get_term() );
-
+    if ( is_from_rejected_leader(req) ) {
         ptr<resp_msg> invalid_leader_resp = cs_new<resp_msg>(
             state_->get_term(),
             msg_type::append_entries_response,
@@ -1181,11 +1189,13 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
                 cb_func::Param reject_param(id_, leader_, req.get_src(), &reject_args);
                 ctx_->cb_func_.call(cb_func::RejectedCommittedLogRollback, &reject_param);
 
-                // Deny without changing state. `resp` is already
-                // not-accepted, with next_idx_ at our own log tail.
-                // All later requests of this term are denied by the early
-                // check at the top of this function.
+                // Deny without changing the log or the commit index. `resp` is
+                // already not-accepted, with next_idx_ at our own log tail.
+                // Later requests of this term are denied by
+                // `is_from_rejected_leader`. This term has no valid leader,
+                // so do not deny pre-votes for it.
                 rejected_leader_term_ = req.get_term();
+                hb_alive_ = false;
 
                 // The leave request of this term came from the same invalid
                 // leader. A committed removal of this server still stands.

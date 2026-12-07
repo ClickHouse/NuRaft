@@ -1142,6 +1142,7 @@ protected:
         const std::function<void(const ptr<peer>&, int32_t)>& callback);
 
     ptr<resp_msg> handle_append_entries(req_msg& req);
+    bool is_from_rejected_leader(req_msg& req);
     ptr<resp_msg> handle_prevote_req(req_msg& req);
     ptr<resp_msg> handle_vote_req(req_msg& req);
     ptr<resp_msg> handle_cli_req_prelock(req_msg& req, const req_ext_params& ext_params);
@@ -1930,9 +1931,13 @@ protected:
 
     /**
      * Term whose leader is proven invalid, because it tried to roll back
-     * committed logs. All `AppendEntries` and leave requests of this term are
-     * denied, and a step-down that a leave of this term started is cancelled,
-     * unless a committed config has removed this server.
+     * committed logs. `is_from_rejected_leader` denies its `AppendEntries`,
+     * `InstallSnapshot`, join and leave requests, except snapshots to a server
+     * that was already catching up for a join when the marker was set. A
+     * step-down that a leave of this term started is cancelled, unless a
+     * committed config has removed this server. Set only by a refused append,
+     * so never while a snapshot is received. Kept only in memory, so it is
+     * lost at a restart.
      * 0 if there is none. Accessed only under `lock_`.
      */
     ulong rejected_leader_term_;

@@ -347,6 +347,18 @@ ptr<req_msg> raft_server::create_sync_snapshot_req(ptr<peer>& pp,
 }
 
 ptr<resp_msg> raft_server::handle_install_snapshot_req(req_msg& req, std::unique_lock<std::recursive_mutex>& guard) {
+    // A leader that tried to roll back committed logs is invalid for its term. Its
+    // joins are refused, so the exemption covers only a join accepted before the
+    // marker was set. Next index 0 makes the leader probe from its own log end
+    // instead of resending the snapshot.
+    if ( !state_->is_catching_up() && is_from_rejected_leader(req) ) {
+        return cs_new<resp_msg>( state_->get_term(),
+                                 msg_type::install_snapshot_response,
+                                 id_,
+                                 req.get_src(),
+                                 0 );
+    }
+
     if (req.get_term() == state_->get_term() && !state_->is_catching_up()) {
         if (role_ == srv_role::candidate) {
             become_follower();
