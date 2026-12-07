@@ -186,6 +186,8 @@ protected:
 
     /// Moves a peer's last activity `ms` milliseconds into the past (for testing).
     static void age_peer_activity(ptr<peer>& pp, int64_t ms);
+
+    static void age_peer_response(ptr<peer>& pp, int64_t ms);
 };
 
 }

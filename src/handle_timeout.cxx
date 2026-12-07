@@ -123,20 +123,27 @@ void raft_server::handle_hb_timeout(int32 srv_id) {
     // To avoid freeing this pointer in the middle of this function.
     ptr<peer> p = pit->second;
 
-    if (p->is_leave_flag_set()) {
-        // Leave request has been sent but not removed yet,
-        // increase the counter. The removal config and the progress of
-        // `srv_to_leave_` restart it.
+    // Before its removal config exists, a leaving server is counted from the
+    // leave request; after, only once that config is committed.
+    bool removal_config = (p == srv_to_leave_);
+    if ( p->is_leave_flag_set() &&
+         ( !removal_config ||
+           quick_commit_index_ >= srv_to_leave_target_idx_ ) ) {
         p->inc_hb_cnt_since_leave();
+        if (removal_config) p->inc_hb_cnt_since_removal();
         int32 cur_cnt = p->get_hb_cnt_since_leave();
-        p_in("peer %d is leaving, heartbeat count %d",
-             p->get_id(), cur_cnt);
+        int32 removal_cnt = p->get_hb_cnt_since_removal();
+        p_in("peer %d is leaving, heartbeat count %d, since its removal %d",
+             p->get_id(), cur_cnt, removal_cnt);
 
-        if (cur_cnt >= raft_server::raft_limits_.leave_limit_) {
+        if ( cur_cnt >= raft_server::raft_limits_.leave_limit_ ||
+             removal_cnt >= raft_server::raft_limits_.response_limit_ ) {
             // Force remove the server.
             p_er("force remove peer %d", p->get_id());
             handle_join_leave_rpc_err(msg_type::leave_cluster_request, p);
-            return;
+            // A peer that is still in `peers_` needs the commit of the
+            // removal config created above.
+            if (peers_.find(p->get_id()) == peers_.end()) return;
         }
     }
 

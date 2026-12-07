@@ -40,6 +40,10 @@ void raft_server_handler::age_peer_activity(ptr<peer>& pp, int64_t ms) {
     pp->last_active_timer_.reset(-ms);
 }
 
+void raft_server_handler::age_peer_response(ptr<peer>& pp, int64_t ms) {
+    pp->last_resp_timer_.reset(-ms);
+}
+
 // === FakeNetworkBase
 
 FakeNetworkBase::FakeNetworkBase() {

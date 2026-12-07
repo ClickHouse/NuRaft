@@ -1158,6 +1158,8 @@ void raft_server::reconfigure(const ptr<cluster_config>& new_config) {
                 // The newest membership change before this leadership removed
                 // the server: take it over, so that the server gets this commit.
                 pp->set_leave_flag();
+                pp->reset_hb_cnt_since_leave();
+                pp->reset_hb_cnt_since_removal();
                 pp->reset_resp_timer();
                 srv_to_leave_ = pp;
                 srv_to_leave_target_idx_ = new_config->get_log_idx();
@@ -1177,10 +1179,10 @@ void raft_server::reconfigure(const ptr<cluster_config>& new_config) {
                     clear_snapshot_sync_ctx(*srv_to_leave_);
                 }
             } else {
-                // Not the leader, `srv_to_leave_` is another server, or this
-                // config is not the newest membership change before this
-                // leadership, so nothing waits for the catch-up or the leave
-                // timeout of this server. Remove it now.
+                // Not the leader, `srv_to_leave_` is another server, or a later
+                // membership change precedes this leadership: it was admitted
+                // only after this removal ended. Nothing waits for the catch-up
+                // or the leave timeout of this server. Remove it now.
                 if (!srv_to_leave_) {
                     p_in("srv_to_leave_ is currently empty "
                          "on config for removing %d",

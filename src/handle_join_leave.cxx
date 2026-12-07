@@ -740,8 +740,9 @@ void raft_server::rm_srv_from_cluster(int32 srv_id) {
     if (p_entry != peers_.end()) {
         ptr<peer> pp = p_entry->second;
         srv_to_leave_ = pp;
-        // The wait for this server to get the config starts now.
+        // The wait for this server to get the config starts at its commit.
         pp->reset_hb_cnt_since_leave();
+        pp->reset_hb_cnt_since_removal();
         srv_to_leave_target_idx_ = new_conf->get_log_idx();
         p_in("set srv_to_leave_, "
              "server %d will be removed from cluster, config %" PRIu64,
