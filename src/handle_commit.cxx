@@ -123,11 +123,11 @@ void raft_server::commit_in_bg() {
 
      try {
         // WARNING:
-        //   If `sm_commit_paused_` is set, we shouldn't enter
+        //   If commit is paused, we shouldn't enter
         //   `commit_in_bg_exec()`, as it will cause an infinite loop.
         while ( ( quick_commit_index_ <= sm_commit_index_ ||
                   sm_commit_index_ >= log_store_->next_slot() - 1 ||
-                  sm_commit_paused_ ) &&
+                  is_sm_commit_paused() ) &&
                 sm_commit_notifier_target_idx_ == sm_commit_notifier_notified_idx_ ) {
             std::unique_lock<std::mutex> lock(commit_cv_lock_);
 
@@ -141,7 +141,7 @@ void raft_server::commit_in_bg() {
                 if (sm_commit_notifier_target_idx_ > sm_commit_notifier_notified_idx_) {
                     return true;
                 }
-                if (sm_commit_paused_) {
+                if (is_sm_commit_paused()) {
                     return false;
                 }
                 return ( log_store_->next_slot() - 1 > sm_commit_index_ &&
@@ -257,7 +257,7 @@ bool raft_server::commit_in_bg_exec(size_t timeout_ms, bool initial_commit_exec)
             return false;
 
         // Break the loop if state machine commit is paused.
-        if (sm_commit_paused_) {
+        if (is_sm_commit_paused()) {
             break;
         }
 
@@ -1227,7 +1227,10 @@ void raft_server::resume_state_machine_execution() {
           sm_commit_paused_ ? "PAUSED" : "ACTIVE",
           sm_commit_exec_in_progress_ ? "RUNNING" : "SLEEPING" );
     sm_commit_paused_ = false;
+    wake_up_sm_commit();
+}
 
+void raft_server::wake_up_sm_commit() {
     global_mgr* mgr = get_global_mgr();
     if (mgr) {
         // Global mgr.
@@ -1239,8 +1242,12 @@ void raft_server::resume_state_machine_execution() {
     }
 }
 
+bool raft_server::is_sm_commit_paused() const {
+    return sm_commit_paused_ || snp_install_pauses_;
+}
+
 bool raft_server::is_state_machine_execution_paused() const {
-    if (sm_commit_paused_ && !sm_commit_exec_in_progress_) {
+    if (is_sm_commit_paused() && !sm_commit_exec_in_progress_) {
         return true;
     }
     return false;
