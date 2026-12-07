@@ -1166,6 +1166,11 @@ void raft_server::send_reconnect_request() {
         return;
     }
 
+    if (leader_ == -1) {
+        p_wn("no leader is known, cannot send reconnect request");
+        return;
+    }
+
     // Find leader object.
     auto entry = peers_.find(leader_);
     if (entry != peers_.end()) {
