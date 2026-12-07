@@ -2289,9 +2289,10 @@ int leaving_server_wait_cap_test() {
     return 0;
 }
 
-// S1 removes S3 while S3's leave response and S2's acknowledgement of the
-// removal config are held, so the count creates that config.
-int forced_removal_gets_commit_test() {
+// S1 removes S3 while S2's acknowledgement of the removal config is held. The
+// config is created by S3's late leave response, or, while that response is
+// held, by the count (`forced`).
+int leaving_server_gets_removal_commit_test(bool forced) {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
 
@@ -2304,17 +2305,30 @@ int forced_removal_gets_commit_test() {
     uint64_t b = 0;
     CHK_Z( start_group_for_leave_test(pkgs, b) );
     int32 leave_limit = raft_server::get_raft_limits().leave_limit_;
+    int32 hb_ms = s1.raftServer->get_current_params().heart_beat_interval_;
 
     // S3 accepts the leave request, its response is held.
     CHK_TRUE( s1.raftServer->remove_srv(3)->get_accepted() );
     CHK_TRUE( s1.fNet->delieverReqTo(s3.myEndpoint) );
     CHK_EQ( 1, s1.fNet->getNumPendingResps(s3.myEndpoint) );
 
-    // `leave_limit_` heartbeats: S1 appends the config that removes S3.
-    for (int32 ii = 0; ii < leave_limit; ++ii) {
-        CHK_NULL( s1.fNet->getSrvToLeave(s1.raftServer.get()).get() );
-        s1.fTimer->invoke( timer_task_type::heartbeat_timer );
-        if (ii + 1 < leave_limit) drain_peer(s1, s2.myEndpoint, 100);
+    if (forced) {
+        // `leave_limit_` heartbeats: S1 appends the config that removes S3.
+        for (int32 ii = 0; ii < leave_limit; ++ii) {
+            CHK_NULL( s1.fNet->getSrvToLeave(s1.raftServer.get()).get() );
+            if (ii + 1 == leave_limit) {
+                // S3 has not answered for longer than the response timeout.
+                s1.fNet->agePeerResponse( s1.raftServer.get(), 3,
+                                          (leave_limit + 1) * hb_ms );
+            }
+            s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+            if (ii + 1 < leave_limit) drain_peer(s1, s2.myEndpoint, 100);
+        }
+    } else {
+        // S3's leave response comes after the response timeout.
+        s1.fNet->agePeerResponse( s1.raftServer.get(), 3,
+                                  (leave_limit + 1) * hb_ms );
+        CHK_TRUE( s1.fNet->handleRespFrom(s3.myEndpoint) );
     }
     uint64_t T = b + 1;
     CHK_EQ( T, s1.raftServer->get_last_log_idx() );
@@ -2343,7 +2357,7 @@ int forced_removal_gets_commit_test() {
     CHK_TRUE( s1.fNet->handleRespFrom(s2.myEndpoint) );
     CHK_Z( wait_for_sm_exec({&s1}, COMMIT_TIMEOUT_SEC) );
     CHK_EQ( T, s1.raftServer->get_committed_log_idx() );
-    CHK_TRUE( s1.fNet->handleRespFrom(s3.myEndpoint) );
+    if (forced) CHK_TRUE( s1.fNet->handleRespFrom(s3.myEndpoint) );
     CHK_TRUE( p3 == s1.fNet->getSrvToLeave(s1.raftServer.get()) );
 
     // Heartbeats deliver the commit to S3.
@@ -3735,8 +3749,9 @@ int main(int argc, char** argv) {
     ts.doTest( "leaving server wait cap test",
                leaving_server_wait_cap_test );
 
-    ts.doTest( "forced removal gets commit test",
-               forced_removal_gets_commit_test );
+    ts.doTest( "leaving server gets removal commit test",
+               leaving_server_gets_removal_commit_test,
+               TestRange<bool>({false, true}) );
 
     ts.doTest( "deny leave from invalid leader test",
                deny_leave_from_invalid_leader_test,
