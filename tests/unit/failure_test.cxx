@@ -2022,10 +2022,11 @@ int deny_leave_from_invalid_leader_test(bool leave_first) {
     return 0;
 }
 
-int deny_warning_from_invalid_leader_test() {
+int deny_warning_from_invalid_leader_test(bool warning_first) {
     // The out-of-log-range warning of a leader that tried to roll back
     // committed logs must not end a candidacy, mark the leader alive, or
-    // mark the server out of log range.
+    // keep the server out of elections, whether it arrives before or after
+    // the append that the server refuses.
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
 
@@ -2089,6 +2090,26 @@ int deny_warning_from_invalid_leader_test() {
     s3.fTimer->invoke( timer_task_type::election_timer );
     CHK_TRUE( s3.raftServer->is_leader() );
     const uint64_t rejected_term = s3.raftServer->get_term();
+    out_of_log_msg ool_msg;
+    ool_msg.start_idx_of_leader_ = s3.raftServer->get_last_log_idx();
+
+    if (warning_first) {
+        // The warning of S3 arrives first, ahead of its append in flight:
+        // S2 is out of its log range.
+        custom_notification_msg msg(custom_notification_msg::out_of_log_range_warning);
+        msg.ctx_ = ool_msg.serialize();
+        ptr<req_msg> req = cs_new<req_msg>( rejected_term,
+                                            msg_type::custom_notification_request,
+                                            3,
+                                            2,
+                                            0,
+                                            s3.raftServer->get_last_log_idx(),
+                                            s3.raftServer->get_committed_log_idx() );
+        req->log_entries().push_back(
+            cs_new<log_entry>(0, msg.serialize(), log_val_type::custom) );
+        CHK_TRUE( s2.fNet->gotMsg( req )->get_accepted() );
+        CHK_TRUE( s2.fNet->isServerOutOfLogRange(s2.raftServer.get()) );
+    }
 
     // S2 refuses the first append of S3, which would roll back its
     // committed logs.
@@ -2098,22 +2119,25 @@ int deny_warning_from_invalid_leader_test() {
     s3.fNet->makeReqFailAll( s2_addr );
     CHK_EQ( 1, num_rejections );
     CHK_EQ( rejected_term, s2.raftServer->get_term() );
+    CHK_FALSE( s2.fNet->isServerOutOfLogRange(s2.raftServer.get()) );
 
     // S2 times out and pre-votes.
     s2.fTimer->invoke( timer_task_type::election_timer );
+    CHK_GT( s2.fNet->getNumPendingReqs(s1_addr) +
+            s2.fNet->getNumPendingReqs(s3_addr), 0 );
     s2.fNet->makeReqFailAll( s1_addr );
     s2.fNet->makeReqFailAll( s3_addr );
     CHK_TRUE( s2.fNet->getServerRole(s2.raftServer.get()) == srv_role::candidate );
 
-    // The warning of S3 changes nothing.
-    out_of_log_msg ool_msg;
-    ool_msg.start_idx_of_leader_ = s3.raftServer->get_last_log_idx();
-    CHK_Z( send_custom_notification( s3, s2,
-                                     custom_notification_msg::out_of_log_range_warning,
-                                     rejected_term, ool_msg.serialize() ) );
-    CHK_FALSE( s2.fNet->isServerOutOfLogRange(s2.raftServer.get()) );
-    CHK_TRUE( s2.fNet->getServerRole(s2.raftServer.get()) == srv_role::candidate );
-    CHK_EQ( rejected_term, s2.raftServer->get_term() );
+    if (!warning_first) {
+        // The warning of S3 changes nothing.
+        CHK_Z( send_custom_notification( s3, s2,
+                                         custom_notification_msg::out_of_log_range_warning,
+                                         rejected_term, ool_msg.serialize() ) );
+        CHK_FALSE( s2.fNet->isServerOutOfLogRange(s2.raftServer.get()) );
+        CHK_TRUE( s2.fNet->getServerRole(s2.raftServer.get()) == srv_role::candidate );
+        CHK_EQ( rejected_term, s2.raftServer->get_term() );
+    }
 
     // S2 still grants pre-votes.
     ptr<req_msg> prevote = cs_new<req_msg>( rejected_term,
@@ -3265,7 +3289,8 @@ int main(int argc, char** argv) {
                TestRange<bool>({false, true}) );
 
     ts.doTest( "deny warning from invalid leader test",
-               deny_warning_from_invalid_leader_test );
+               deny_warning_from_invalid_leader_test,
+               TestRange<bool>({false, true}) );
 
     ts.doTest( "invalid leave keeps committed removal test",
                invalid_leave_keeps_committed_removal_test );

@@ -1194,9 +1194,11 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
                 // already not-accepted, with next_idx_ at our own log tail.
                 // Later requests of this term are denied by
                 // `is_from_rejected_leader`. This term has no valid leader,
-                // so do not deny pre-votes for it.
+                // so do not deny pre-votes for it, and do not stay out of
+                // elections because of its out-of-log-range warning.
                 rejected_leader_term_ = req.get_term();
                 hb_alive_ = false;
+                out_of_log_range_ = false;
 
                 // The leave request of this term came from the same invalid
                 // leader. A committed removal of this server still stands.
