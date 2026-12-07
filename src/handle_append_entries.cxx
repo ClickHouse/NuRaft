@@ -961,6 +961,8 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
         }
 
         update_target_priority();
+        // A request from the leader means it is alive: deny pre-votes.
+        hb_alive_ = true;
         // Modified by JungSang Ahn, Mar 28 2018:
         //   As we have `serving_req_` flag, restarting election timer
         //   should be move to the end of this function.

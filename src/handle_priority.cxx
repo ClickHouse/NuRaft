@@ -330,7 +330,7 @@ void raft_server::decay_target_priority() {
     if (prev_priority > 1) priority_change_timer_.reset();
 }
 
-void raft_server::update_target_priority(bool mark_leader_alive) {
+void raft_server::update_target_priority() {
     // Get max priority among all peers, including myself.
     int32 max_priority = my_priority_;
     for (auto& entry: peers_) {
@@ -347,7 +347,6 @@ void raft_server::update_target_priority(bool mark_leader_alive) {
     priority_change_timer_.reset();
 
 
-    if (mark_leader_alive) hb_alive_ = true;
     pre_vote_.reset(state_->get_term());
     p_ts("(update) new target priority: %d", target_priority_);
 }
