@@ -2009,6 +2009,23 @@ void raft_server::handle_ext_resp(ptr<resp_msg>& resp, ptr<rpc_exception>& err) 
     if (is_stale_rpc_result(resp, err)) {
         return;
     }
+
+    // A peer object names an endpoint, and a server of another ID can run
+    // there. Its reply is dropped, and a join to that endpoint cannot succeed.
+    if (resp && source_peer && resp->get_src() != source_peer->get_id()) {
+        p_wn("ignore %s from server %d at the endpoint of server %d",
+             msg_type_to_string(resp->get_type()).c_str(),
+             resp->get_src(), source_peer->get_id());
+        if (source_peer == srv_to_join_) {
+            int32 joiner_id = srv_to_join_->get_id();
+            reset_srv_to_join();
+
+            cb_func::Param param(id_, leader_, joiner_id);
+            invoke_callback(cb_func::ServerJoinFailed, &param);
+        }
+        return;
+    }
+
     if (err) {
         handle_ext_resp_err(*err);
         return;
