@@ -845,6 +845,33 @@ static int check_s3_takes_over(const std::vector<RaftPkg*>& pkgs) {
     return 0;
 }
 
+int request_leadership_after_stop_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+    CHK_TRUE( s1.raftServer->is_leader() );
+
+    // A stopping server processes no request, so the resignation request that
+    // the leader sends to itself gets no response.
+    s1.raftServer->stop_server();
+    CHK_EQ( s1.myId, s1.raftServer->get_leader() );
+    CHK_FALSE( s1.raftServer->request_leadership(2) );
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+    f_base->destroy();
+
+    return 0;
+}
+
 int learner_not_chosen_as_yield_successor_test() {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -2031,6 +2058,9 @@ int main(int argc, char** argv) {
 
     ts.doTest( "leadership takeover by request test",
                leadership_takeover_by_request_test );
+
+    ts.doTest( "request leadership after stop test",
+               request_leadership_after_stop_test );
 
     ts.doTest( "learner not chosen as yield successor test",
                learner_not_chosen_as_yield_successor_test );
