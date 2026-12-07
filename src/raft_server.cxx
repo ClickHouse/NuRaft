@@ -72,6 +72,7 @@ raft_server::raft_server(context* ctx, const init_options& opt)
     , append_bg_stopped_(false)
     , write_paused_(false)
     , sm_commit_paused_(false)
+    , snp_install_pauses_(0)
     , sm_commit_exec_in_progress_(false)
     , ea_sm_commit_exec_in_progress_(new EventAwaiter())
     , next_leader_candidate_(-1)
@@ -90,6 +91,7 @@ raft_server::raft_server(context* ctx, const init_options& opt)
     , log_store_(ctx->state_mgr_->load_log_store())
     , state_machine_(ctx->state_machine_)
     , et_cnt_receiving_snapshot_(0)
+    , last_snp_obj_saves_(0)
     , first_snapshot_distance_(0)
     , l_(ctx->logger_)
     , stale_config_(nullptr)
@@ -114,6 +116,7 @@ raft_server::raft_server(context* ctx, const init_options& opt)
     , self_mark_down_(false)
     , excluded_from_the_quorum_(false)
     , rejected_leader_term_(0)
+    , accepted_leave_term_(0)
     , sm_commit_notifier_target_idx_(0)
     , sm_commit_notifier_notified_idx_(0)
 {
@@ -591,14 +594,12 @@ void raft_server::shutdown() {
         bg_append_thread_.join();
     }
 
-    {
-        auto_lock(auto_fwd_reqs_lock_);
-        p_in("clean up auto-forwarding queue: %zu elems", auto_fwd_reqs_.size());
-        auto_fwd_reqs_.clear();
-    }
-
     p_in("clean up auto-forwarding clients");
     cleanup_auto_fwd_pkgs();
+
+    // After `cleanup_auto_fwd_pkgs`: with no client in use, nothing is queued again.
+    size_t num_cancelled = fail_auto_fwd_reqs(cmd_result_code::CANCELLED);
+    p_in("cancelled %zu requests in the auto-forwarding queue", num_cancelled);
 
     p_in("raft_server shutdown completed.");
 }
@@ -1891,6 +1892,17 @@ void raft_server::become_follower() {
     restart_election_timer();
 }
 
+// A snapshot transfer does not continue into another term or join.
+void raft_server::drop_unfinished_snapshot_transfer() {
+    if ( !state_->is_receiving_snapshot() ||
+         !state_machine_->keeps_received_snapshot_apart() ) {
+        return;
+    }
+    p_in("term %" PRIu64 ", drop the unfinished snapshot transfer "
+         "and clear receiving snapshot flag", state_->get_term());
+    state_->set_receiving_snapshot(false);
+}
+
 bool raft_server::update_term(ulong term) {
     if (term > state_->get_term()) {
         {
@@ -1915,6 +1927,7 @@ bool raft_server::update_term(ulong term) {
         }
         state_->set_voted_for(-1);
         state_->allow_election_timer(true);
+        drop_unfinished_snapshot_transfer();
         election_completed_ = false;
         votes_granted_ = 0;
         votes_responded_ = 0;
@@ -1992,6 +2005,27 @@ void raft_server::handle_ext_resp(ptr<resp_msg>& resp, ptr<rpc_exception>& err) 
     }
     if (err) {
         handle_ext_resp_err(*err);
+        return;
+    }
+
+    // The server being added is not a member yet, but an operator asked
+    // for the add, so its newer term counts as a member's would.
+    if ( !resp->get_accepted() &&
+         resp->get_term() > state_->get_term() &&
+         srv_to_join_ &&
+         source_peer == srv_to_join_ &&
+         resp->get_src() == srv_to_join_->get_id() ) {
+        p_wn( "server %d refused %s with a higher term %" PRIu64
+              ", my term %" PRIu64 ", step down",
+              resp->get_src(),
+              msg_type_to_string(resp->get_type()).c_str(),
+              resp->get_term(),
+              state_->get_term() );
+        int32 joiner_id = srv_to_join_->get_id();
+        // `become_follower` drops the join.
+        update_term(resp->get_term());
+        cb_func::Param param(id_, get_leader(), joiner_id);
+        invoke_callback(cb_func::ServerJoinFailed, &param);
         return;
     }
     p_db("type: %d, err %s\n", (int)resp->get_type(), err ? "set" : "null");
