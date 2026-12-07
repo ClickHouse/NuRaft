@@ -231,6 +231,19 @@ public:
     virtual bool apply_snapshot(snapshot& s) = 0;
 
     /**
+     * Tell if `save_logical_snp_obj()` (or `save_snapshot_data()`) keeps
+     * the received objects apart from the data that `commit()` changes,
+     * so that only `apply_snapshot()` replaces that data.
+     *
+     * If `true`, a follower drops an unfinished snapshot transfer when
+     * the term changes, and accepts logs from the new leader again.
+     * Otherwise, it accepts no logs until it installs a snapshot.
+     *
+     * @return `true` if received objects are kept apart.
+     */
+    virtual bool keeps_received_snapshot_apart() { return false; }
+
+    /**
      * (Deprecated)
      * Read the given snapshot chunk.
      * This API is for snapshot sender (i.e., leader).
