@@ -478,6 +478,319 @@ int custom_notification_context_test() {
     return 0;
 }
 
+// A leader's request reaches S2 with a config entry one byte short. S2 must
+// store nothing of it, and take the entries the leader sends again.
+int corrupted_config_entry_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    // No snapshot, so the leader keeps both entries in its log.
+    raft_params params;
+    params.with_election_timeout_lower(0);
+    params.with_election_timeout_upper(10000);
+    params.with_hb_interval(5000);
+    params.with_client_req_timeout(1000000);
+    params.with_reserved_log_items(0);
+    params.with_snapshot_enabled(0);
+    params.with_log_sync_stopping_gap(1);
+    CHK_Z( launch_servers( pkgs, &params ) );
+    CHK_Z( make_group( pkgs ) );
+
+    // Two config entries. The first request to S2 fails, so after S3 has
+    // made them committed the leader sends both to S2 in one request.
+    s1.raftServer->set_user_ctx("a");
+    s1.raftServer->set_user_ctx("b");
+    CHK_TRUE( s1.fNet->makeReqFail(s2.myEndpoint) );
+    for (int ii = 0; ii < 10 && s1.fNet->getNumPendingReqs(s3.myEndpoint); ++ii) {
+        CHK_TRUE( s1.fNet->execReqResp(s3.myEndpoint) );
+    }
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    CHK_EQ( std::string("b"), s1.raftServer->get_user_ctx() );
+
+    ulong last_idx = s2.raftServer->get_last_log_idx();
+    ulong committed_idx = s2.raftServer->get_committed_log_idx();
+    ulong target_committed_idx = s2.raftServer->get_target_committed_log_idx();
+    std::string ctx = s2.raftServer->get_user_ctx();
+
+    // The leader's next request to S2 has no entries and is declined.
+    CHK_TRUE( s1.fNet->execReqResp(s2.myEndpoint) );
+    ptr<req_msg> req = s1.fNet->getFirstPendingReq(s2.myEndpoint);
+    CHK_NONNULL( req.get() );
+    CHK_EQ( (int)msg_type::append_entries_request, (int)req->get_type() );
+    CHK_EQ( last_idx, req->get_last_log_idx() );
+    CHK_EQ( 2, req->log_entries().size() );
+    CHK_GTEQ( req->get_commit_idx(), last_idx + 2 );
+    ptr<log_entry> conf = req->log_entries()[1];
+    CHK_EQ( (int)log_val_type::conf, (int)conf->get_val_type() );
+    req->log_entries()[1] = cs_new<log_entry>( conf->get_term(),
+                                               drop_last_byte(conf->get_buf_ptr()),
+                                               log_val_type::conf );
+
+    bool thrown = false;
+    try {
+        s1.fNet->delieverReqTo(s2.myEndpoint);
+    } catch (const std::overflow_error&) {
+        thrown = true;
+    }
+    CHK_TRUE( thrown );
+    // S2 stored and committed nothing, not even the intact first entry.
+    CHK_EQ( last_idx, s2.raftServer->get_last_log_idx() );
+    CHK_EQ( committed_idx, s2.raftServer->get_committed_log_idx() );
+    CHK_EQ( target_committed_idx, s2.raftServer->get_target_committed_log_idx() );
+    CHK_FALSE( s2.fNet->isConfigChanging(s2.raftServer.get()) );
+    CHK_EQ( ctx, s2.raftServer->get_user_ctx() );
+
+    // The request stays queued. It fails, and the leader sends the entries
+    // again, intact this time.
+    CHK_TRUE( s1.fNet->makeReqFail(s2.myEndpoint) );
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    for (int ii = 0; ii < 10 && s1.fNet->getNumPendingReqs(s2.myEndpoint); ++ii) {
+        CHK_TRUE( s1.fNet->execReqResp(s2.myEndpoint) );
+    }
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    CHK_EQ( last_idx + 2, s2.raftServer->get_last_log_idx() );
+    CHK_EQ( std::string("b"), s2.raftServer->get_user_ctx() );
+
+    s1.fNet->makeReqFailAll(s2.myEndpoint);
+    s1.fNet->makeReqFailAll(s3.myEndpoint);
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+    f_base->destroy();
+
+    return 0;
+}
+
+// A new leader's config entry reaches S1 one byte short, and it must replace
+// an uncommitted entry of S1. S1 must roll back nothing, and take the entry
+// when the leader sends it again.
+int corrupted_config_entry_rollback_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    raft_params custom_params;
+    custom_params.election_timeout_lower_bound_ = 0;
+    custom_params.election_timeout_upper_bound_ = 1000;
+    custom_params.heart_beat_interval_ = 500;
+    CHK_Z( launch_servers( pkgs, &custom_params ) );
+    CHK_Z( make_group( pkgs ) );
+
+    for (RaftPkg* pp: pkgs) {
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        pp->raftServer->update_params(param);
+    }
+
+    // S1 appends an entry that reaches neither S2 nor S3.
+    ulong old_term = s1.raftServer->get_term();
+    std::string test_msg = "old";
+    ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
+    msg->put(test_msg);
+    CHK_TRUE( s1.raftServer->append_entries( {msg} )->get_accepted() );
+    s1.fNet->makeReqFailAll( s2_addr );
+    s1.fNet->makeReqFailAll( s3_addr );
+    ulong idx = s1.raftServer->get_last_log_idx();
+    CHK_EQ( idx - 1, s2.raftServer->get_last_log_idx() );
+
+    // S2 wins the next term with the vote of S3, and appends its config at
+    // the same index.
+    s2.fTimer->invoke( timer_task_type::election_timer );
+    s3.fTimer->invoke( timer_task_type::election_timer );
+    for (int ii = 0; ii < 10 && !s2.raftServer->is_leader(); ++ii) {
+        CHK_TRUE( s2.fNet->execReqResp( s3_addr ) );
+    }
+    CHK_TRUE( s2.raftServer->is_leader() );
+    CHK_EQ( idx, s2.raftServer->get_last_log_idx() );
+    s2.fNet->makeReqFailAll( s1_addr );
+    s3.fNet->makeReqFailAll( s1_addr );
+    s3.fNet->makeReqFailAll( s2_addr );
+
+    // The leader's first request to S1 with entries.
+    s2.fTimer->invoke( timer_task_type::heartbeat_timer );
+    ptr<req_msg> req = s2.fNet->getFirstPendingReq( s1_addr );
+    for (int ii = 0; ii < 10 && req && req->log_entries().empty(); ++ii) {
+        CHK_TRUE( s2.fNet->execReqResp( s1_addr ) );
+        req = s2.fNet->getFirstPendingReq( s1_addr );
+    }
+    CHK_NONNULL( req.get() );
+    CHK_EQ( (int)msg_type::append_entries_request, (int)req->get_type() );
+    CHK_EQ( idx - 1, req->get_last_log_idx() );
+    CHK_EQ( 1, req->log_entries().size() );
+    ptr<log_entry> conf = req->log_entries()[0];
+    CHK_EQ( (int)log_val_type::conf, (int)conf->get_val_type() );
+    req->log_entries()[0] = cs_new<log_entry>( conf->get_term(),
+                                               drop_last_byte(conf->get_buf_ptr()),
+                                               log_val_type::conf );
+
+    bool thrown = false;
+    try {
+        s2.fNet->delieverReqTo( s1_addr );
+    } catch (const std::overflow_error&) {
+        thrown = true;
+    }
+    CHK_TRUE( thrown );
+    // S1 rolled back nothing, and still has its own entry.
+    CHK_Z( s1.getTestSm()->getRollbackIdxs().size() );
+    CHK_EQ( idx, s1.raftServer->get_last_log_idx() );
+    CHK_EQ( old_term, s1.getTestMgr()->load_log_store()->term_at(idx) );
+
+    // The request stays queued. It fails, and the leader sends the entry
+    // again, intact this time.
+    CHK_TRUE( s2.fNet->makeReqFail( s1_addr ) );
+    s2.fTimer->invoke( timer_task_type::heartbeat_timer );
+    for (int ii = 0; ii < 10 && s2.fNet->getNumPendingReqs( s1_addr ); ++ii) {
+        CHK_TRUE( s2.fNet->execReqResp( s1_addr ) );
+    }
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    const std::list<uint64_t> r_idxs = s1.getTestSm()->getRollbackIdxs();
+    CHK_EQ( 1, r_idxs.size() );
+    CHK_EQ( idx, r_idxs.front() );
+    CHK_EQ( s2.raftServer->get_term(),
+            s1.getTestMgr()->load_log_store()->term_at(idx) );
+    CHK_EQ( (int)log_val_type::conf,
+            (int)s1.getTestMgr()->load_log_store()->entry_at(idx)->get_val_type() );
+
+    s2.fNet->makeReqFailAll( s1_addr );
+    s2.fNet->makeReqFailAll( s3_addr );
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+    f_base->destroy();
+
+    return 0;
+}
+
+// A leader that would roll back committed logs of S2 sends its config entry
+// one byte short. S2 must still reject the leader for its term.
+int corrupted_config_entry_committed_rollback_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    size_t num_rejections = 0;
+    auto callback = [&](cb_func::Type type, cb_func::Param* param) {
+        if ( type == cb_func::Type::RejectedCommittedLogRollback &&
+             param->myId == 2 ) {
+            num_rejections++;
+        }
+        return cb_default(type, param);
+    };
+
+    raft_params custom_params;
+    custom_params.election_timeout_lower_bound_ = 0;
+    custom_params.election_timeout_upper_bound_ = 1000;
+    custom_params.heart_beat_interval_ = 500;
+    CHK_Z( launch_servers( pkgs, &custom_params, false, callback ) );
+    CHK_Z( make_group( pkgs ) );
+
+    for (RaftPkg* pp: pkgs) {
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        pp->raftServer->update_params(param);
+    }
+
+    // S1 commits logs with S2 only.
+    uint64_t s3_last_idx = s3.raftServer->get_last_log_idx();
+    for (size_t ii = 0; ii < 3; ++ii) {
+        std::string test_msg = "test" + std::to_string(ii);
+        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
+        msg->put(test_msg);
+        CHK_TRUE( s1.raftServer->append_entries( {msg} )->get_accepted() );
+    }
+    uint64_t s1_last_idx = s1.raftServer->get_last_log_idx();
+    for (size_t ii = 0;
+         ii < 10 && s2.raftServer->get_committed_log_idx() < s1_last_idx;
+         ++ii) {
+        s1.fNet->execReqResp( s2_addr );
+        CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    }
+    s1.fNet->makeReqFailAll( s3_addr );
+    uint64_t s2_last_idx = s2.raftServer->get_last_log_idx();
+    uint64_t s2_commit_idx = s2.raftServer->get_committed_log_idx();
+    CHK_EQ( s3_last_idx + 3, s2_commit_idx );
+
+    // S1 goes away, and S3 wins a new term alone, as in a force recovery.
+    s1.fNet->goesOffline();
+    {
+        raft_params param = s3.raftServer->get_current_params();
+        param.custom_commit_quorum_size_ = 1;
+        param.custom_election_quorum_size_ = 1;
+        s3.raftServer->update_params(param);
+    }
+    s3.fTimer->invoke( timer_task_type::election_timer );
+    CHK_TRUE( s3.raftServer->is_leader() );
+
+    // S3's first append to S2 would roll back committed logs, and its config
+    // entry is one byte short.
+    s3.fTimer->invoke( timer_task_type::heartbeat_timer );
+    s3.fNet->makeReqFailAll( s1_addr );
+    ptr<req_msg> req = s3.fNet->getFirstPendingReq( s2_addr );
+    CHK_NONNULL( req.get() );
+    CHK_EQ( (int)msg_type::append_entries_request, (int)req->get_type() );
+    CHK_EQ( s3_last_idx, req->get_last_log_idx() );
+    CHK_EQ( 1, req->log_entries().size() );
+    ptr<log_entry> conf = req->log_entries()[0];
+    CHK_EQ( (int)log_val_type::conf, (int)conf->get_val_type() );
+    req->log_entries()[0] = cs_new<log_entry>( conf->get_term(),
+                                               drop_last_byte(conf->get_buf_ptr()),
+                                               log_val_type::conf );
+
+    bool thrown = false;
+    try {
+        s3.fNet->delieverReqTo( s2_addr );
+    } catch (const std::overflow_error&) {
+        thrown = true;
+    }
+    CHK_FALSE( thrown );
+    CHK_EQ( 1, num_rejections );
+    CHK_EQ( s2_last_idx, s2.raftServer->get_last_log_idx() );
+    CHK_EQ( s2_commit_idx, s2.raftServer->get_committed_log_idx() );
+    ptr<resp_msg> resp = s3.fNet->getFirstPendingResp( s2_addr );
+    CHK_NONNULL( resp.get() );
+    CHK_FALSE( resp->get_accepted() );
+    CHK_TRUE( s3.fNet->handleRespFrom( s2_addr ) );
+
+    // S2 denies the later requests of this term before that check.
+    s3.fTimer->invoke( timer_task_type::heartbeat_timer );
+    s3.fNet->makeReqFailAll( s1_addr );
+    for (int ii = 0; ii < 10 && s3.fNet->getNumPendingReqs( s2_addr ); ++ii) {
+        CHK_TRUE( s3.fNet->execReqResp( s2_addr ) );
+    }
+    CHK_EQ( 1, num_rejections );
+    CHK_EQ( s2_last_idx, s2.raftServer->get_last_log_idx() );
+
+    s3.fNet->makeReqFailAll( s1_addr );
+    s3.fNet->makeReqFailAll( s2_addr );
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+    f_base->destroy();
+
+    return 0;
+}
+
 int uncommitted_conf_new_leader_test() {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -2780,6 +3093,15 @@ int main(int argc, char** argv) {
 
     ts.doTest( "custom notification context test",
                custom_notification_context_test );
+
+    ts.doTest( "corrupted config entry test",
+               corrupted_config_entry_test );
+
+    ts.doTest( "corrupted config entry rollback test",
+               corrupted_config_entry_rollback_test );
+
+    ts.doTest( "corrupted config entry committed rollback test",
+               corrupted_config_entry_committed_rollback_test );
 
     ts.doTest( "uncommitted config for new leader test",
                uncommitted_conf_new_leader_test );
