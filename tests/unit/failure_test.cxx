@@ -2482,6 +2482,140 @@ int two_node_forced_removal_gets_commit_test() {
     return 0;
 }
 
+// S1 adds S6 as a new joiner (J), removes S4 (R), then promotes S6 (P): R and
+// P have the same servers. S2, whose state machine is behind these configs,
+// is elected and applies them as the leader.
+int new_leader_drops_removal_before_promotion_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    RaftPkg s4(f_base, 4, "S4");
+    RaftPkg s5(f_base, 5, "S5");
+    RaftPkg s6(f_base, 6, "S6");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3, &s4, &s5};
+    std::vector<RaftPkg*> all = {&s1, &s2, &s3, &s4, &s5, &s6};
+
+    removed_servers.clear();
+    uint64_t b = 0;
+    CHK_Z( start_group_for_leave_test(pkgs, b, {&s6}) );
+    raft_params param = s1.raftServer->get_current_params();
+    param.use_new_joiner_type_ = true;
+    s1.raftServer->update_params(param);
+    // S2's state machine stays behind until S2 is the leader.
+    s2.raftServer->pause_state_machine_execution();
+
+    // S1 appends J after the log sync to S6.
+    uint64_t j = b + 1;
+    CHK_TRUE( s1.raftServer->add_srv( *s6.getTestMgr()->get_srv_config() )
+                  ->get_accepted() );
+    for (size_t ii = 0; ii < 20 && s1.raftServer->get_last_log_idx() < j; ++ii) {
+        s1.fNet->execReqResp(s6.myEndpoint);
+    }
+    CHK_EQ( j, s1.raftServer->get_last_log_idx() );
+    // J is committed without S6's acknowledgement.
+    for (RaftPkg* ff: {&s2, &s3, &s4, &s5}) {
+        CHK_GT( drain_peer(s1, ff->myEndpoint, 100), -1 );
+    }
+    CHK_Z( wait_for_sm_exec({&s1, &s3, &s4, &s5}, COMMIT_TIMEOUT_SEC) );
+    CHK_EQ( j, s1.raftServer->get_committed_log_idx() );
+    ptr<peer> p6 = s1.fNet->getPeer(s1.raftServer.get(), 6);
+    CHK_NONNULL( p6.get() );
+    CHK_TRUE( p6->get_config().is_new_joiner() );
+
+    // S1 removes S4, and S4 gets that removal.
+    uint64_t r = b + 2;
+    CHK_TRUE( s1.raftServer->remove_srv(4)->get_accepted() );
+    CHK_TRUE( s1.fNet->delieverReqTo(s4.myEndpoint) );
+    CHK_TRUE( s1.fNet->handleRespFrom(s4.myEndpoint) );
+    CHK_EQ( r, s1.raftServer->get_last_log_idx() );
+    for (RaftPkg* ff: {&s2, &s3, &s5}) {
+        CHK_GT( drain_peer(s1, ff->myEndpoint, 100), -1 );
+    }
+    for ( size_t ii = 0;
+          ii < 10 && s1.fNet->getPeer(s1.raftServer.get(), 4);
+          ++ii ) {
+        if (!s1.fNet->getNumPendingReqs(s4.myEndpoint)) {
+            s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+        }
+        s1.fNet->execReqResp(s4.myEndpoint);
+    }
+    for (RaftPkg* ff: {&s2, &s3, &s5}) {
+        CHK_GT( drain_peer(s1, ff->myEndpoint, 100), -1 );
+    }
+    CHK_Z( wait_for_sm_exec({&s1, &s3, &s4, &s5}, COMMIT_TIMEOUT_SEC) );
+    CHK_NULL( s1.fNet->getPeer(s1.raftServer.get(), 4).get() );
+    CHK_TRUE( got_removed_from_cluster(s4.myId) );
+
+    // S6 catches up, and S1 promotes it with P.
+    uint64_t p = b + 3;
+    for (size_t ii = 0; ii < 20 && s1.raftServer->get_committed_log_idx() < p; ++ii) {
+        if (!s1.fNet->getNumPendingReqs(s6.myEndpoint)) {
+            s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+        }
+        s1.fNet->execReqResp(s6.myEndpoint);
+        for (RaftPkg* ff: {&s2, &s3, &s5}) drain_peer(s1, ff->myEndpoint, 100);
+        CHK_Z( wait_for_sm_exec({&s1, &s3, &s5}, COMMIT_TIMEOUT_SEC) );
+    }
+    CHK_EQ( p, s1.raftServer->get_committed_log_idx() );
+    CHK_FALSE( s1.raftServer->get_srv_config(6)->is_new_joiner() );
+    CHK_GT( j, s2.raftServer->get_committed_log_idx() );
+
+    // Applying a config marks the leader alive again, so S5 applies P first.
+    CHK_Z( wait_for_sm_exec({&s1, &s5}, COMMIT_TIMEOUT_SEC) );
+    // S5 stops hearing S1, and S2, whose config still has five servers, is
+    // elected with S1 and S5.
+    s5.fTimer->invoke( timer_task_type::election_timer );
+    for (RaftPkg* dst: all) {
+        if (dst != &s5) s5.fNet->makeReqFailAll(dst->myEndpoint);
+    }
+    s1.raftServer->yield_leadership(true);
+    CHK_FALSE( s1.raftServer->is_leader() );
+    s2.fTimer->invoke( timer_task_type::election_timer );
+    for (size_t ii = 0; ii < 10 && !s2.raftServer->is_leader(); ++ii) {
+        s2.fNet->execReqResp(s1.myEndpoint);
+        s2.fNet->execReqResp(s5.myEndpoint);
+        s2.fNet->makeReqFailAll(s3.myEndpoint);
+        s2.fNet->makeReqFailAll(s4.myEndpoint);
+    }
+    CHK_TRUE( s2.raftServer->is_leader() );
+    uint64_t own = s2.raftServer->get_last_log_idx();
+    CHK_EQ( p + 1, own );
+
+    // S2 commits its own entry with S1 and S5.
+    for ( size_t ii = 0;
+          ii < 20 && s2.raftServer->get_target_committed_log_idx() < own;
+          ++ii ) {
+        for (RaftPkg* ff: {&s1, &s5}) {
+            if (!s2.fNet->getNumPendingReqs(ff->myEndpoint)) {
+                s2.fTimer->invoke( timer_task_type::heartbeat_timer );
+                s2.fNet->makeReqFailAll(s3.myEndpoint);
+                s2.fNet->makeReqFailAll(s4.myEndpoint);
+            }
+            s2.fNet->execReqResp(ff->myEndpoint);
+        }
+    }
+    CHK_EQ( own, s2.raftServer->get_target_committed_log_idx() );
+
+    // S2 applies J, R and P as the leader: R is not the newest membership
+    // change, so S4 is removed at once.
+    s2.raftServer->resume_state_machine_execution();
+    CHK_Z( wait_for_sm_exec({&s2}, COMMIT_TIMEOUT_SEC) );
+    CHK_NULL( s2.fNet->getSrvToLeave(s2.raftServer.get()).get() );
+    CHK_NULL( s2.fNet->getPeer(s2.raftServer.get(), 4).get() );
+
+    print_stats(pkgs);
+
+    fail_pending_requests(all);
+    for (RaftPkg* pp: all) pp->raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
 static int wait_for_join(RaftPkg& s1,
                          RaftPkg& s2,
                          const std::vector<RaftPkg*>& pkgs)
@@ -3836,6 +3970,9 @@ int main(int argc, char** argv) {
     ts.doTest( "new leader takes over newest removal test",
                new_leader_takes_over_newest_removal_test,
                TestRange<int>({0, 1, 2}) );
+
+    ts.doTest( "new leader drops removal before promotion test",
+               new_leader_drops_removal_before_promotion_test );
 
     ts.doTest( "leaving server wait cap test",
                leaving_server_wait_cap_test );
