@@ -2967,15 +2967,24 @@ int deny_snapshot_from_invalid_leader_test(bool rejoin) {
     CHK_EQ( snp_idx + 1, s3.getTestMgr()->get_inmem_log_store()->start_index() );
 
     if (rejoin) {
-        // S3 removes S2 alone. S2 denies the appends of the new config, so S3
-        // force removes it after `leave_limit_` heartbeats.
+        // S3 removes S2 alone. S2 denies the leave request and the appends of
+        // the new config, so S3 force removes it after `leave_limit_`
+        // heartbeats.
         CHK_TRUE( s3.raftServer->remove_srv(2)->get_accepted() );
         for (size_t ii = 0; ii < 10 && s3.fNet->getNumPendingReqs(s2_addr); ++ii) {
             s3.fNet->execReqResp( s2_addr );
         }
         s3.fNet->makeReqFailAll( s1_addr );
         CHK_Z( wait_for_sm_exec({&s3}, COMMIT_TIMEOUT_SEC) );
+        for (size_t ii = 0; ii < 20 && s3.raftServer->get_srv_config(2); ++ii) {
+            s3.fTimer->invoke( timer_task_type::heartbeat_timer );
+            s3.fNet->makeReqFailAll( s1_addr );
+            s3.fNet->execReqResp( s2_addr );
+            CHK_Z( wait_for_sm_exec({&s3}, COMMIT_TIMEOUT_SEC) );
+        }
         CHK_NULL( s3.raftServer->get_srv_config(2).get() );
+        TestSuite::sleep_ms( raft_server::get_raft_limits().leave_limit_ *
+                             custom_params.heart_beat_interval_ + 100 );
         for (size_t ii = 0; ii < 10 && s3.raftServer->get_peer_info(2).id_ == 2; ++ii) {
             s3.fTimer->invoke( timer_task_type::heartbeat_timer );
             s3.fNet->makeReqFailAll( s1_addr );

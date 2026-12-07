@@ -1280,7 +1280,8 @@ protected:
 
     bool reset_sm_commit_notifier_target_idx(uint64_t expected);
 
-    // nullptr if the leader is not in the committed config or the client cannot be created.
+    // nullptr after `shutdown`, if the leader is not in the committed config,
+    // or if the client cannot be created.
     ptr<rpc_client> create_leader_client(int32 leader_id);
 
     ptr< cmd_result< ptr<buffer> > >
@@ -1297,6 +1298,10 @@ protected:
                                ptr<resp_msg>& resp,
                                ptr<rpc_exception>& err);
     void cleanup_auto_fwd_pkgs();
+
+    // Sets `code` as the result of every queued request and returns their number.
+    // Hold no lock: a result handler may forward again.
+    size_t fail_auto_fwd_reqs(cmd_result_code code);
 
     void set_config(const ptr<cluster_config>& new_config);
     ptr<snapshot> get_last_snapshot() const;
@@ -1906,13 +1911,21 @@ protected:
     /**
      * Term whose leader is proven invalid, because it tried to roll back
      * committed logs. `is_from_rejected_leader` denies its `AppendEntries`,
-     * `InstallSnapshot` and join requests, except snapshots to a server that
-     * was already catching up for a join when the marker was set. Set only by
-     * a refused append, so never while a snapshot is received. Kept only in
-     * memory, so it is lost at a restart.
+     * `InstallSnapshot`, join and leave requests, except snapshots to a server
+     * that was already catching up for a join when the marker was set. A
+     * step-down that a leave of this term started is cancelled, unless a
+     * committed config has removed this server. Set only by a refused append,
+     * so never while a snapshot is received. Kept only in memory, so it is
+     * lost at a restart.
      * 0 if there is none. Accessed only under `lock_`.
      */
     ulong rejected_leader_term_;
+
+    /**
+     * Term of the leave request that started the `steps_to_down_` countdown,
+     * 0 if none. Accessed only under `lock_`.
+     */
+    ulong accepted_leave_term_;
 
     /**
      * Timer that will be reset on receiving
