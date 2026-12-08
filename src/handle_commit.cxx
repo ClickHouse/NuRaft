@@ -991,6 +991,32 @@ void raft_server::on_log_compacted(ulong log_idx,
     // Place holder. Just move forward.
 }
 
+static bool same_members(const cluster_config& a, const cluster_config& b) {
+    if (a.get_servers().size() != b.get_servers().size()) return false;
+    for (const ptr<srv_config>& s: a.get_servers()) {
+        ptr<srv_config> o = b.get_server(s->get_id());
+        if ( !o || o->is_learner() != s->is_learner() ||
+             o->is_new_joiner() != s->is_new_joiner() ) return false;
+    }
+    return true;
+}
+
+// Whether `conf` is the newest membership change before the config entry
+// at `leader_idx` (appended by `become_leader`): no config entry between
+// them changes its members or their learner or new-joiner flags.
+static bool is_newest_member_change(log_store& ls, ulong leader_idx,
+                                    const cluster_config& conf) {
+    if (conf.get_log_idx() >= leader_idx) return false;
+    ulong start = std::max(conf.get_log_idx() + 1, ls.start_index());
+    for (ulong ii = start; ii < leader_idx; ++ii) {
+        if (!ls.is_conf(ii)) continue;
+        ptr<cluster_config> cc =
+            cluster_config::deserialize(ls.entry_at(ii)->get_buf());
+        if (!same_members(*cc, conf)) return false;
+    }
+    return true;
+}
+
 void raft_server::reconfigure(const ptr<cluster_config>& new_config) {
     ptr<cluster_config> cur_config = get_config();
     p_in( "new config log idx %" PRIu64 ", prev log idx %" PRIu64 ", "
@@ -1145,6 +1171,23 @@ void raft_server::reconfigure(const ptr<cluster_config>& new_config) {
             // commit index, S3 will be just force removed.
             const ptr<peer>& pp = pit->second;
 
+            if ( role_ == srv_role::leader && !srv_to_leave_ &&
+                 is_newest_member_change( *log_store_,
+                                          index_at_becoming_leader_,
+                                          *new_config ) ) {
+                // The newest membership change before this leadership removed
+                // the server: take it over, so that the server gets this commit.
+                pp->set_leave_flag();
+                pp->reset_hb_cnt_since_leave();
+                pp->reset_hb_cnt_since_removal();
+                pp->reset_resp_timer();
+                srv_to_leave_ = pp;
+                srv_to_leave_target_idx_ = new_config->get_log_idx();
+                p_in("server %d is removed by config %" PRIu64 " of an earlier "
+                     "leader, set srv_to_leave_",
+                     srv_removed, srv_to_leave_target_idx_);
+            }
+
             if (role_ == srv_role::leader && srv_to_leave_ &&
                 srv_to_leave_->get_id() == srv_removed) {
                 // If leader, keep the to-be-removed server in peer list
@@ -1156,9 +1199,10 @@ void raft_server::reconfigure(const ptr<cluster_config>& new_config) {
                     clear_snapshot_sync_ctx(*srv_to_leave_);
                 }
             } else {
-                // Not the leader, or `srv_to_leave_` is NULL or another
-                // server, so nothing waits for the catch-up or the leave
-                // timeout of this server. Remove it now.
+                // Not the leader, `srv_to_leave_` is another server, or a later
+                // membership change precedes this leadership: it was admitted
+                // only after this removal ended. Nothing waits for the catch-up
+                // or the leave timeout of this server. Remove it now.
                 if (!srv_to_leave_) {
                     p_in("srv_to_leave_ is currently empty "
                          "on config for removing %d",

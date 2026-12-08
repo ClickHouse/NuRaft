@@ -449,6 +449,13 @@ public:
         return get_srv_to_join(srv);
     }
 
+    void agePeerResponse(raft_server* srv, int peer_id, int64_t ms) {
+        ptr<peer> pp = getPeer(srv, peer_id);
+        if (pp) {
+            age_peer_response(pp, ms);
+        }
+    }
+
     void ageServerToJoinProgress(raft_server* srv, int64_t ms) {
         age_join_progress(srv, ms);
     }

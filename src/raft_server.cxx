@@ -1823,6 +1823,7 @@ void raft_server::become_follower() {
             // A leave request belongs to the leadership that sent it.
             it->second->reset_leave_flag();
             it->second->reset_hb_cnt_since_leave();
+            it->second->reset_hb_cnt_since_removal();
             ptr<req_msg> rsv_msg = it->second->get_rsv_msg();
             if ( rsv_msg &&
                  rsv_msg->get_type() == msg_type::leave_cluster_request ) {

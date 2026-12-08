@@ -1622,6 +1622,12 @@ void raft_server::handle_append_entries_resp(resp_msg& resp) {
         // any follow-up send.
         p->consume_deferred_free(resp.get_rpc_client_id());
 
+        if (p == srv_to_leave_ && new_matched_idx > prev_matched_idx) {
+            // A leaving server that still catches up is not force-removed,
+            // until `response_limit_` heartbeats since its removal commit.
+            p->reset_hb_cnt_since_leave();
+        }
+
         bool sm_committed_idx_updated = false;
         if (resp.get_ctx() &&
             ctx_->get_params()->track_peers_sm_commit_idx_) {
