@@ -1197,10 +1197,8 @@ void raft_server::send_reconnect_request() {
         }
 
     } else {
-        // LCOV_EXCL_START
-        p_ft("cannot find leader!");
-        ctx_->state_mgr_->system_exit(N22_unrecoverable_isolation);
-        // LCOV_EXCL_STOP
+        p_wn("cannot send reconnect request: cannot find peer for "
+             "leader id %d", leader_.load());
     }
 }
 
