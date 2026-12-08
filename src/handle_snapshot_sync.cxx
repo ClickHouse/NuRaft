@@ -635,14 +635,6 @@ void raft_server::handle_install_snapshot_resp_new_member(resp_msg& resp) {
     }
 
     srv_to_join_->reset_cnt_backward_log_probe();
-    if (!resp.get_accepted()) {
-        ulong next_idx = cap_peer_next_idx(resp.get_next_idx());
-        p_wn("peer doesn't accept the snapshot installation request, "
-             "reported next log idx %" PRIu64 ", capped to %" PRIu64 ", "
-             "but we can move forward",
-             resp.get_next_idx(), next_idx);
-        srv_to_join_->set_next_log_idx(next_idx);
-    }
     srv_to_join_->reset_resp_timer();
 
     // A terminal context may identify the installed snapshot. Unlike an
@@ -711,6 +703,19 @@ void raft_server::handle_install_snapshot_resp_new_member(resp_msg& resp) {
     }
 
     if (!resp.get_accepted()) {
+        // A decline reports the joiner's log end, which can count uncommitted entries.
+        // Only the marker of a snapshot its commit index covers is progress.
+        ulong snp_idx = sync_ctx->get_snapshot()->get_last_log_idx();
+        if ( resp.get_ctx() && !has_acked_snp_idx &&
+             advance_joiner_to_acked_idx(snp_idx) ) {
+            p_in("joining peer %d has committed snapshot idx %" PRIu64 ", "
+                 "reported next log idx %" PRIu64,
+                 srv_to_join_->get_id(), snp_idx, resp.get_next_idx());
+        } else {
+            p_wn("joining peer %d declined snapshot idx %" PRIu64 ", "
+                 "reported next log idx %" PRIu64 ", not progress",
+                 srv_to_join_->get_id(), snp_idx, resp.get_next_idx());
+        }
         clear_snapshot_sync_ctx(*srv_to_join_);
         sync_log_to_new_srv(srv_to_join_->get_next_log_idx());
         return;
