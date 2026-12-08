@@ -958,14 +958,15 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
                 p_wn("callback function returned response, send it back");
             }
             return req_resp.resp;
-
-        } else {
-            update_target_priority();
-            // Modified by JungSang Ahn, Mar 28 2018:
-            //   As we have `serving_req_` flag, restarting election timer
-            //   should be move to the end of this function.
-            // restart_election_timer();
         }
+
+        update_target_priority();
+        // A request from the leader means it is alive: deny pre-votes.
+        hb_alive_ = true;
+        // Modified by JungSang Ahn, Mar 28 2018:
+        //   As we have `serving_req_` flag, restarting election timer
+        //   should be move to the end of this function.
+        // restart_election_timer();
     }
 
     // After a snapshot the req.get_last_log_idx() may less than
@@ -1193,9 +1194,11 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
                 // already not-accepted, with next_idx_ at our own log tail.
                 // Later requests of this term are denied by
                 // `is_from_rejected_leader`. This term has no valid leader,
-                // so do not deny pre-votes for it.
+                // so do not deny pre-votes for it, and do not stay out of
+                // elections because of its out-of-log-range warning.
                 rejected_leader_term_ = req.get_term();
                 hb_alive_ = false;
+                out_of_log_range_ = false;
 
                 // The leave request of this term came from the same invalid
                 // leader. A committed removal of this server still stands.

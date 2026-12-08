@@ -2022,6 +2022,144 @@ int deny_leave_from_invalid_leader_test(bool leave_first) {
     return 0;
 }
 
+int deny_warning_from_invalid_leader_test(bool warning_first) {
+    // The out-of-log-range warning of a leader that tried to roll back
+    // committed logs must not end a candidacy, mark the leader alive, or
+    // keep the server out of elections, whether it arrives before or after
+    // the append that the server refuses.
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    size_t num_rejections = 0;
+    auto callback = [&](cb_func::Type type, cb_func::Param* param) {
+        if ( type == cb_func::Type::RejectedCommittedLogRollback &&
+             param->myId == 2 ) {
+            num_rejections++;
+        }
+        return cb_default(type, param);
+    };
+
+    raft_params custom_params;
+    custom_params.election_timeout_lower_bound_ = 0;
+    custom_params.election_timeout_upper_bound_ = 1000;
+    custom_params.heart_beat_interval_ = 500;
+    CHK_Z( launch_servers( pkgs, &custom_params, false, callback ) );
+    CHK_Z( make_group( pkgs ) );
+
+    for (RaftPkg* pp: pkgs) {
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        pp->raftServer->update_params(param);
+    }
+
+    // S1 commits logs with S2 only.
+    uint64_t s3_last_idx = s3.raftServer->get_last_log_idx();
+    for (size_t ii = 0; ii < 5; ++ii) {
+        std::string test_msg = "test" + std::to_string(ii);
+        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
+        msg->put(test_msg);
+        CHK_TRUE( s1.raftServer->append_entries( {msg} )->get_accepted() );
+    }
+    uint64_t s1_last_idx = s1.raftServer->get_last_log_idx();
+    for (size_t ii = 0;
+         ii < 10 && s2.raftServer->get_committed_log_idx() < s1_last_idx;
+         ++ii) {
+        s1.fNet->execReqResp( s2_addr );
+        CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    }
+    s1.fNet->makeReqFailAll( s3_addr );
+    CHK_EQ( s3_last_idx + 5, s2.raftServer->get_committed_log_idx() );
+
+    // S1 goes away, and S3 wins a new term alone, as in a force recovery.
+    s1.fNet->goesOffline();
+    {
+        raft_params param = s3.raftServer->get_current_params();
+        param.custom_commit_quorum_size_ = 1;
+        param.custom_election_quorum_size_ = 1;
+        s3.raftServer->update_params(param);
+    }
+    s3.fTimer->invoke( timer_task_type::election_timer );
+    CHK_TRUE( s3.raftServer->is_leader() );
+    const uint64_t rejected_term = s3.raftServer->get_term();
+    out_of_log_msg ool_msg;
+    ool_msg.start_idx_of_leader_ = s3.raftServer->get_last_log_idx();
+
+    if (warning_first) {
+        // The warning of S3 arrives first, ahead of its append in flight:
+        // S2 is out of its log range.
+        custom_notification_msg msg(custom_notification_msg::out_of_log_range_warning);
+        msg.ctx_ = ool_msg.serialize();
+        ptr<req_msg> req = cs_new<req_msg>( rejected_term,
+                                            msg_type::custom_notification_request,
+                                            3,
+                                            2,
+                                            0,
+                                            s3.raftServer->get_last_log_idx(),
+                                            s3.raftServer->get_committed_log_idx() );
+        req->log_entries().push_back(
+            cs_new<log_entry>(0, msg.serialize(), log_val_type::custom) );
+        CHK_TRUE( s2.fNet->gotMsg( req )->get_accepted() );
+        CHK_TRUE( s2.fNet->isServerOutOfLogRange(s2.raftServer.get()) );
+    }
+
+    // S2 refuses the first append of S3, which would roll back its
+    // committed logs.
+    s3.fTimer->invoke( timer_task_type::heartbeat_timer );
+    s3.fNet->makeReqFailAll( s1_addr );
+    s3.fNet->execReqResp( s2_addr );
+    s3.fNet->makeReqFailAll( s2_addr );
+    CHK_EQ( 1, num_rejections );
+    CHK_EQ( rejected_term, s2.raftServer->get_term() );
+    CHK_FALSE( s2.fNet->isServerOutOfLogRange(s2.raftServer.get()) );
+
+    // S2 times out and pre-votes.
+    s2.fTimer->invoke( timer_task_type::election_timer );
+    CHK_GT( s2.fNet->getNumPendingReqs(s1_addr) +
+            s2.fNet->getNumPendingReqs(s3_addr), 0 );
+    s2.fNet->makeReqFailAll( s1_addr );
+    s2.fNet->makeReqFailAll( s3_addr );
+    CHK_TRUE( s2.fNet->getServerRole(s2.raftServer.get()) == srv_role::candidate );
+
+    if (!warning_first) {
+        // The warning of S3 changes nothing.
+        CHK_Z( send_custom_notification( s3, s2,
+                                         custom_notification_msg::out_of_log_range_warning,
+                                         rejected_term, ool_msg.serialize() ) );
+        CHK_FALSE( s2.fNet->isServerOutOfLogRange(s2.raftServer.get()) );
+        CHK_TRUE( s2.fNet->getServerRole(s2.raftServer.get()) == srv_role::candidate );
+        CHK_EQ( rejected_term, s2.raftServer->get_term() );
+    }
+
+    // S2 still grants pre-votes.
+    ptr<req_msg> prevote = cs_new<req_msg>( rejected_term,
+                                            msg_type::pre_vote_request,
+                                            1,
+                                            2,
+                                            0,
+                                            s1_last_idx,
+                                            s1_last_idx );
+    CHK_TRUE( s2.fNet->gotMsg( prevote )->get_accepted() );
+
+    print_stats(pkgs);
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
 int invalid_leave_keeps_committed_removal_test() {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -3148,6 +3286,10 @@ int main(int argc, char** argv) {
 
     ts.doTest( "deny leave from invalid leader test",
                deny_leave_from_invalid_leader_test,
+               TestRange<bool>({false, true}) );
+
+    ts.doTest( "deny warning from invalid leader test",
+               deny_warning_from_invalid_leader_test,
                TestRange<bool>({false, true}) );
 
     ts.doTest( "invalid leave keeps committed removal test",

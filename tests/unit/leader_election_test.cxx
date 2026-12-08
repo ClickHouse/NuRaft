@@ -1548,6 +1548,55 @@ static int open_vote_with_grants_in_flight(RaftPkg& s1, RaftPkg& s2,
     return 0;
 }
 
+// The voter heard its leader, so it denies a fresh pre-vote of the
+// candidate, which heard none.
+static int deny_fresh_prevote(RaftPkg& voter, RaftPkg& candidate,
+                              const std::vector<RaftPkg*>& pkgs) {
+    const std::string& voter_addr = voter.myEndpoint;
+    candidate.fTimer->invoke( timer_task_type::election_timer );
+    CHK_NONNULL( candidate.fNet->getFirstPendingReq(voter_addr).get() );
+    CHK_TRUE( candidate.fNet->getFirstPendingReq(voter_addr)->get_type() ==
+              msg_type::pre_vote_request );
+    CHK_TRUE( candidate.fNet->delieverReqTo(voter_addr) );
+    CHK_NONNULL( candidate.fNet->getFirstPendingResp(voter_addr).get() );
+    CHK_FALSE( candidate.fNet->getFirstPendingResp(voter_addr)->get_accepted() );
+    CHK_TRUE( candidate.fNet->handleRespFrom(voter_addr) );
+    for (RaftPkg* dst: pkgs) {
+        if (dst != &candidate) candidate.fNet->makeReqFailAll(dst->myEndpoint);
+    }
+    return 0;
+}
+
+// S2, still a follower, falls behind the log start of S1, which also loses
+// its snapshot: S1 queues the out-of-log-range warning for S2, and delivers
+// it if asked.
+static int warn_out_of_log_range(RaftPkg& s1, RaftPkg& s2, RaftPkg& s3,
+                                 bool deliver) {
+    const std::string& s2_addr = s2.myEndpoint;
+    CHK_Z( fall_behind_log_start(s1, s2, s3) );
+    s1.fNet->clearLastSnapshot(s1.raftServer.get());
+    // The snapshot request queued before is lost.
+    s1.fNet->makeReqFailAll(s2_addr);
+
+    ptr<req_msg> req;
+    for (size_t ii = 0; ii < 20; ++ii) {
+        s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+        req = s1.fNet->getFirstPendingReq(s2_addr);
+        CHK_NONNULL( req.get() );
+        if (req->get_type() == msg_type::custom_notification_request) break;
+        CHK_TRUE( req->get_type() == msg_type::append_entries_request );
+        CHK_TRUE( s1.fNet->execReqResp(s2_addr) );
+    }
+    CHK_TRUE( req->get_type() == msg_type::custom_notification_request );
+    CHK_FALSE( s2.fNet->isServerOutOfLogRange(s2.raftServer.get()) );
+
+    if (deliver) {
+        CHK_TRUE( s1.fNet->execReqResp(s2_addr) );
+        CHK_TRUE( s2.fNet->isServerOutOfLogRange(s2.raftServer.get()) );
+    }
+    return 0;
+}
+
 int pending_prevote_grant_after_leader_request_test(bool via_snapshot) {
     // A grant to a pre-vote that ended when the server got a request of the
     // leader must not count in its next pre-vote of the same term.
@@ -1588,6 +1637,9 @@ int pending_prevote_grant_after_leader_request_test(bool via_snapshot) {
 
     CHK_Z( receive_leader_request(s1, s2, via_snapshot) );
     CHK_EQ( term, s2.raftServer->get_term() );
+
+    // S2 heard S1, and denies a fresh pre-vote of S3.
+    CHK_Z( deny_fresh_prevote(s2, s3, pkgs) );
 
     // S2 times out before the next request of S1.
     // Its new pre-vote reaches every peer.
@@ -1763,6 +1815,232 @@ int late_prevote_grants_after_leader_request_test() {
     print_stats(pkgs);
 
     for (RaftPkg* pp: pkgs) pp->raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+int prevote_grant_after_out_of_log_range_warning_test() {
+    // The out-of-log-range warning of the leader ends a pre-vote of its term,
+    // like an append: a grant still in flight must not start a vote.
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    for (RaftPkg* pp: pkgs) {
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        param.snapshot_distance_ = 5;
+        pp->raftServer->update_params(param);
+    }
+
+    const uint64_t term = s2.raftServer->get_term();
+    CHK_Z( warn_out_of_log_range(s1, s2, s3, false) );
+
+    stop_hearing_leader(s3, pkgs);
+
+    // S2 pre-votes: S1 denies, the grant of S3 stays in flight.
+    s2.fTimer->invoke( timer_task_type::election_timer );
+    CHK_TRUE( s2.fNet->execReqResp(s1_addr) );
+    CHK_TRUE( s2.fNet->delieverReqTo(s3_addr) );
+    CHK_EQ( 1, s2.fNet->getNumPendingResps(s3_addr) );
+    CHK_TRUE( s2.fNet->getFirstPendingResp(s3_addr)->get_accepted() );
+    CHK_EQ( term, s2.raftServer->get_term() );
+
+    // The warning of S1 arrives.
+    CHK_TRUE( s1.fNet->execReqResp(s2_addr) );
+    CHK_TRUE( s2.fNet->isServerOutOfLogRange(s2.raftServer.get()) );
+    CHK_EQ( term, s2.raftServer->get_term() );
+
+    // The grant arrives and does not start a vote.
+    CHK_TRUE( s2.fNet->handleStaleRespFrom(s3_addr) ||
+              s2.fNet->handleRespFrom(s3_addr) );
+    CHK_EQ( term, s2.raftServer->get_term() );
+    CHK_Z( s2.fNet->getNumPendingReqs(s1_addr) );
+    CHK_Z( s2.fNet->getNumPendingReqs(s3_addr) );
+    CHK_TRUE( s1.raftServer->is_leader() );
+
+    // The warning ended the candidacy of S2.
+    CHK_TRUE( s2.fNet->getServerRole(s2.raftServer.get()) == srv_role::follower );
+
+    // S2 heard S1, and denies a fresh pre-vote of S3.
+    CHK_Z( deny_fresh_prevote(s2, s3, pkgs) );
+    s2.fNet->makeReqFailAll(s3_addr);
+
+    print_stats(pkgs);
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+int prevote_grant_after_config_commit_test(bool out_of_log_range) {
+    // A config commit is not a message of the leader: a server that lost its
+    // leader still grants pre-votes after it applies one.
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    for (RaftPkg* pp: pkgs) {
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        if (out_of_log_range) param.snapshot_distance_ = 5;
+        pp->raftServer->update_params(param);
+    }
+
+    const uint64_t term = s2.raftServer->get_term();
+
+    // The state machine of S2 lags behind the commit of a config entry.
+    s2.raftServer->pause_state_machine_execution();
+    ptr<srv_config> conf = srv_config::deserialize
+                           ( *s1.raftServer->get_srv_config(s3.myId)->serialize() );
+    CHK_TRUE( s1.raftServer->update_srv_config(*conf) );
+    s1.fNet->execReqResp();
+    s1.fNet->execReqResp();
+    CHK_Z( wait_for_sm_exec({&s1, &s3}, COMMIT_TIMEOUT_SEC) );
+    CHK_GT( s2.raftServer->get_target_committed_log_idx(),
+            s2.raftServer->get_committed_log_idx() );
+
+    if (out_of_log_range) CHK_Z( warn_out_of_log_range(s1, s2, s3, true) );
+
+    // The leader fails, and S2 times out.
+    s1.fNet->goesOffline();
+    s2.fTimer->invoke( timer_task_type::election_timer );
+    if (out_of_log_range) {
+        // Out of log range, S2 starts no pre-vote.
+        CHK_Z( s2.fNet->getNumPendingReqs(s1_addr) );
+        CHK_Z( s2.fNet->getNumPendingReqs(s3_addr) );
+    } else {
+        // S3 has not timed out since it heard S1, and it applied the config
+        // while it heard S1, so it denies the pre-vote of S2.
+        CHK_NONNULL( s2.fNet->getFirstPendingReq(s3_addr).get() );
+        CHK_TRUE( s2.fNet->getFirstPendingReq(s3_addr)->get_type() ==
+                  msg_type::pre_vote_request );
+        CHK_TRUE( s2.fNet->execReqResp(s3_addr) );
+        s2.fNet->makeReqFailAll(s1_addr);
+    }
+    CHK_EQ( term, s2.raftServer->get_term() );
+
+    // S2 applies the config while it knows no live leader.
+    s2.raftServer->resume_state_machine_execution();
+    CHK_Z( wait_for_sm_exec({&s2}, COMMIT_TIMEOUT_SEC) );
+
+    // S3 times out, and S2 grants its pre-vote.
+    s3.fTimer->invoke( timer_task_type::election_timer );
+    CHK_TRUE( s3.fNet->delieverReqTo(s2_addr) );
+    CHK_TRUE( s3.fNet->getFirstPendingResp(s2_addr)->get_accepted() );
+    CHK_TRUE( s3.fNet->handleRespFrom(s2_addr) );
+    CHK_EQ( term + 1, s3.raftServer->get_term() );
+
+    // S3 wins the vote without waiting for another timeout.
+    CHK_TRUE( s3.fNet->execReqResp(s2_addr) );
+    CHK_TRUE( s3.raftServer->is_leader() );
+    s3.fNet->makeReqFailAll(s1_addr);
+
+    print_stats(pkgs);
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+int join_request_ends_prevote_test() {
+    // A join request of the leader ends the pre-vote of the server it joins,
+    // and that server hears the leader alive.
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    for (RaftPkg* pp: pkgs) {
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        pp->raftServer->update_params(param);
+    }
+
+    const uint64_t term = s2.raftServer->get_term();
+
+    stop_hearing_leader(s3, pkgs);
+
+    // S2 pre-votes: S1 denies, the grant of S3 stays in flight.
+    s2.fTimer->invoke( timer_task_type::election_timer );
+    CHK_TRUE( s2.fNet->execReqResp(s1_addr) );
+    CHK_TRUE( s2.fNet->delieverReqTo(s3_addr) );
+    CHK_EQ( 1, s2.fNet->getNumPendingResps(s3_addr) );
+    CHK_TRUE( s2.fNet->getFirstPendingResp(s3_addr)->get_accepted() );
+    CHK_EQ( term, s2.raftServer->get_term() );
+    CHK_FALSE( s2.raftServer->is_leader_alive() );
+
+    // S1 sends S2 a join request of the same term.
+    ptr<req_msg> join_req = cs_new<req_msg>
+                            ( term, msg_type::join_cluster_request,
+                              s1.myId, s2.myId, 0,
+                              s1.raftServer->get_last_log_idx(),
+                              s1.raftServer->get_target_committed_log_idx() );
+    join_req->log_entries().push_back
+        ( cs_new<log_entry>( term, s1.raftServer->get_config()->serialize(),
+                             log_val_type::conf ) );
+    rpc_handler ignore_join_response =
+        [](ptr<resp_msg>&, ptr<rpc_exception>&) { return 0; };
+    CHK_Z( s1.fNet->getNumPendingReqs(s2_addr) );
+    s1.fNet->findClient(s2_addr)->send(join_req, ignore_join_response);
+    CHK_TRUE( s1.fNet->delieverReqTo(s2_addr) );
+    CHK_TRUE( s2.raftServer->is_leader_alive() );
+
+    // The grant arrives and does not start a vote.
+    CHK_TRUE( s2.fNet->handleStaleRespFrom(s3_addr) ||
+              s2.fNet->handleRespFrom(s3_addr) );
+    CHK_EQ( term, s2.raftServer->get_term() );
+    CHK_Z( s2.fNet->getNumPendingReqs(s1_addr) );
+    CHK_Z( s2.fNet->getNumPendingReqs(s3_addr) );
+    CHK_TRUE( s1.raftServer->is_leader() );
+
+    print_stats(pkgs);
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
 
     f_base->destroy();
 
@@ -2529,6 +2807,16 @@ int main(int argc, char** argv) {
 
     ts.doTest( "late pre-vote grants after a leader request test",
                late_prevote_grants_after_leader_request_test );
+
+    ts.doTest( "pre-vote grant after an out-of-log-range warning test",
+               prevote_grant_after_out_of_log_range_warning_test );
+
+    ts.doTest( "pre-vote grant after a config commit test",
+               prevote_grant_after_config_commit_test,
+               TestRange<bool>({false, true}) );
+
+    ts.doTest( "join request ends the pre-vote test",
+               join_request_ends_prevote_test );
 
     ts.doTest( "new leader ignores earlier term match test",
                new_leader_ignores_earlier_term_match_test );

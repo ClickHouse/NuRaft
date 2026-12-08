@@ -167,6 +167,7 @@ void raft_server::handle_hb_timeout(int32 srv_id) {
     p_ts("heartbeat timeout for %d", p->get_id());
     if (role_ == srv_role::leader) {
         update_target_priority();
+        hb_alive_ = true;
         request_append_entries(p);
         {
             std::lock_guard<std::mutex> guard(p->get_lock());

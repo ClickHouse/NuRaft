@@ -1231,6 +1231,9 @@ void raft_server::reconfigure(const ptr<cluster_config>& new_config) {
         become_follower();
     }
     update_target_priority();
+    // A config change is not a message from the leader: only the leader
+    // itself is marked alive.
+    if (is_leader()) hb_alive_ = true;
 }
 
 void raft_server::remove_peer_from_peers(const ptr<peer>& pp) {
