@@ -2219,6 +2219,17 @@ int committed_voter_changes_before_election_test(size_t mode) {
         CHK_FALSE( s1.raftServer->is_leader() );
         CHK_EQ( 1, s1.fNet->getNumPendingReqs(s2_addr) );
         CHK_TRUE( s1.fNet->execReqResp(s2_addr) );
+        CHK_EQ( -1, s2.raftServer->get_leader() );
+
+        // S2 starts no vote but has lost its leader: S3 needs only the
+        // pre-vote grants of S1 and S2 to start a vote.
+        s3.fTimer->invoke( timer_task_type::election_timer );
+        CHK_TRUE( s3.fNet->execReqResp(s1_addr) );
+        CHK_TRUE( s3.fNet->execReqResp(s2_addr) );
+        CHK_EQ( term + 1, s3.raftServer->get_term() );
+        for (RaftPkg* dst: pkgs) {
+            if (dst != &s3) s3.fNet->makeReqFailAll(dst->myEndpoint);
+        }
     }
     s2.fTimer->invoke( timer_task_type::election_timer );
 

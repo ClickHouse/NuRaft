@@ -236,6 +236,9 @@ void raft_server::initiate_vote(bool force_vote) {
     if (voter_change_idx) {
         p_wn("config %" PRIu64 " is committed but not applied and changes "
              "the voters, will not initiate vote", voter_change_idx);
+        // It has no leader now: it must not deny pre-votes.
+        hb_alive_ = false;
+        leader_ = -1;
         return;
     }
 
