@@ -1864,7 +1864,7 @@ void raft_server::become_follower() {
         pre_vote_.no_response_failure_count_ = 0;
 
         if ( params->auto_adjust_quorum_for_small_cluster_ &&
-             peers_.size() == 1 &&
+             get_num_voting_members() == 2 &&
              params->custom_commit_quorum_size_ == 1 ) {
             p_wn("became 2-node cluster's follower, "
                  "restore quorum with default value");
