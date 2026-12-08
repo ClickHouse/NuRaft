@@ -97,11 +97,6 @@ public:
         /**
          * Became a follower.
          * ctx: pointer to term number.
-         *
-         * Can be invoked by the thread that commits (the commit thread or a
-         * global worker) while it holds `commit_lock_`, when a candidate
-         * applies a config that takes away a voter: `create_snapshot()` with
-         * `serialize_commit_` or `shutdown()` hangs there.
          */
         BecomeFollower = 11,
 

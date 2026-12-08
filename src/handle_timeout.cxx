@@ -304,6 +304,17 @@ void raft_server::handle_election_timeout() {
         return;
     }
 
+    ulong voter_change_idx = get_unapplied_voter_change_idx();
+    if (voter_change_idx) {
+        // Also lost its leader: it must not deny pre-votes.
+        hb_alive_ = false;
+        p_wn("election timeout while config %" PRIu64 " is committed but not "
+             "applied and changes the voters, grant pre-votes but do not "
+             "start an election.", voter_change_idx);
+        restart_election_timer();
+        return;
+    }
+
     if (role_ == srv_role::leader) {
         p_er( "A leader should never encounter election timeout, "
               "illegal application state, ignore it.");

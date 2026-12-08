@@ -1206,6 +1206,11 @@ protected:
     void rollback_log_entry(ulong idx, const ptr<log_entry>& entry);
 
     bool check_cond_for_zp_election();
+
+    // Index of a committed config entry that is not applied yet and whose
+    // voters differ from the ones an election counts now, 0 if none.
+    ulong get_unapplied_voter_change_idx();
+
     void request_prevote();
     void initiate_vote(bool force_vote = false);
     void request_vote(bool force_vote);
