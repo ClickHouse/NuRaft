@@ -593,8 +593,8 @@ public:
     bool use_bg_thread_for_urgent_commit_;
 
     /**
-     * If true, a server who is currently receiving snapshot will not be
-     * counted in quorum. It is useful when there are only two servers
+     * If true, a voting member who is currently receiving a snapshot will
+     * not be counted in quorum. It is useful when there are only two servers
      * in the cluster. Once the follower is receiving snapshot, the
      * leader cannot make any progress.
      */
@@ -734,6 +734,9 @@ public:
      * (Experimental)
      * If `true`, the leader will track the commit index of each peers' state machine.
      * It can be used along with `use_full_consensus_among_healthy_members_`
+     *
+     * Only voting members are waited for: a learner, a new joiner or a server
+     * being removed does not hold back a result.
      */
     bool track_peers_sm_commit_idx_;
 

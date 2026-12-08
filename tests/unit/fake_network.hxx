@@ -166,6 +166,11 @@ public:
         return get_num_voting_members(srv);
     }
 
+    size_t getNumStalePeers(raft_server* srv)
+    {
+        return get_num_stale_peers(srv);
+    }
+
     int32 getStepsToDown(raft_server* srv)
     {
         return get_steps_to_down(srv);

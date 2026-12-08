@@ -635,6 +635,7 @@ uint64_t raft_server::find_sm_commit_idx_to_notify() {
     commit_idx_list.push_back(sm_commit_index_);
 
     for (auto& pp: peers_) {
+        if (!is_regular_member(pp.second)) continue;
         uint64_t last_resp_time_ms = pp.second->get_resp_timer_us() / 1000;
         if (is_excluded_from_quorum(*pp.second, last_resp_time_ms,
                                     expiry, required_log_idx)) {

@@ -661,11 +661,12 @@ int32 raft_server::get_quorum_for_commit() {
     int32 num_voting_members = get_num_voting_members();
 
     if (params->exclude_snp_receiver_from_quorum_){
-        // If the option is on, exclude any peer who is
-        // receiving snapshot.
+        // If the option is on, exclude any voting member who is
+        // receiving a snapshot.
         for (auto& entry: peers_) {
             ptr<peer>& p = entry.second;
             if ( num_voting_members &&
+                 is_regular_member(p) &&
                  p->get_snapshot_sync_ctx() ) {
                 num_voting_members--;
             }
@@ -790,12 +791,13 @@ void raft_server::for_each_voting_members(
 }
 
 size_t raft_server::get_num_stale_peers() {
-    // Check the number of peers lagging more than `stale_log_gap_`.
+    // Check the number of voting members lagging more than `stale_log_gap_`.
     if (leader_ != id_) return 0;
 
     size_t count = 0;
     for (auto& entry: peers_) {
         ptr<peer>& pp = entry.second;
+        if (!is_regular_member(pp)) continue;
         if ( get_last_log_idx() > pp->get_last_accepted_log_idx() +
                                   ctx_->get_params()->stale_log_gap_ ) {
             count++;
