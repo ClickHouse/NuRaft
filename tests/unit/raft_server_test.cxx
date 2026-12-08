@@ -3561,6 +3561,7 @@ int join_at_other_server_endpoint_test()
     ptr<resp_msg> refusal = s1.fNet->getFirstPendingResp(s3.myEndpoint);
     CHK_NONNULL( refusal.get() );
     CHK_FALSE( refusal->get_accepted() );
+    CHK_EQ( msg_type::join_cluster_response, refusal->get_type() );
 
     // S1 gets an acceptance from S3 instead, as a server without that check
     // sends, for a joiner that has all of S1's log. S1 drops it, appends no
@@ -3606,6 +3607,182 @@ int join_at_other_server_endpoint_test()
 
     s1.raftServer->shutdown();
     s3.raftServer->shutdown();
+    f_base->destroy();
+
+    return 0;
+}
+
+int vote_from_other_server_at_member_endpoint_test()
+{
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+
+    // S1 and S2 list server 4 at S3's endpoint. S3 runs with ID 3 in a
+    // configuration of its own and has an empty log.
+    auto member = [](int32 id, const std::string& endpoint) {
+        return cs_new<srv_config>( id, 1, endpoint,
+                                   "server " + std::to_string(id), false, 50 );
+    };
+    auto init_cb = [&](RaftPkg* pp) {
+        if (pp == &s3) return;
+        ptr<cluster_config> conf = cs_new<cluster_config>();
+        conf->get_servers().push_back(member(s1.myId, s1.myEndpoint));
+        conf->get_servers().push_back(member(s2.myId, s2.myEndpoint));
+        conf->get_servers().push_back(member(4, s3.myEndpoint));
+        pp->getTestMgr()->save_config(*conf);
+    };
+    // No election timer fires until S1's below.
+    raft_server::init_options opt(false, true, true);
+    opt.raft_callback_ = cb_default;
+    for (RaftPkg* pp: {&s3, &s2, &s1}) {
+        pp->initServer(nullptr, opt, init_cb);
+        pp->fNet->listen(pp->raftServer);
+    }
+
+    // S3 grants S1's pre-vote, and S1 does not count it.
+    s1.fTimer->invoke( timer_task_type::election_timer );
+    ulong term = s1.raftServer->get_term();
+    CHK_TRUE( s1.fNet->delieverReqTo(s3.myEndpoint) );
+    ptr<resp_msg> pre_vote = s1.fNet->getFirstPendingResp(s3.myEndpoint);
+    CHK_NONNULL( pre_vote.get() );
+    CHK_TRUE( pre_vote->get_accepted() );
+    CHK_TRUE( s1.fNet->handleRespFrom(s3.myEndpoint) );
+    CHK_EQ( term, s1.raftServer->get_term() );
+    CHK_EQ( 0, s1.fNet->getNumPendingReqs(s3.myEndpoint) );
+
+    // With S2's pre-vote, S1 starts the vote.
+    CHK_TRUE( s1.fNet->delieverReqTo(s2.myEndpoint) );
+    CHK_TRUE( s1.fNet->handleRespFrom(s2.myEndpoint) );
+    CHK_EQ( term + 1, s1.raftServer->get_term() );
+
+    // S3 grants its vote, which with S1's own would be two of three. S1
+    // does not count it.
+    CHK_TRUE( s1.fNet->delieverReqTo(s3.myEndpoint) );
+    CHK_EQ( s1.myId, s3.getTestMgr()->read_state()->get_voted_for() );
+    CHK_TRUE( s1.fNet->handleRespFrom(s3.myEndpoint) );
+    CHK_FALSE( s1.raftServer->is_leader() );
+    CHK_EQ( -1, s1.raftServer->get_leader() );
+
+    // S2's vote elects S1.
+    CHK_TRUE( s1.fNet->delieverReqTo(s2.myEndpoint) );
+    CHK_TRUE( s1.fNet->handleRespFrom(s2.myEndpoint) );
+    CHK_TRUE( s1.raftServer->is_leader() );
+    ulong s1_term = s1.raftServer->get_term();
+
+    // S3 is elected in its own configuration, in a higher term. It refuses
+    // S1's append, and S1 does not take its term.
+    s3.fTimer->invoke( timer_task_type::election_timer );
+    CHK_TRUE( s3.raftServer->is_leader() );
+    CHK_GT( s3.raftServer->get_term(), s1_term );
+    CHK_TRUE( s1.fNet->delieverReqTo(s3.myEndpoint) );
+    ptr<resp_msg> refusal = s1.fNet->getFirstPendingResp(s3.myEndpoint);
+    CHK_NONNULL( refusal.get() );
+    CHK_FALSE( refusal->get_accepted() );
+    CHK_GT( refusal->get_term(), s1_term );
+    CHK_TRUE( s1.fNet->handleRespFrom(s3.myEndpoint) );
+    CHK_TRUE( s1.raftServer->is_leader() );
+    CHK_EQ( s1_term, s1.raftServer->get_term() );
+    CHK_EQ( s1_term, s1.getTestMgr()->read_state()->get_term() );
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+    f_base->destroy();
+
+    return 0;
+}
+
+int leave_and_log_sync_to_other_server_test()
+{
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s4(f_base, 4, "S4");
+    std::vector<RaftPkg*> pkgs = {&s1, &s4};
+
+    // S1 has the higher term, so S4 accepts its join and catches up.
+    auto init_cb = [&](RaftPkg* pp) {
+        if (pp == &s1) {
+            pp->getTestMgr()->save_state(srv_state(5, -1, true, false, false));
+        }
+    };
+    CHK_Z( launch_servers( pkgs, nullptr, false, cb_default, init_cb ) );
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    CHK_TRUE( s1.raftServer->is_leader() );
+    for (size_t ii = 0; ii < 2; ++ii) {
+        CHK_TRUE( append_one(s1, 8)->get_accepted() );
+    }
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    ulong term = s1.raftServer->get_term();
+    CHK_TRUE( s1.raftServer->add_srv( *(s4.getTestMgr()->get_srv_config()) )
+                ->get_accepted() );
+    CHK_TRUE( s1.fNet->delieverReqTo(s4.myEndpoint) );
+    CHK_TRUE( s4.raftServer->is_catching_up() );
+    CHK_EQ( term, s4.raftServer->get_term() );
+
+    ulong last_idx = s4.raftServer->get_last_log_idx();
+    ptr<log_store> s1_log = s1.getTestMgr()->load_log_store();
+    CHK_GT( s1_log->next_slot(), last_idx + 1 );
+    auto sync_req = [&](int32 dst) {
+        ptr<req_msg> req = cs_new<req_msg>( term,
+                                            msg_type::sync_log_request,
+                                            s1.myId,
+                                            dst,
+                                            0,
+                                            last_idx,
+                                            s1.raftServer->get_committed_log_idx() );
+        req->log_entries().push_back(
+            cs_new<log_entry>( term,
+                               s1_log->pack( last_idx + 1,
+                                             s1_log->next_slot() - last_idx - 1 ),
+                               log_val_type::log_pack ) );
+        return req;
+    };
+    auto leave_req = [&](int32 dst) {
+        return cs_new<req_msg>( term,
+                                msg_type::leave_cluster_request,
+                                s1.myId,
+                                dst,
+                                0,
+                                s1.raftServer->get_last_log_idx(),
+                                s1.raftServer->get_committed_log_idx() );
+    };
+
+    // S4 refuses a log sync and a leave request for server 5.
+    ptr<req_msg> req = sync_req(5);
+    ptr<resp_msg> resp = s4.fNet->gotMsg(req);
+    CHK_NONNULL( resp.get() );
+    CHK_FALSE( resp->get_accepted() );
+    CHK_EQ( msg_type::sync_log_response, resp->get_type() );
+    CHK_EQ( last_idx, s4.raftServer->get_last_log_idx() );
+
+    req = leave_req(5);
+    resp = s4.fNet->gotMsg(req);
+    CHK_NONNULL( resp.get() );
+    CHK_FALSE( resp->get_accepted() );
+    CHK_EQ( msg_type::leave_cluster_response, resp->get_type() );
+    CHK_Z( s4.fNet->getStepsToDown(s4.raftServer.get()) );
+
+    // The same requests for server 4 act.
+    req = sync_req(s4.myId);
+    resp = s4.fNet->gotMsg(req);
+    CHK_NONNULL( resp.get() );
+    CHK_TRUE( resp->get_accepted() );
+    CHK_GT( s4.raftServer->get_last_log_idx(), last_idx );
+
+    req = leave_req(s4.myId);
+    resp = s4.fNet->gotMsg(req);
+    CHK_NONNULL( resp.get() );
+    CHK_TRUE( resp->get_accepted() );
+    CHK_EQ( 2, s4.fNet->getStepsToDown(s4.raftServer.get()) );
+
+    s1.raftServer->shutdown();
+    s4.raftServer->shutdown();
     f_base->destroy();
 
     return 0;
@@ -6854,6 +7031,12 @@ int main(int argc, char** argv) {
 
     ts.doTest( "join at other server endpoint test",
                join_at_other_server_endpoint_test );
+
+    ts.doTest( "vote from other server at member endpoint test",
+               vote_from_other_server_at_member_endpoint_test );
+
+    ts.doTest( "leave and log sync to other server test",
+               leave_and_log_sync_to_other_server_test );
 
     ts.doTest( "new joiner elected before sm catches up keeps itself in config test",
                new_joiner_elected_before_sm_catches_up_keeps_itself_in_config_test );

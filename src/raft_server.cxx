@@ -848,6 +848,27 @@ ptr<resp_msg> raft_server::process_req(req_msg& req,
         return nullptr;
     }
 
+    msg_type type = req.get_type();
+    if ( ( type == msg_type::join_cluster_request ||
+           type == msg_type::leave_cluster_request ||
+           type == msg_type::sync_log_request ||
+           type == msg_type::install_snapshot_request ) &&
+         req.get_dst() != id_ ) {
+        p_wn( "ignore %s from %d to server %d, my id %d",
+              msg_type_to_string(type).c_str(),
+              req.get_src(), req.get_dst(), id_ );
+        msg_type resp_type =
+            type == msg_type::join_cluster_request
+            ? msg_type::join_cluster_response
+            : type == msg_type::leave_cluster_request
+              ? msg_type::leave_cluster_response
+              : type == msg_type::sync_log_request
+                ? msg_type::sync_log_response
+                : msg_type::install_snapshot_response;
+        return cs_new<resp_msg>( state_->get_term(), resp_type, id_,
+                                 req.get_src(), log_store_->next_slot() );
+    }
+
     if ( req.get_type() == msg_type::append_entries_request ||
          req.get_type() == msg_type::request_vote_request ||
          req.get_type() == msg_type::install_snapshot_request ) {
@@ -984,6 +1005,18 @@ bool raft_server::is_stale_rpc_result(ptr<resp_msg>& resp,
     return true;
 }
 
+// A peer object names an endpoint, and a server of another ID can run there.
+bool raft_server::is_resp_from_other_server(ptr<resp_msg>& resp) {
+    ptr<peer> source_peer = resp ? resp->get_peer() : nullptr;
+    if (!source_peer || resp->get_src() == source_peer->get_id()) {
+        return false;
+    }
+    p_wn("ignore %s from server %d at the endpoint of server %d",
+         msg_type_to_string(resp->get_type()).c_str(),
+         resp->get_src(), source_peer->get_id());
+    return true;
+}
+
 void raft_server::handle_peer_resp(ptr<resp_msg>& resp, ptr<rpc_exception>& err) {
     recur_lock(lock_);
     if (stopping_) {
@@ -1012,6 +1045,9 @@ void raft_server::handle_peer_resp(ptr<resp_msg>& resp, ptr<rpc_exception>& err)
     }
 
     if (is_stale_rpc_result(resp, err)) {
+        return;
+    }
+    if (is_resp_from_other_server(resp)) {
         return;
     }
     if (err) {
@@ -2009,12 +2045,8 @@ void raft_server::handle_ext_resp(ptr<resp_msg>& resp, ptr<rpc_exception>& err) 
         return;
     }
 
-    // A peer object names an endpoint, and a server of another ID can run
-    // there. Its reply is dropped, and a join to that endpoint cannot succeed.
-    if (resp && source_peer && resp->get_src() != source_peer->get_id()) {
-        p_wn("ignore %s from server %d at the endpoint of server %d",
-             msg_type_to_string(resp->get_type()).c_str(),
-             resp->get_src(), source_peer->get_id());
+    // A join to an endpoint where another server answers cannot succeed.
+    if (is_resp_from_other_server(resp)) {
         if (source_peer == srv_to_join_) {
             end_join();
         }
@@ -2031,8 +2063,7 @@ void raft_server::handle_ext_resp(ptr<resp_msg>& resp, ptr<rpc_exception>& err) 
     if ( !resp->get_accepted() &&
          resp->get_term() > state_->get_term() &&
          srv_to_join_ &&
-         source_peer == srv_to_join_ &&
-         resp->get_src() == srv_to_join_->get_id() ) {
+         source_peer == srv_to_join_ ) {
         p_wn( "server %d refused %s with a higher term %" PRIu64
               ", my term %" PRIu64 ", step down",
               resp->get_src(),

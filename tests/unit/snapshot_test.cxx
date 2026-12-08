@@ -3804,6 +3804,66 @@ int snapshot_install_keeps_commit_pause_test() {
     return 0;
 }
 
+int install_snapshot_to_other_server_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    // S3 refuses a whole snapshot addressed to server 5.
+    ulong term = s3.raftServer->get_term();
+    ulong commit_idx = s3.raftServer->get_committed_log_idx();
+    ulong last_snp_idx = s3.raftServer->get_last_snapshot_idx();
+    ulong snp_idx = commit_idx + 10;
+    CHK_GT( snp_idx, last_snp_idx );
+    ptr<cluster_config> conf = s3.raftServer->get_config();
+    ptr<req_msg> req = make_install_snapshot_req( term, 1, 5, snp_idx, term, conf );
+    ptr<resp_msg> resp = s3.fNet->gotMsg(req);
+    CHK_NONNULL( resp.get() );
+    CHK_FALSE( resp->get_accepted() );
+    CHK_EQ( msg_type::install_snapshot_response, resp->get_type() );
+    CHK_EQ( last_snp_idx, s3.raftServer->get_last_snapshot_idx() );
+    CHK_EQ( commit_idx, s3.raftServer->get_committed_log_idx() );
+    CHK_FALSE( s3.getTestMgr()->read_state()->is_receiving_snapshot() );
+
+    // In a higher term too, and S3 keeps its term.
+    req = make_install_snapshot_req( term + 1, 1, 5, snp_idx, term, conf );
+    resp = s3.fNet->gotMsg(req);
+    CHK_NONNULL( resp.get() );
+    CHK_FALSE( resp->get_accepted() );
+    CHK_EQ( term, resp->get_term() );
+    CHK_EQ( term, s3.raftServer->get_term() );
+    CHK_EQ( term, s3.getTestMgr()->read_state()->get_term() );
+    CHK_EQ( last_snp_idx, s3.raftServer->get_last_snapshot_idx() );
+
+    // The same snapshot addressed to S3 is installed.
+    req = make_install_snapshot_req( term, 1, s3.myId, snp_idx, term, conf );
+    resp = s3.fNet->gotMsg(req);
+    CHK_NONNULL( resp.get() );
+    CHK_TRUE( resp->get_accepted() );
+    CHK_EQ( snp_idx, s3.raftServer->get_last_snapshot_idx() );
+
+    print_stats(pkgs);
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
 int deny_snapshot_from_invalid_leader_test(bool rejoin) {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -6091,6 +6151,9 @@ int main(int argc, char* argv[]) {
 
     ts.doTest( "snapshot install keeps commit pause test",
                snapshot_install_keeps_commit_pause_test );
+
+    ts.doTest( "install snapshot to other server test",
+               install_snapshot_to_other_server_test );
 
     ts.doTest( "deny snapshot from invalid leader test",
                deny_snapshot_from_invalid_leader_test,
