@@ -449,6 +449,10 @@ public:
         return get_srv_to_join(srv);
     }
 
+    bool isServerToJoinSnapshotRetryRequired(raft_server* srv) {
+        return is_srv_to_join_snp_retry_required(srv);
+    }
+
     void agePeerResponse(raft_server* srv, int peer_id, int64_t ms) {
         ptr<peer> pp = getPeer(srv, peer_id);
         if (pp) {
@@ -469,6 +473,13 @@ public:
 
     void handleExtendedResp(raft_server* srv, ptr<resp_msg> resp) {
         ptr<rpc_exception> err;
+        handle_ext_resp(srv, resp, err);
+    }
+
+    void handleExtendedRespErr(raft_server* srv, ptr<req_msg> req) {
+        ptr<resp_msg> resp;
+        ptr<rpc_exception> err =
+            cs_new<rpc_exception>("failed for testing", req);
         handle_ext_resp(srv, resp, err);
     }
 

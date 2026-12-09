@@ -907,6 +907,7 @@ void raft_server::reset_srv_to_join() {
     clear_snapshot_sync_ctx(*srv_to_join_);
     srv_to_join_->shutdown();
     srv_to_join_.reset();
+    srv_to_join_snp_retry_required_ = false;
 }
 
 void raft_server::reset_srv_to_leave() {

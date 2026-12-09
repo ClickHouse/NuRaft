@@ -175,6 +175,11 @@ protected:
         return srv->srv_to_join_;
     }
 
+    /// Tells if the join waits for a retry of its snapshot read (for testing).
+    static bool is_srv_to_join_snp_retry_required(raft_server* srv) {
+        return srv->srv_to_join_snp_retry_required_;
+    }
+
     /// Forces a server to become a follower (for testing).
     static void become_follower(raft_server* srv) {
         srv->become_follower();
