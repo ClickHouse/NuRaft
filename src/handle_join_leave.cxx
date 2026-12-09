@@ -386,6 +386,8 @@ ptr<resp_msg> raft_server::handle_join_cluster_req(req_msg& req) {
     config_changing_ = false;
     uncommitted_config_.reset();
     reconfigure(c_config);
+    // The join request comes from the leader.
+    hb_alive_ = true;
 
     // Replace every retained peer at the membership boundary. In addition to
     // RPC state, a peer contains leave flags, replication cursors, snapshot
@@ -400,10 +402,6 @@ ptr<resp_msg> raft_server::handle_join_cluster_req(req_msg& req) {
             throw std::logic_error("retained peer is missing from join configuration");
         }
 
-        if (!pp->is_abandoned())
-        {
-            pp->enable_hb(false);
-        }
         clear_snapshot_sync_ctx(*pp);
         pp->shutdown();
 
@@ -767,6 +765,9 @@ void raft_server::handle_leave_cluster_resp(resp_msg& resp) {
     }
 
     p_db("peer accepted to stepping down, removing this server from cluster");
+    // An accepted leave response restarts the response window, like an
+    // accepted append response.
+    pit->second->reset_resp_timer();
     rm_srv_from_cluster(resp.get_src());
 }
 
@@ -815,6 +816,11 @@ void raft_server::rm_srv_from_cluster(int32 srv_id) {
     if (p_entry != peers_.end()) {
         ptr<peer> pp = p_entry->second;
         srv_to_leave_ = pp;
+        // The wait for this server to get the config starts now: the
+        // response window restarts, and the counts run from the commit.
+        pp->reset_hb_cnt_since_leave();
+        pp->reset_hb_cnt_since_removal();
+        pp->reset_resp_timer();
         srv_to_leave_target_idx_ = new_conf->get_log_idx();
         p_in("set srv_to_leave_, "
              "server %d will be removed from cluster, config %" PRIu64,
@@ -891,7 +897,6 @@ void raft_server::handle_join_leave_rpc_err(msg_type t_msg, ptr<peer> p) {
 }
 
 void raft_server::reset_srv_to_join() {
-    srv_to_join_->enable_hb(false);
     clear_snapshot_sync_ctx(*srv_to_join_);
     srv_to_join_->shutdown();
     srv_to_join_.reset();

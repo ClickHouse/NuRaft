@@ -1330,6 +1330,55 @@ int rejoin_discards_pending_removal_config_test()
     return 0;
 }
 
+int rejoin_cancels_heartbeat_of_leaving_peer_test()
+{
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    // The leader S1 starts to remove S3, which keeps S3's peer and its
+    // heartbeat task until S3 leaves.
+    s1.fNet->removeServerFromCluster(s1.raftServer.get(), s3.myId);
+    CHK_NONNULL( s1.fNet->getSrvToLeave(s1.raftServer.get()).get() );
+    CHK_EQ( 2, s1.fTimer->getNumPendingTasks(timer_task_type::heartbeat_timer) );
+
+    // A join request of a later term, with a config that still has S3.
+    // The join shuts both old peers down, also the leaving one, and no
+    // heartbeat task of theirs is left.
+    ptr<req_msg> join_req = cs_new<req_msg>(
+        s1.raftServer->get_term() + 1,
+        msg_type::join_cluster_request,
+        s2.myId,
+        s1.myId,
+        0,
+        s2.raftServer->get_last_log_idx(),
+        s2.raftServer->get_committed_log_idx());
+    join_req->log_entries().push_back(
+        cs_new<log_entry>(s1.raftServer->get_term() + 1,
+                          s2.raftServer->get_config()->serialize(),
+                          log_val_type::conf));
+    rpc_handler ignore_join_response =
+        [](ptr<resp_msg>&, ptr<rpc_exception>&) { return 0; };
+    s2.fNet->findClient(s1.myEndpoint)->send(join_req, ignore_join_response);
+    CHK_TRUE( s2.fNet->delieverReqTo(s1.myEndpoint) );
+    CHK_NULL( s1.fNet->getSrvToLeave(s1.raftServer.get()).get() );
+    CHK_Z( s1.fTimer->getNumPendingTasks(timer_task_type::heartbeat_timer) );
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+    f_base->destroy();
+
+    return 0;
+}
+
 // S1 leads S1, S2 and S3, then hands leadership over to S2. On return S2 leads
 // in `new_term` > `old_term`, and S3 has voted for S2 and follows it.
 static int hand_leadership_to_s2(const std::vector<RaftPkg*>& pkgs,
@@ -5673,6 +5722,101 @@ int follower_reconnect_test() {
     return 0;
 }
 
+int reconnect_request_without_leader_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+    CHK_TRUE( s1.raftServer->is_leader() );
+
+    // A vote request of a higher term makes S1 a follower.
+    ulong term = s1.raftServer->get_term();
+    ptr<req_msg> vote_req = cs_new<req_msg>(term + 1,
+                                            msg_type::request_vote_request,
+                                            s2.myId,
+                                            s1.myId,
+                                            s1.raftServer->get_last_log_term(),
+                                            s1.raftServer->get_last_log_idx(),
+                                            s1.raftServer->get_committed_log_idx());
+    bool accepted = false;
+    CHK_Z( deliver_by_hand(s2, s1, vote_req, accepted) );
+    CHK_FALSE( s1.raftServer->is_leader() );
+    size_t to_s2 = s1.fNet->getNumPendingReqs(s2.myEndpoint);
+    size_t to_s3 = s1.fNet->getNumPendingReqs(s3.myEndpoint);
+    s1.raftServer->send_reconnect_request();
+    CHK_EQ( to_s2, s1.fNet->getNumPendingReqs(s2.myEndpoint) );
+    CHK_EQ( to_s3, s1.fNet->getNumPendingReqs(s3.myEndpoint) );
+
+    // After an election timeout, S1 is a candidate that knows no leader.
+    // Its pre-votes are sent before the baseline is taken.
+    s1.fTimer->invoke( timer_task_type::election_timer );
+    CHK_EQ( -1, s1.raftServer->get_leader() );
+    to_s2 = s1.fNet->getNumPendingReqs(s2.myEndpoint);
+    to_s3 = s1.fNet->getNumPendingReqs(s3.myEndpoint);
+    s1.raftServer->send_reconnect_request();
+    CHK_EQ( to_s2, s1.fNet->getNumPendingReqs(s2.myEndpoint) );
+    CHK_EQ( to_s3, s1.fNet->getNumPendingReqs(s3.myEndpoint) );
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+    f_base->destroy();
+
+    return 0;
+}
+
+int reconnect_request_to_unknown_leader_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    RaftPkg s4(f_base, 4, "S4");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3, &s4};
+    std::vector<RaftPkg*> members = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( members ) );
+    CHK_TRUE( s1.raftServer->is_leader() );
+    CHK_NULL( s2.raftServer->get_config()->get_server(s4.myId).get() );
+
+    // S2 accepts an append from S4, which is not in its config, like a
+    // follower that lags behind a membership change.
+    CHK_NONNULL( s4.fNet->create_client(s2.myEndpoint).get() );
+    ptr<req_msg> append_req = cs_new<req_msg>(s2.raftServer->get_term() + 1,
+                                              msg_type::append_entries_request,
+                                              s4.myId,
+                                              s2.myId,
+                                              s2.raftServer->get_last_log_term(),
+                                              s2.raftServer->get_last_log_idx(),
+                                              s2.raftServer->get_committed_log_idx());
+    bool accepted = false;
+    CHK_Z( deliver_by_hand(s4, s2, append_req, accepted) );
+    CHK_TRUE( accepted );
+    CHK_EQ( s4.myId, s2.raftServer->get_leader() );
+
+    size_t to_s1 = s2.fNet->getNumPendingReqs(s1.myEndpoint);
+    size_t to_s3 = s2.fNet->getNumPendingReqs(s3.myEndpoint);
+    s2.raftServer->send_reconnect_request();
+    CHK_EQ( to_s1, s2.fNet->getNumPendingReqs(s1.myEndpoint) );
+    CHK_EQ( to_s3, s2.fNet->getNumPendingReqs(s3.myEndpoint) );
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+    s4.raftServer->shutdown();
+    f_base->destroy();
+
+    return 0;
+}
+
 int join_empty_node_test() {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -6776,6 +6920,9 @@ int main(int argc, char** argv) {
     ts.doTest( "rejoin discards pending removal config test",
                rejoin_discards_pending_removal_config_test );
 
+    ts.doTest( "rejoin cancels heartbeat of leaving peer test",
+               rejoin_cancels_heartbeat_of_leaving_peer_test );
+
     ts.doTest( "stale term join request test",
                stale_term_join_request_test );
 
@@ -6905,6 +7052,12 @@ int main(int argc, char** argv) {
 
     ts.doTest( "follower reconnect test",
                follower_reconnect_test );
+
+    ts.doTest( "reconnect request without leader test",
+               reconnect_request_without_leader_test );
+
+    ts.doTest( "reconnect request to unknown leader test",
+               reconnect_request_to_unknown_leader_test );
 
     ts.doTest( "join empty node test",
                join_empty_node_test );

@@ -1197,10 +1197,8 @@ void raft_server::send_reconnect_request() {
         }
 
     } else {
-        // LCOV_EXCL_START
-        p_ft("cannot find leader!");
-        ctx_->state_mgr_->system_exit(N22_unrecoverable_isolation);
-        // LCOV_EXCL_STOP
+        p_wn("cannot send reconnect request: cannot find peer for "
+             "leader id %d", leader_.load());
     }
 }
 
@@ -1823,6 +1821,7 @@ void raft_server::become_follower() {
             // A leave request belongs to the leadership that sent it.
             it->second->reset_leave_flag();
             it->second->reset_hb_cnt_since_leave();
+            it->second->reset_hb_cnt_since_removal();
             ptr<req_msg> rsv_msg = it->second->get_rsv_msg();
             if ( rsv_msg &&
                  rsv_msg->get_type() == msg_type::leave_cluster_request ) {

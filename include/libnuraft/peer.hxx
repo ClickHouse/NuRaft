@@ -76,6 +76,7 @@ public:
         , cnt_backward_log_probe_(0)
         , leave_requested_(false)
         , hb_cnt_since_leave_(0)
+        , hb_cnt_since_removal_(0)
         , reconn_scheduled_(false)
         , reconn_backoff_(0)
         , suppress_following_error_(false)
@@ -336,6 +337,10 @@ public:
     void inc_hb_cnt_since_leave()           { hb_cnt_since_leave_.fetch_add(1); }
     void reset_hb_cnt_since_leave()         { hb_cnt_since_leave_ = 0; }
     int32 get_hb_cnt_since_leave() const    { return hb_cnt_since_leave_; }
+
+    void inc_hb_cnt_since_removal()         { hb_cnt_since_removal_.fetch_add(1); }
+    void reset_hb_cnt_since_removal()       { hb_cnt_since_removal_ = 0; }
+    int32 get_hb_cnt_since_removal() const  { return hb_cnt_since_removal_; }
 
     void schedule_reconnection() {
         reconn_timer_.set_duration_sec(3);
@@ -693,14 +698,22 @@ private:
     std::atomic<int32> cnt_backward_log_probe_;
 
     /**
-     * `true` if leave request has been sent to this peer.
+     * `true` if this leadership is removing this peer: it sent the leave
+     * request, or it took over a removal config of an earlier leader.
      */
     std::atomic<bool> leave_requested_;
 
     /**
-     * Number of HB timeout after leave requested.
+     * Number of HB timeouts since the leave request. Once the removal config
+     * of this peer is committed, since that commit or its last progress.
      */
     std::atomic<int32> hb_cnt_since_leave_;
+
+    /**
+     * Number of HB timeouts since the removal config of this peer was
+     * committed.
+     */
+    std::atomic<int32> hb_cnt_since_removal_;
 
     /**
      * For re-connection.

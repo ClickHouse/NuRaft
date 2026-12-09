@@ -248,6 +248,10 @@ public:
         return is_out_of_log_range(srv);
     }
 
+    srv_role getServerRole(raft_server* srv) {
+        return get_role(srv);
+    }
+
     bool hasPeerSnapshotSyncCtx(raft_server* srv, int32 peer_id) {
         auto& peers = get_peers(srv);
         auto it = peers.find(peer_id);
@@ -447,6 +451,13 @@ public:
 
     bool isServerToJoinSnapshotRetryRequired(raft_server* srv) {
         return is_srv_to_join_snp_retry_required(srv);
+    }
+
+    void agePeerResponse(raft_server* srv, int peer_id, int64_t ms) {
+        ptr<peer> pp = getPeer(srv, peer_id);
+        if (pp) {
+            age_peer_response(pp, ms);
+        }
     }
 
     void ageServerToJoinProgress(raft_server* srv, int64_t ms) {

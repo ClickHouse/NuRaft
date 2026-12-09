@@ -230,6 +230,11 @@ ptr<resp_msg> raft_server::handle_out_of_log_msg(req_msg& req,
         return resp;
     }
 
+    // A leader that tried to roll back committed logs is no leader of its term.
+    if (is_from_rejected_leader(req)) {
+        return resp;
+    }
+
     // As it is a special form of heartbeat, need to update term.
     update_term(req.get_term());
 
@@ -239,6 +244,12 @@ ptr<resp_msg> raft_server::handle_out_of_log_msg(req_msg& req,
          "my last index: %" PRIu64,
          ool_msg->start_idx_of_leader_,
          log_store_->next_slot() - 1);
+
+    // Like an append, the leader's warning ends a candidacy of its term.
+    if ( req.get_term() == state_->get_term() &&
+         role_ == srv_role::candidate ) {
+        become_follower();
+    }
 
     // Should restart election timer to avoid initiating false vote.
     if ( req.get_term() == state_->get_term() &&
