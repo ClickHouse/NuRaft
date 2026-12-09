@@ -2040,6 +2040,19 @@ int new_leader_takes_over_removal_test(bool silent) {
 // S1 removes S4 (A), then S3 (mode 0), or adds S6 (B) and removes S6 (mode 1),
 // or makes S3 a learner (mode 2). S2, whose state machine is behind these
 // configs, is elected and applies them as the leader.
+// The server restarts with its state machine still paused: its commit index is
+// the state machine's again, so it starts an election with its saved config
+// even if it holds committed config entries that change the voters.
+static void restart_behind(RaftPkg& pkg) {
+    raft_params params = pkg.raftServer->get_current_params();
+    pkg.raftServer->shutdown();
+    raft_server::init_options opt(false, true, true);
+    opt.raft_callback_ = cb_default;
+    pkg.restartServer(&params, opt);
+    pkg.fNet->listen(pkg.raftServer);
+    pkg.raftServer->pause_state_machine_execution();
+}
+
 int new_leader_takes_over_newest_removal_test(int mode) {
     bool add_b = (mode == 1);
     reset_log_files();
@@ -2137,6 +2150,7 @@ int new_leader_takes_over_newest_removal_test(int mode) {
 
     // Applying a config marks the leader alive again, so S5 applies R2 first.
     CHK_Z( wait_for_sm_exec({&s1, &s5}, COMMIT_TIMEOUT_SEC) );
+    restart_behind(s2);
     // S5 stops hearing S1, and S2, whose config still has five servers, is
     // elected with S1 and S5.
     s5.fTimer->invoke( timer_task_type::election_timer );
@@ -2565,6 +2579,7 @@ int new_leader_drops_removal_before_promotion_test() {
 
     // Applying a config marks the leader alive again, so S5 applies P first.
     CHK_Z( wait_for_sm_exec({&s1, &s5}, COMMIT_TIMEOUT_SEC) );
+    restart_behind(s2);
     // S5 stops hearing S1, and S2, whose config still has five servers, is
     // elected with S1 and S5.
     s5.fTimer->invoke( timer_task_type::election_timer );

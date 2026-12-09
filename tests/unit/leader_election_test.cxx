@@ -2420,13 +2420,14 @@ int prevote_resp_during_forced_vote_test() {
     return 0;
 }
 
-int answers_after_config_apply_test(size_t mode) {
-    // S2 applies a config that takes away voters while its election round
-    // is open: the answers of that round must not count in the new config.
-    // Modes 0-2 make S3 and S4 learners. Mode 0: pre-vote grants in flight,
-    // S3's until the next round; mode 1: vote grants in flight; mode 2: S3's
-    // vote counted before the config, a deny after it. Mode 3: as mode 2,
-    // the config removes S3.
+int committed_voter_changes_before_election_test(size_t mode) {
+    // S2 holds committed config entries that change the voters but has not
+    // applied them, so it must not start a pre-vote or vote. Mode 0: S4 and
+    // S5 are added, S2 times out, first while its log store reads fail; 1:
+    // S4 and S5 are added, S1 hands the leadership to S2, which runs the
+    // force vote once it applies them; 2: S3 and S4 become learners; 3: S2
+    // becomes a learner; 4: S4 is added, then S5 while S2 is offline, so S2
+    // knows only the first committed change.
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
 
@@ -2434,166 +2435,161 @@ int answers_after_config_apply_test(size_t mode) {
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
     std::string s4_addr = "S4";
+    std::string s5_addr = "S5";
 
     RaftPkg s1(f_base, 1, s1_addr);
     RaftPkg s2(f_base, 2, s2_addr);
     RaftPkg s3(f_base, 3, s3_addr);
     RaftPkg s4(f_base, 4, s4_addr);
+    RaftPkg s5(f_base, 5, s5_addr);
     std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3, &s4};
-    std::vector<std::string> granting = {s3_addr, s4_addr};
+    if (mode <= 1 || mode == 4) pkgs.push_back(&s5);
+    std::vector<std::string> others = {s1_addr, s3_addr, s4_addr, s5_addr};
 
     CHK_Z( launch_servers( pkgs ) );
-    CHK_Z( make_group( pkgs ) );
 
-    for (RaftPkg* pp: pkgs) {
-        raft_params param = pp->raftServer->get_current_params();
-        param.return_method_ = raft_params::async_handler;
-        pp->raftServer->update_params(param);
-    }
-
-    const uint64_t term = s2.raftServer->get_term();
-
-    // S2 applies the new config only when its state machine resumes;
-    // S3 and S4 stay voters in their own view.
-    s2.raftServer->pause_state_machine_execution();
-    s3.raftServer->pause_state_machine_execution();
-    s4.raftServer->pause_state_machine_execution();
-
-    if (mode == 3) {
-        // S3 stops hearing the leader first: once it accepts to leave,
-        // it skips its election timeouts.
-        stop_hearing_leader(s3, pkgs);
-        CHK_TRUE( s1.raftServer->remove_srv(3)->get_accepted() );
-        CHK_TRUE( s1.fNet->getFirstPendingReq(s3_addr)->get_type() ==
-                  msg_type::leave_cluster_request );
-        CHK_TRUE( s1.fNet->execReqResp(s3_addr) );
-
-        // S1 commits the config without S3; S3 never hears S1 again.
-        for (size_t ii = 0; ii < 2; ++ii) {
-            s1.fNet->makeReqFailAll(s3_addr);
-            s1.fNet->execReqResp(s2_addr);
-            s1.fNet->execReqResp(s4_addr);
+    if (mode <= 1) {
+        CHK_Z( make_group( {&s1, &s2, &s3} ) );
+        s2.raftServer->pause_state_machine_execution();
+        CHK_Z( make_group( {&s1, &s4} ) );
+        CHK_Z( make_group( {&s1, &s5} ) );
+        CHK_Z( wait_for_sm_exec({&s1, &s3, &s4, &s5}, COMMIT_TIMEOUT_SEC) );
+        CHK_EQ( 5, s1.raftServer->get_config()->get_servers().size() );
+        CHK_NULL( s2.raftServer->get_srv_config(4).get() );
+        CHK_NULL( s2.raftServer->get_srv_config(5).get() );
+        if (mode == 0) stop_hearing_leader(s3, pkgs);
+    } else if (mode == 2) {
+        CHK_Z( make_group( pkgs ) );
+        for (RaftPkg* pp: pkgs) {
+            raft_params param = pp->raftServer->get_current_params();
+            param.return_method_ = raft_params::async_handler;
+            pp->raftServer->update_params(param);
         }
-        s1.fNet->makeReqFailAll(s3_addr);
-        CHK_Z( wait_for_sm_exec({&s1}, COMMIT_TIMEOUT_SEC) );
-        CHK_TRUE( s1.raftServer->get_srv_config(3) == nullptr );
-
-        s1.fTimer->invoke( timer_task_type::heartbeat_timer );
-        CHK_TRUE( s1.fNet->execReqResp(s2_addr) );
-        CHK_TRUE( s1.fNet->execReqResp(s4_addr) );
-        s1.fNet->makeReqFailAll(s3_addr);
-        CHK_GT( s2.raftServer->get_target_committed_log_idx(),
-                s2.raftServer->get_committed_log_idx() );
-        CHK_NONNULL( s2.raftServer->get_srv_config(3).get() );
-    } else {
+        s2.raftServer->pause_state_machine_execution();
+        s3.raftServer->pause_state_machine_execution();
+        s4.raftServer->pause_state_machine_execution();
         CHK_Z( make_learner(s1, 3) );
         CHK_Z( make_learner(s1, 4) );
         s1.fTimer->invoke( timer_task_type::heartbeat_timer );
         s1.fNet->execReqResp();
-        CHK_GT( s2.raftServer->get_target_committed_log_idx(),
-                s2.raftServer->get_committed_log_idx() );
         CHK_FALSE( s2.raftServer->get_srv_config(3)->is_learner() );
         CHK_FALSE( s2.raftServer->get_srv_config(4)->is_learner() );
-
         stop_hearing_leader(s3, pkgs);
-    }
-    stop_hearing_leader(s4, pkgs);
-
-    // S2 pre-votes under the old config (4 voters, quorum 3); S1 denies.
-    s2.fTimer->invoke( timer_task_type::election_timer );
-    CHK_TRUE( s2.fNet->execReqResp(s1_addr) );
-    if (mode == 0) {
-        for (const std::string& addr: granting) {
-            CHK_TRUE( s2.fNet->delieverReqTo(addr) );
-            CHK_TRUE( s2.fNet->getFirstPendingResp(addr)->get_accepted() );
-        }
+        stop_hearing_leader(s4, pkgs);
+    } else if (mode == 3) {
+        CHK_Z( make_group( pkgs ) );
+        s2.raftServer->pause_state_machine_execution();
+        CHK_Z( make_learner(s1, 2) );
+        s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+        s1.fNet->execReqResp();
+        CHK_Z( wait_for_sm_exec({&s1, &s3, &s4}, COMMIT_TIMEOUT_SEC) );
+        CHK_FALSE( s2.raftServer->get_srv_config(2)->is_learner() );
+        stop_hearing_leader(s3, pkgs);
+        stop_hearing_leader(s4, pkgs);
     } else {
-        // S3 and S4 grant: S2 starts the vote.
-        for (const std::string& addr: granting) {
-            CHK_TRUE( s2.fNet->execReqResp(addr) );
-        }
-        CHK_EQ( term + 1, s2.raftServer->get_term() );
-        for (const std::string& addr: {s1_addr, s3_addr, s4_addr}) {
-            CHK_EQ( 1, s2.fNet->getNumPendingReqs(addr) );
-            CHK_TRUE( s2.fNet->getFirstPendingReq(addr)->get_type() ==
-                      msg_type::request_vote_request );
-        }
+        CHK_Z( make_group( {&s1, &s2, &s3} ) );
+        s2.raftServer->pause_state_machine_execution();
+        CHK_Z( make_group( {&s1, &s4} ) );
+        const uint64_t s2_last_idx = s2.raftServer->get_last_log_idx();
+        CHK_EQ( s2_last_idx, s2.raftServer->get_target_committed_log_idx() );
+        s2.fNet->goesOffline();
+        CHK_Z( make_group( {&s1, &s5} ) );
+        CHK_Z( wait_for_sm_exec({&s1, &s3, &s4, &s5}, COMMIT_TIMEOUT_SEC) );
+        CHK_EQ( 5, s1.raftServer->get_config()->get_servers().size() );
+        CHK_EQ( s2_last_idx, s2.raftServer->get_last_log_idx() );
+        CHK_NULL( s2.raftServer->get_srv_config(4).get() );
     }
+    CHK_GT( s2.raftServer->get_target_committed_log_idx(),
+            s2.raftServer->get_committed_log_idx() );
+
+    const uint64_t term = s2.raftServer->get_term();
 
     if (mode == 1) {
-        for (const std::string& addr: granting) {
-            CHK_TRUE( s2.fNet->delieverReqTo(addr) );
-            CHK_TRUE( s2.fNet->getFirstPendingResp(addr)->get_accepted() );
-        }
-    } else if (mode >= 2) {
-        // S3's vote counts while S3 is a voter for S2: 2 of quorum 3.
-        CHK_TRUE( s2.fNet->execReqResp(s3_addr) );
-        CHK_FALSE( s2.raftServer->is_leader() );
+        // S2 has caught up, so S1 resigns and sends it the takeover request.
+        s1.raftServer->yield_leadership(false, 2);
+        s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+        CHK_TRUE( s1.fNet->execReqResp(s2_addr) );
+        CHK_FALSE( s1.raftServer->is_leader() );
+        CHK_EQ( 1, s1.fNet->getNumPendingReqs(s2_addr) );
+        CHK_TRUE( s1.fNet->execReqResp(s2_addr) );
+        CHK_EQ( -1, s2.raftServer->get_leader() );
 
-        // S1's log gets ahead, so S1 will deny the vote.
-        std::string test_msg = "test";
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
-        s1.raftServer->append_entries( {msg} );
-        for (const std::string& addr: {s2_addr, s3_addr, s4_addr}) {
-            s1.fNet->makeReqFailAll(addr);
+        // S2 starts no vote but has lost its leader: S3 needs only the
+        // pre-vote grants of S1 and S2 to start a vote.
+        s3.fTimer->invoke( timer_task_type::election_timer );
+        CHK_TRUE( s3.fNet->execReqResp(s1_addr) );
+        CHK_TRUE( s3.fNet->execReqResp(s2_addr) );
+        CHK_EQ( term + 1, s3.raftServer->get_term() );
+        for (RaftPkg* dst: pkgs) {
+            if (dst != &s3) s3.fNet->makeReqFailAll(dst->myEndpoint);
         }
-        CHK_GT( s1.raftServer->get_last_log_idx(),
-                s2.raftServer->get_last_log_idx() );
     }
+    if (mode == 0) {
+        // A read that fails refuses the election too, without an exception.
+        ptr<inmem_log_store> s2_log = s2.getTestMgr()->get_inmem_log_store();
+        s2_log->set_read_failure(true);
+        bool thrown = false;
+        try {
+            s2.fTimer->invoke( timer_task_type::election_timer );
+        } catch (std::exception&) {
+            thrown = true;
+        }
+        s2_log->set_read_failure(false);
+        CHK_FALSE( thrown );
+        for (const std::string& addr: others) {
+            CHK_Z( s2.fNet->getNumPendingReqs(addr) );
+        }
+        CHK_FALSE( s2.raftServer->is_leader_alive() );
+        CHK_EQ( 1, s2.fTimer->getNumPendingTasks(timer_task_type::election_timer) );
+    }
+    s2.fTimer->invoke( timer_task_type::election_timer );
 
-    // S2 applies the config: S1 and S2 (and S4 in mode 3) are the voters,
-    // quorum 2.
+    for (const std::string& addr: others) {
+        CHK_Z( s2.fNet->getNumPendingReqs(addr) );
+    }
+    CHK_EQ( term, s2.raftServer->get_term() );
+    CHK_FALSE( s2.raftServer->is_leader() );
+    CHK_FALSE( s2.raftServer->is_leader_alive() );
+    CHK_EQ( -1, s2.raftServer->get_leader() );
+
+    // Once S2 applies them, it elects with the voters of the new config.
     s2.raftServer->resume_state_machine_execution();
     CHK_Z( wait_for_sm_exec({&s2}, COMMIT_TIMEOUT_SEC) );
-    if (mode == 3) {
-        CHK_TRUE( s2.raftServer->get_srv_config(3) == nullptr );
-    } else {
+    if (mode <= 1) {
+        CHK_EQ( 5, s2.raftServer->get_config()->get_servers().size() );
+    } else if (mode == 2) {
         CHK_TRUE( s2.raftServer->get_srv_config(3)->is_learner() );
         CHK_TRUE( s2.raftServer->get_srv_config(4)->is_learner() );
-    }
-
-    if (mode == 0) {
-        // S4's grant arrives; S3's stays in flight until the next round.
-        CHK_TRUE( handle_answer(s2, s4_addr) );
-        CHK_EQ( term, s2.raftServer->get_term() );
-    } else if (mode == 1) {
-        for (const std::string& addr: granting) {
-            CHK_TRUE( handle_answer(s2, addr) );
-        }
-        CHK_FALSE( s2.raftServer->is_leader() );
-        CHK_EQ( term + 1, s2.raftServer->get_term() );
+    } else if (mode == 3) {
+        CHK_TRUE( s2.raftServer->get_srv_config(2)->is_learner() );
     } else {
-        // S1's deny arrives.
-        CHK_TRUE( s2.fNet->delieverStaleReqTo(s1_addr, true) ||
-                  s2.fNet->delieverReqTo(s1_addr) );
-        CHK_TRUE( handle_answer(s2, s1_addr) );
-        CHK_FALSE( s2.raftServer->is_leader() );
+        CHK_EQ( 4, s2.raftServer->get_config()->get_servers().size() );
     }
 
-    // The next round asks only the current voters.
+    // Mode 1: the refused takeover runs as a force vote, without a pre-vote.
     s2.fTimer->invoke( timer_task_type::election_timer );
-    CHK_EQ( 1, s2.fNet->getNumPendingReqs(s1_addr) );
-    CHK_TRUE( s2.fNet->getFirstPendingReq(s1_addr)->get_type() ==
-              msg_type::pre_vote_request );
-    CHK_Z( s2.fNet->getNumPendingReqs(s3_addr) );
-    if (mode == 3) {
-        CHK_EQ( 1, s2.fNet->getNumPendingReqs(s4_addr) );
-        CHK_TRUE( s2.fNet->getFirstPendingReq(s4_addr)->get_type() ==
-                  msg_type::pre_vote_request );
-    } else {
-        CHK_Z( s2.fNet->getNumPendingReqs(s4_addr) );
+    for (const std::string& addr: others) {
+        bool asked = mode <= 1 || (mode == 2 && addr == s1_addr) ||
+                     (mode == 4 && addr != s5_addr);
+        CHK_EQ( asked ? 1 : 0, s2.fNet->getNumPendingReqs(addr) );
+        if (asked) {
+            ptr<req_msg> req = s2.fNet->getFirstPendingReq(addr);
+            CHK_TRUE( req->get_type() == ( mode == 1
+                                           ? msg_type::request_vote_request
+                                           : msg_type::pre_vote_request ) );
+            CHK_EQ( mode == 1 ? 1 : 0, req->log_entries().size() );
+        }
+    }
+    if (mode == 1) {
+        CHK_EQ( term + 1, s2.raftServer->get_term() );
+        s2.fNet->execReqResp();
+        CHK_TRUE( s2.raftServer->is_leader() );
     }
 
-    if (mode == 0) {
-        // With S2's own pre-vote, S3's grant would be a quorum of the new
-        // config: S2 must not start a vote.
-        CHK_TRUE( handle_answer(s2, s3_addr) );
-        CHK_EQ( term, s2.raftServer->get_term() );
+    if (mode == 2) {
+        s3.raftServer->resume_state_machine_execution();
+        s4.raftServer->resume_state_machine_execution();
     }
-
-    s3.raftServer->resume_state_machine_execution();
-    s4.raftServer->resume_state_machine_execution();
     CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
 
     print_stats(pkgs);
@@ -2605,9 +2601,9 @@ int answers_after_config_apply_test(size_t mode) {
     return 0;
 }
 
-int learner_flipped_during_vote_test() {
-    // S2 becomes a learner while its vote is open: it must not become
-    // the leader with the votes of that round.
+int uncommitted_voter_change_keeps_election_test() {
+    // S2 holds a config entry that makes S3 a learner, but the entry is not
+    // committed, so S2 still elects with the voters of its applied config.
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
 
@@ -2626,32 +2622,40 @@ int learner_flipped_during_vote_test() {
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
 
-    // S2 applies the new config only when its state machine resumes.
-    s2.raftServer->pause_state_machine_execution();
-    CHK_Z( make_learner(s1, 2) );
-    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
-    s1.fNet->execReqResp();
-    CHK_Z( wait_for_sm_exec({&s1, &s3, &s4}, COMMIT_TIMEOUT_SEC) );
-    CHK_GT( s2.raftServer->get_target_committed_log_idx(),
-            s2.raftServer->get_committed_log_idx() );
-    CHK_FALSE( s2.raftServer->get_srv_config(2)->is_learner() );
+    const uint64_t term = s2.raftServer->get_term();
 
-    CHK_Z( open_vote_with_grants_in_flight(s1, s2, s3, s4) );
+    // Only S2 gets the entry, so it is not committed anywhere.
+    ptr<srv_config> conf = srv_config::deserialize(
+        *s1.raftServer->get_srv_config(3)->serialize() );
+    conf->set_learner(true);
+    CHK_TRUE( s1.raftServer->update_srv_config(*conf) );
+    CHK_TRUE( s1.fNet->delieverReqTo(s2_addr) );
+    s1.fNet->makeReqFailAll(s3_addr);
+    s1.fNet->makeReqFailAll(s4_addr);
+    s1.fNet->goesOffline();
 
-    s2.raftServer->resume_state_machine_execution();
-    CHK_Z( wait_for_sm_exec({&s2}, COMMIT_TIMEOUT_SEC) );
-    CHK_TRUE( s2.raftServer->get_srv_config(2)->is_learner() );
+    CHK_GT( s2.raftServer->get_last_log_idx(),
+            s2.raftServer->get_target_committed_log_idx() );
+    CHK_FALSE( s2.raftServer->get_srv_config(3)->is_learner() );
+
+    stop_hearing_leader(s3, pkgs);
+    stop_hearing_leader(s4, pkgs);
+    s2.fTimer->invoke( timer_task_type::election_timer );
+
+    for (const std::string& addr: {s1_addr, s3_addr, s4_addr}) {
+        CHK_EQ( 1, s2.fNet->getNumPendingReqs(addr) );
+        CHK_TRUE( s2.fNet->getFirstPendingReq(addr)->get_type() ==
+                  msg_type::pre_vote_request );
+    }
+    for (const std::string& addr: granting) {
+        CHK_TRUE( s2.fNet->execReqResp(addr) );
+    }
+    CHK_EQ( term + 1, s2.raftServer->get_term() );
 
     for (const std::string& addr: granting) {
-        CHK_TRUE( handle_answer(s2, addr) );
+        CHK_TRUE( s2.fNet->execReqResp(addr) );
     }
-    CHK_FALSE( s2.raftServer->is_leader() );
-
-    // A learner starts no election.
-    s2.fTimer->invoke( timer_task_type::election_timer );
-    for (const std::string& addr: {s1_addr, s3_addr, s4_addr}) {
-        CHK_Z( s2.fNet->getNumPendingReqs(addr) );
-    }
+    CHK_TRUE( s2.raftServer->is_leader() );
 
     print_stats(pkgs);
 
@@ -2781,12 +2785,12 @@ int main(int argc, char** argv) {
     ts.doTest( "learner flipped during pre-vote test",
                learner_flipped_during_pre_vote_test );
 
-    ts.doTest( "learner flipped during vote test",
-               learner_flipped_during_vote_test );
+    ts.doTest( "committed voter changes before election test",
+               committed_voter_changes_before_election_test,
+               TestRange<size_t>({0, 1, 2, 3, 4}) );
 
-    ts.doTest( "answers after a config apply test",
-               answers_after_config_apply_test,
-               TestRange<size_t>({0, 1, 2, 3}) );
+    ts.doTest( "uncommitted voter change keeps election test",
+               uncommitted_voter_change_keeps_election_test );
 
     ts.doTest( "config keeping voters keeps vote test",
                config_keeping_voters_keeps_vote_test );

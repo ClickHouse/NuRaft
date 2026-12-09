@@ -29,6 +29,7 @@ limitations under the License.
 #include "tracer.hxx"
 
 #include <cassert>
+#include <set>
 #include <sstream>
 
 namespace nuraft {
@@ -43,6 +44,41 @@ bool raft_server::check_cond_for_zp_election() {
         return true;
     }
     return false;
+}
+
+ulong raft_server::get_unapplied_voter_change_idx() {
+    std::set<int32> counted;
+    for (auto& entry: peers_) {
+        ptr<peer>& pp = entry.second;
+        auto_lock(pp->get_lock());
+        if (is_regular_member(pp)) counted.insert(pp->get_id());
+    }
+    if (!im_learner_) counted.insert(id_);
+
+    // As in `become_leader`, the current config can be ahead of the state machine.
+    ptr<cluster_config> cur_config = get_config();
+    ulong s_idx = std::max( std::max( sm_commit_index_ + 1,
+                                      log_store_->start_index() ),
+                            cur_config->get_log_idx() + 1 );
+    ulong e_idx = std::min( quick_commit_index_.load(),
+                            log_store_->next_slot() - 1 );
+    for (ulong ii = s_idx; ii <= e_idx; ++ii) {
+        ptr<cluster_config> conf;
+        try {
+            if (!log_store_->is_conf(ii)) continue;
+            conf = cluster_config::deserialize(log_store_->entry_at(ii)->get_buf());
+        } catch (std::exception& ex) {
+            p_er("failed to read log %" PRIu64 " while checking for a voter "
+                 "change, treat it as one: %s", ii, ex.what());
+            return ii;
+        }
+        std::set<int32> voters;
+        for (const ptr<srv_config>& s: conf->get_servers()) {
+            if (!s->is_learner() && !s->is_new_joiner()) voters.insert(s->get_id());
+        }
+        if (voters != counted) return ii;
+    }
+    return 0;
 }
 
 void raft_server::request_prevote() {
@@ -199,6 +235,18 @@ void raft_server::request_prevote() {
 void raft_server::initiate_vote(bool force_vote) {
     if (im_learner_) {
         p_wn("this server is a learner, will not initiate vote");
+        return;
+    }
+
+    ulong voter_change_idx = get_unapplied_voter_change_idx();
+    if (voter_change_idx) {
+        p_wn("config %" PRIu64 " is committed but not applied and changes "
+             "the voters (or cannot be read), will not initiate vote",
+             voter_change_idx);
+        // It has no leader now: it must not deny pre-votes.
+        hb_alive_ = false;
+        leader_ = -1;
+        if (force_vote) refused_takeover_term_ = state_->get_term();
         return;
     }
 

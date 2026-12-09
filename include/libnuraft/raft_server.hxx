@@ -928,6 +928,9 @@ public:
      *                   Otherwise, this function will return immediately, and
      *                   there is a possibility that the state machine execution
      *                   is still happening.
+     *
+     * While a committed config entry that changes the voters waits for the
+     * paused state machine, this server does not start an election.
      */
     void pause_state_machine_execution(size_t timeout_ms = 0);
 
@@ -1206,6 +1209,15 @@ protected:
     void rollback_log_entry(ulong idx, const ptr<log_entry>& entry);
 
     bool check_cond_for_zp_election();
+
+    // Index of a committed config entry that is not applied yet and whose
+    // voters differ from the ones an election counts now, or of a committed
+    // unapplied entry that cannot be read, 0 if none.
+    // Checked only when an election starts: the commit index does not move
+    // while this server is a candidate (a same-term append, a higher term
+    // and a snapshot install end the candidacy first).
+    ulong get_unapplied_voter_change_idx();
+
     void request_prevote();
     void initiate_vote(bool force_vote = false);
     void request_vote(bool force_vote);
@@ -1934,6 +1946,13 @@ protected:
      * The term when `vote_init_timer_` was reset.
      */
     std::atomic<ulong> vote_init_timer_term_;
+
+    /**
+     * Term of a leadership takeover refused because of
+     * `get_unapplied_voter_change_idx`, 0 if none. Its force vote runs
+     * at the first election timeout of that term that passes the check.
+     */
+    std::atomic<ulong> refused_takeover_term_{0};
 
     /**
      * This flag is true only for the first execution of commit. Useful when we

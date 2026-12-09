@@ -20,6 +20,7 @@ limitations under the License.
 #include "nuraft.hxx"
 
 #include <cassert>
+#include <stdexcept>
 
 namespace nuraft {
 
@@ -30,6 +31,7 @@ inmem_log_store::inmem_log_store()
     , disk_emul_thread_(nullptr)
     , disk_emul_thread_stop_signal_(false)
     , disk_emul_last_durable_index_(0)
+    , read_failure_(false)
 {
     // Dummy entry for index 0.
     ptr<buffer> buf = buffer::alloc(sz_ulong);
@@ -188,6 +190,7 @@ ptr<std::vector<ptr<log_entry>>>
 }
 
 ptr<log_entry> inmem_log_store::entry_at(ulong index) {
+    if (read_failure_) throw std::runtime_error("emulated read failure");
     ptr<log_entry> src = nullptr;
     {   std::lock_guard<std::mutex> l(logs_lock_);
         auto entry = logs_.find(index);

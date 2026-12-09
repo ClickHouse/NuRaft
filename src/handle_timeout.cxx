@@ -315,6 +315,30 @@ void raft_server::handle_election_timeout() {
         return;
     }
 
+    // Armed before the scan, which reads the log store and can throw.
+    restart_election_timer();
+    ulong voter_change_idx = get_unapplied_voter_change_idx();
+    if (voter_change_idx) {
+        // Also lost its leader: it must not deny pre-votes.
+        hb_alive_ = false;
+        leader_ = -1;
+        p_wn("election timeout while config %" PRIu64 " is committed but not "
+             "applied and changes the voters (or cannot be read), grant "
+             "pre-votes but do not start an election.", voter_change_idx);
+        return;
+    }
+
+    if (refused_takeover_term_) {
+        bool same_term = refused_takeover_term_ == state_->get_term();
+        refused_takeover_term_ = 0;
+        if (same_term) {
+            p_in("[LEADERSHIP TAKEOVER] initiate the force vote refused "
+                 "in term %" PRIu64, state_->get_term());
+            initiate_vote(true);
+            return;
+        }
+    }
+
     // Only voting member can suggest vote.
     if (!im_learner_) {
         p_wn("Election timeout, initiate leader election");
