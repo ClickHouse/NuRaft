@@ -3864,7 +3864,7 @@ int install_snapshot_to_other_server_test() {
     return 0;
 }
 
-int snapshot_response_from_other_server_test() {
+int snapshot_response_from_other_server_test(bool after_other_reply) {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
 
@@ -3890,15 +3890,23 @@ int snapshot_response_from_other_server_test() {
                   s1.raftServer.get(), s3.myId) );
 
     // Server 5 answers it at S3's endpoint. S1 drops the answer and ends
-    // the request.
-    ptr<resp_msg> resp = cs_new<resp_msg>( s1.raftServer->get_term(),
-                                           msg_type::install_snapshot_response,
-                                           5,
-                                           s1.myId,
-                                           0 );
-    resp->set_peer( s1.fNet->getPeer(s1.raftServer.get(), s3.myId) );
-    resp->set_rpc_client_id( s1.fNet->findClient(s3_addr)->get_id() );
-    s1.fNet->handlePeerResp(s1.raftServer.get(), resp);
+    // the request. With `after_other_reply`, server 5 first answers an
+    // earlier request on the same client, so the snapshot answer comes
+    // through a closed client.
+    uint64_t client_id = s1.fNet->findClient(s3_addr)->get_id();
+    std::vector<msg_type> types;
+    if (after_other_reply) types.push_back(msg_type::append_entries_response);
+    types.push_back(msg_type::install_snapshot_response);
+    for (msg_type type: types) {
+        ptr<resp_msg> resp = cs_new<resp_msg>( s1.raftServer->get_term(),
+                                               type,
+                                               5,
+                                               s1.myId,
+                                               0 );
+        resp->set_peer( s1.fNet->getPeer(s1.raftServer.get(), s3.myId) );
+        resp->set_rpc_client_id(client_id);
+        s1.fNet->handlePeerResp(s1.raftServer.get(), resp);
+    }
     CHK_FALSE( s1.fNet->getPeerAsyncSnapshotRequestInProgress(
                    s1.raftServer.get(), s3.myId) );
 
@@ -6205,7 +6213,8 @@ int main(int argc, char* argv[]) {
                install_snapshot_to_other_server_test );
 
     ts.doTest( "snapshot response from other server test",
-               snapshot_response_from_other_server_test );
+               snapshot_response_from_other_server_test,
+               TestRange<bool>({false, true}) );
 
     ts.doTest( "deny snapshot from invalid leader test",
                deny_snapshot_from_invalid_leader_test,
