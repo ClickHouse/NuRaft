@@ -27,8 +27,10 @@ limitations under the License.
 #include "rpc_cli_factory.hxx"
 #include "tracer.hxx"
 
+#include <atomic>
 #include <cassert>
 #include <sstream>
+#include <string>
 #include <vector>
 
 namespace nuraft {
@@ -171,6 +173,74 @@ ptr< cmd_result< ptr<buffer> > > raft_server::flip_learner_flag(int32 srv_id, bo
     return ret;
 }
 
+namespace {
+
+// A server of another ID can answer at the leader's endpoint. Its reply fails
+// the request as an RPC error does, and the client then fails every request.
+class leader_rpc_client : public rpc_client {
+public:
+    leader_rpc_client(ptr<rpc_client> rpc, int32 leader_id, ptr<logger> l)
+        : rpc_(rpc)
+        , leader_id_(leader_id)
+        , abandoned_(cs_new<std::atomic<bool>>(false))
+        , logger_(l)
+        {}
+
+    void send(ptr<req_msg>& req,
+              rpc_handler& when_done,
+              uint64_t send_timeout_ms) __override__
+    {
+        if (abandoned_->load()) {
+            ptr<resp_msg> no_resp;
+            ptr<rpc_exception> err( cs_new<rpc_exception>(
+                "abandoned client to leader " + std::to_string(leader_id_), req) );
+            when_done(no_resp, err);
+            return;
+        }
+        int32 leader_id = leader_id_;
+        ptr<std::atomic<bool>> abandoned = abandoned_;
+        ptr<logger> l_ = logger_;
+        rpc_handler handler =
+            [req, when_done, leader_id, abandoned, l_]
+            (ptr<resp_msg>& resp, ptr<rpc_exception>& err) {
+                if (err || !resp || resp->get_src() == leader_id) {
+                    when_done(resp, err);
+                    return;
+                }
+                abandoned->store(true);
+                std::string msg = "reply from server " +
+                                  std::to_string(resp->get_src()) +
+                                  " at the endpoint of leader " +
+                                  std::to_string(leader_id);
+                static timer_helper log_timer(1000 * 1000, true);
+                int log_lv = log_timer.timeout_and_reset() ? L_WARN : L_TRACE;
+                p_lv(log_lv, "%s, fail the request", msg.c_str());
+                ptr<resp_msg> no_resp;
+                ptr<rpc_exception> other_server( cs_new<rpc_exception>(msg, req) );
+                when_done(no_resp, other_server);
+            };
+        rpc_->send(req, handler, send_timeout_ms);
+    }
+
+    uint64_t get_id() const __override__ { return rpc_->get_id(); }
+
+    bool is_abandoned() const __override__ {
+        return abandoned_->load() || rpc_->is_abandoned();
+    }
+
+    bool supports_pipelining() const __override__ {
+        return rpc_->supports_pipelining();
+    }
+
+private:
+    ptr<rpc_client> rpc_;
+    const int32 leader_id_;
+    ptr<std::atomic<bool>> abandoned_;
+    ptr<logger> logger_;
+};
+
+} // namespace
+
 ptr<rpc_client> raft_server::create_leader_client(int32 leader_id) {
     static timer_helper log_timer(1000 * 1000, true);
 
@@ -196,8 +266,9 @@ ptr<rpc_client> raft_server::create_leader_client(int32 leader_id) {
         int log_lv = log_timer.timeout_and_reset() ? L_WARN : L_TRACE;
         p_lv(log_lv, "rpc_client creation failed for %s",
              srv_conf->get_endpoint().c_str());
+        return nullptr;
     }
-    return rpc_cli;
+    return cs_new<leader_rpc_client>(rpc_cli, leader_id, l_);
 }
 
 // No handler is set yet, so `set_result` runs none, even under a lock.

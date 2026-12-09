@@ -195,6 +195,12 @@ protected:
         srv->request_prevote();
     }
 
+    /// Opens a client to a leader as the forwarding paths do (for testing).
+    static ptr<rpc_client> create_leader_client(raft_server* srv,
+                                                int32 leader_id) {
+        return srv->create_leader_client(leader_id);
+    }
+
     /// Models a callback that has deferred release of a peer's busy flag.
     static uint64_t mark_peer_deferred_free(ptr<peer>& pp);
 
