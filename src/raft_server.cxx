@@ -382,6 +382,11 @@ void raft_server::update_params(const raft_params& new_params) {
 
     ptr<raft_params> clone = cs_new<raft_params>(new_params);
     ctx_->set_params(clone);
+    if ( clone->custom_commit_quorum_size_ != 1 ||
+         clone->custom_election_quorum_size_ != 1 ) {
+        // The quorum the automatic adjustment wrote is replaced.
+        quorum_auto_adjusted_ = false;
+    }
     apply_and_log_current_params();
 
     update_rand_timeout();
@@ -663,14 +668,11 @@ int32 raft_server::get_quorum_for_commit() {
     if (params->exclude_snp_receiver_from_quorum_){
         // If the option is on, exclude any voting member who is
         // receiving a snapshot.
-        for (auto& entry: peers_) {
-            ptr<peer>& p = entry.second;
-            if ( num_voting_members &&
-                 is_regular_member(p) &&
-                 p->get_snapshot_sync_ctx() ) {
+        for_each_voting_members([&](const ptr<peer>& p, int32_t) {
+            if (num_voting_members && p->get_snapshot_sync_ctx()) {
                 num_voting_members--;
             }
-        }
+        });
     }
 
     if ( params->custom_commit_quorum_size_ <= 0 ||
@@ -790,19 +792,27 @@ void raft_server::for_each_voting_members(
     }
 }
 
+void raft_server::restore_auto_adjusted_quorum(const char* reason) {
+    if (!quorum_auto_adjusted_) return;
+    p_wn("%s, restore quorum with default value", reason);
+    ptr<raft_params> clone = cs_new<raft_params>(*ctx_->get_params());
+    clone->custom_commit_quorum_size_ = 0;
+    clone->custom_election_quorum_size_ = 0;
+    ctx_->set_params(clone);
+    quorum_auto_adjusted_ = false;
+}
+
 size_t raft_server::get_num_stale_peers() {
     // Check the number of voting members lagging more than `stale_log_gap_`.
     if (leader_ != id_) return 0;
 
     size_t count = 0;
-    for (auto& entry: peers_) {
-        ptr<peer>& pp = entry.second;
-        if (!is_regular_member(pp)) continue;
+    for_each_voting_members([&](const ptr<peer>& pp, int32_t) {
         if ( get_last_log_idx() > pp->get_last_accepted_log_idx() +
                                   ctx_->get_params()->stale_log_gap_ ) {
             count++;
         }
-    }
+    });
     return count;
 }
 
@@ -1863,16 +1873,7 @@ void raft_server::become_follower() {
         pre_vote_.quorum_reject_count_ = 0;
         pre_vote_.no_response_failure_count_ = 0;
 
-        if ( params->auto_adjust_quorum_for_small_cluster_ &&
-             get_num_voting_members() == 2 &&
-             params->custom_commit_quorum_size_ == 1 ) {
-            p_wn("became 2-node cluster's follower, "
-                 "restore quorum with default value");
-            ptr<raft_params> clone = cs_new<raft_params>(*params);
-            clone->custom_commit_quorum_size_ = 0;
-            clone->custom_election_quorum_size_ = 0;
-            ctx_->set_params(clone);
-        }
+        restore_auto_adjusted_quorum("became follower");
 
         // Drain all pending callback functions.
         drop_all_pending_commit_elems();

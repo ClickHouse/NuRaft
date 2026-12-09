@@ -236,6 +236,7 @@ bool raft_server::request_append_entries(ptr<peer> p) {
                     clone->custom_commit_quorum_size_ = 1;
                     clone->custom_election_quorum_size_ = 1;
                     ctx_->set_params(clone);
+                    quorum_auto_adjusted_ = true;
                     // When the quorum size is 1 and the server is idle, there is no
                     // opportunity to commit pending logs
                     uint64_t leader_index = get_current_leader_index();
@@ -244,15 +245,9 @@ bool raft_server::request_append_entries(ptr<peer> p) {
             }
 
         } else if ( num_not_responding_peers == 0 &&
-                    num_stale_peers == 0 &&
-                    params->custom_commit_quorum_size_ == 1 ) {
+                    num_stale_peers == 0 ) {
             // Recovered, both cases should be clear.
-            p_wn("2-node cluster's follower is responding now, "
-                 "restore quorum with default value");
-            ptr<raft_params> clone = cs_new<raft_params>(*params);
-            clone->custom_commit_quorum_size_ = 0;
-            clone->custom_election_quorum_size_ = 0;
-            ctx_->set_params(clone);
+            restore_auto_adjusted_quorum("2-node cluster's follower is responding now");
         }
     }
 
@@ -1703,6 +1698,7 @@ void raft_server::handle_append_entries_resp(resp_msg& resp) {
         need_to_catchup = p->clear_pending_commit() ||
                           next_idx_to_send < log_store_->next_slot();
         if (ctx_->get_params()->track_peers_sm_commit_idx_ &&
+            is_regular_member(p) &&
             p->get_sm_committed_idx() &&
             p->get_sm_committed_idx() < quick_commit_index_) {
             // If peer's SM committed index is lagging behind the

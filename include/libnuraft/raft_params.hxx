@@ -604,6 +604,10 @@ public:
      * If `true` and the size of the cluster is 2, the quorum size
      * will be adjusted to 1 automatically, once one of two nodes
      * becomes offline.
+     *
+     * The default quorum comes back when this server steps down, when the
+     * other voter catches up again, or when the voters change. A different
+     * quorum set by `update_params` is kept.
      */
     bool auto_adjust_quorum_for_small_cluster_;
 
@@ -736,7 +740,8 @@ public:
      * It can be used along with `use_full_consensus_among_healthy_members_`
      *
      * Only voting members are waited for: a learner, a new joiner or a server
-     * being removed does not hold back a result.
+     * being removed does not hold back a result, and the leader sends it no
+     * extra message to learn what its state machine has applied.
      */
     bool track_peers_sm_commit_idx_;
 

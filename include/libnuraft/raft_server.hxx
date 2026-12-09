@@ -1130,6 +1130,7 @@ protected:
     std::list<ptr<peer>> get_not_responding_peers(int expiry = 0);
     size_t get_not_responding_peers_count(int expiry = 0, uint64_t required_log_idx = 0);
     size_t get_num_stale_peers();
+    void restore_auto_adjusted_quorum(const char* reason);
     uint64_t apply_slow_member_backpressure(uint64_t expected_commit_index);
 
     /**
@@ -1561,6 +1562,12 @@ protected:
      * leader re-election.
      */
     std::atomic<bool> write_paused_;
+
+    /**
+     * `true` while the custom quorums in use are the ones written by
+     * `auto_adjust_quorum_for_small_cluster_`.
+     */
+    std::atomic<bool> quorum_auto_adjusted_{false};
 
     /**
      * If `true`, state machine commit will be paused.

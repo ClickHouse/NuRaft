@@ -120,6 +120,7 @@ void raft_server::request_prevote() {
             clone->custom_commit_quorum_size_ = 1;
             clone->custom_election_quorum_size_ = 1;
             ctx_->set_params(clone);
+            quorum_auto_adjusted_ = true;
         }
     }
 

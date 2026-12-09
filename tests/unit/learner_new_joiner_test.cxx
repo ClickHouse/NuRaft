@@ -1130,6 +1130,11 @@ int non_voter_does_not_hold_back_result_test(size_t kind) {
     deliver_to(s1, "S2", 10);
     if (kind == LEARNER) {
         deliver_to(s1, "S3", 4);
+        // S3 has every entry; its lagging state machine is no reason to send
+        // it another message.
+        CHK_EQ( s1.raftServer->get_last_log_idx(),
+                s1.fNet->getPeerMatchedIdx(s1.raftServer.get(), 3) );
+        CHK_Z( s1.fNet->getNumPendingReqs("S3") );
     }
     CHK_EQ( new_idx,
             s1.fNet->getPeer(s1.raftServer.get(), 2)->get_sm_committed_idx() );
@@ -1169,6 +1174,10 @@ int non_voter_does_not_hold_back_result_test(size_t kind) {
     deliver_to(s1, "S2", 10);
     CHK_GT( voter_idx,
             s1.fNet->getPeer(s1.raftServer.get(), 2)->get_sm_committed_idx() );
+    // A lagging voter keeps getting messages that report its progress.
+    CHK_EQ( s1.raftServer->get_last_log_idx(),
+            s1.fNet->getPeerMatchedIdx(s1.raftServer.get(), 2) );
+    CHK_GT( s1.fNet->getNumPendingReqs("S2"), 0 );
     CHK_EQ( kind == NEW_JOINER, is_s3_new_joiner(s1) );
     CHK_FALSE( ret_voter->has_result() );
 
@@ -1195,24 +1204,38 @@ int non_voter_does_not_hold_back_result_test(size_t kind) {
     return 0;
 }
 
-// S1 and S2 are the voters; S3 is not in the group, a learner or a new
-// joiner. A leader that steps down restores the quorum the auto adjustment
-// for two voters set.
-int non_voter_does_not_keep_adjusted_quorum_test(size_t kind) {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+// S1 stops answering S2. S2's pre-votes get no response until the automatic
+// adjustment for two voters sets quorum 1, and S2 then elects itself.
+static int s2_adjusts_quorum_and_leads(RaftPkg& s2) {
+    raft_params param = s2.raftServer->get_current_params();
+    param.auto_adjust_quorum_for_small_cluster_ = true;
+    // S1 stays behind the log of S2, so S2 as the leader does not take it
+    // for recovered.
+    param.stale_log_gap_ = 0;
+    s2.raftServer->update_params(param);
+    CHK_EQ( 2, s2.fNet->getNumVotingMembers(s2.raftServer.get()) );
 
-    RaftPkg s1(f_base, 1, "S1");
-    RaftPkg s2(f_base, 2, "S2");
-    RaftPkg s3(f_base, 3, "S3");
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
-    std::vector<RaftPkg*> group = pkgs;
-    if (kind != LEARNER) {
-        group = {&s1, &s2};
+    const int32 rounds = raft_server::get_raft_limits().vote_limit_ + 3;
+    for (int32 ii = 0; ii < rounds && !s2.raftServer->is_leader(); ++ii) {
+        s2.fTimer->invoke( timer_task_type::election_timer );
     }
+    CHK_TRUE( s2.raftServer->is_leader() );
+    CHK_EQ( 1, s2.raftServer->get_current_params().custom_commit_quorum_size_ );
+    CHK_EQ( 1, s2.raftServer->get_current_params().custom_election_quorum_size_ );
+    return 0;
+}
 
+static int launch_s1_s2_s3(RaftPkg& s1,
+                           RaftPkg& s2,
+                           RaftPkg& s3,
+                           size_t kind) {
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
     CHK_Z( launch_servers( pkgs ) );
-    CHK_Z( make_group( group ) );
+    if (kind == LEARNER) {
+        CHK_Z( make_group( pkgs ) );
+    } else {
+        CHK_Z( make_group( {&s1, &s2} ) );
+    }
 
     for (RaftPkg* pp: pkgs) {
         raft_params param = pp->raftServer->get_current_params();
@@ -1227,25 +1250,143 @@ int non_voter_does_not_keep_adjusted_quorum_test(size_t kind) {
         CHK_Z( make_s3_learner(s1, pkgs) );
     } else if (kind == NEW_JOINER) {
         CHK_Z( add_s3_new_joiner(s1, s2, s3) );
-        group = pkgs;
+        CHK_TRUE( s2.fNet->getPeer(s2.raftServer.get(), 3)->is_new_joiner() );
     }
     CHK_TRUE( s1.raftServer->is_leader() );
-    CHK_EQ( 2, s1.fNet->getNumVotingMembers(s1.raftServer.get()) );
+    return 0;
+}
 
-    // What the auto adjustment sets when S2 does not respond.
-    raft_params param = s1.raftServer->get_current_params();
-    param.auto_adjust_quorum_for_small_cluster_ = true;
+// S1 and S2 are the voters; S3 is not in the group, a learner or a new
+// joiner. A leader that steps down restores the quorum the automatic
+// adjustment for two voters set, also after the parameters were read and
+// written back, and only once.
+int non_voter_does_not_keep_adjusted_quorum_test(size_t kind) {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_s1_s2_s3(s1, s2, s3, kind) );
+    CHK_Z( s2_adjusts_quorum_and_leads(s2) );
+
+    raft_params param = s2.raftServer->get_current_params();
+    s2.raftServer->update_params(param);
+    CHK_EQ( 1, s2.raftServer->get_current_params().custom_commit_quorum_size_ );
+
+    s2.fNet->forceBecomeFollower(s2.raftServer.get());
+    CHK_EQ( 0, s2.raftServer->get_current_params().custom_commit_quorum_size_ );
+    CHK_EQ( 0, s2.raftServer->get_current_params().custom_election_quorum_size_ );
+
+    // The restored adjustment is over: a quorum of 1 set by hand now stays.
+    param = s2.raftServer->get_current_params();
     param.custom_commit_quorum_size_ = 1;
     param.custom_election_quorum_size_ = 1;
-    s1.raftServer->update_params(param);
-    CHK_EQ( 1, s1.raftServer->get_current_params().custom_commit_quorum_size_ );
-    CHK_EQ( 1, s1.raftServer->get_current_params().custom_election_quorum_size_ );
+    s2.raftServer->update_params(param);
+    s2.fNet->forceBecomeFollower(s2.raftServer.get());
+    CHK_EQ( 1, s2.raftServer->get_current_params().custom_commit_quorum_size_ );
+    CHK_EQ( 1, s2.raftServer->get_current_params().custom_election_quorum_size_ );
 
-    s1.fNet->forceBecomeFollower(s1.raftServer.get());
-    CHK_EQ( 0, s1.raftServer->get_current_params().custom_commit_quorum_size_ );
-    CHK_EQ( 0, s1.raftServer->get_current_params().custom_election_quorum_size_ );
+    if (kind == NO_NON_VOTER) {
+        fail_pending_requests({&s1, &s2});
+    } else {
+        fail_pending_requests(pkgs);
+    }
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
 
-    fail_pending_requests(group);
+    f_base->destroy();
+
+    return 0;
+}
+
+// A quorum set by hand stays when the server steps down: 1 on a two-voter
+// leader (mode 0), or a commit and an election quorum of which at least one
+// is not 1, written over an automatic adjustment (modes 1 to 3).
+int hand_set_quorum_stays_test(size_t mode) {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+    CHK_TRUE( s1.raftServer->is_leader() );
+
+    const int32 commit_q[] = {1, 2, 2, 1};
+    const int32 election_q[] = {1, 2, 1, 2};
+    RaftPkg& leader = mode ? s2 : s1;
+    if (mode) {
+        CHK_Z( s2_adjusts_quorum_and_leads(s2) );
+    }
+
+    raft_params param = leader.raftServer->get_current_params();
+    param.auto_adjust_quorum_for_small_cluster_ = true;
+    param.custom_commit_quorum_size_ = commit_q[mode];
+    param.custom_election_quorum_size_ = election_q[mode];
+    leader.raftServer->update_params(param);
+
+    leader.fNet->forceBecomeFollower(leader.raftServer.get());
+    CHK_EQ( commit_q[mode],
+            leader.raftServer->get_current_params().custom_commit_quorum_size_ );
+    CHK_EQ( election_q[mode],
+            leader.raftServer->get_current_params().custom_election_quorum_size_ );
+
+    fail_pending_requests(pkgs);
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+// S2 leads with the adjusted quorum 1, and S3 is a learner. Once S2 makes
+// S3 a voter, the adjusted quorum does not stay for three voters.
+int adjusted_quorum_ends_when_voters_change_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_s1_s2_s3(s1, s2, s3, LEARNER) );
+    CHK_Z( s2_adjusts_quorum_and_leads(s2) );
+
+    // S2 commits the config entry of its term alone.
+    ulong leader_idx = s2.raftServer->get_last_log_idx();
+    for (size_t ii = 0; ii < 5; ++ii) {
+        if (s2.raftServer->get_committed_log_idx() >= leader_idx) break;
+        s2.fTimer->invoke( timer_task_type::heartbeat_timer );
+        s2.fNet->execReqResp("S3");
+        CHK_Z( wait_for_sm_exec({&s2}, COMMIT_TIMEOUT_SEC) );
+    }
+    CHK_GTEQ( s2.raftServer->get_committed_log_idx(), leader_idx );
+    CHK_EQ( 1, s2.raftServer->get_current_params().custom_commit_quorum_size_ );
+
+    CHK_TRUE( s2.raftServer->flip_learner_flag(3, false)->get_accepted() );
+    ulong flip_idx = s2.raftServer->get_last_log_idx();
+    for (size_t ii = 0; ii < 5; ++ii) {
+        if (s2.raftServer->get_target_committed_log_idx() >= flip_idx) break;
+        s2.fTimer->invoke( timer_task_type::heartbeat_timer );
+        s2.fNet->execReqResp("S3");
+    }
+    CHK_GTEQ( s2.raftServer->get_target_committed_log_idx(), flip_idx );
+    CHK_Z( wait_for_sm_exec({&s2}, COMMIT_TIMEOUT_SEC) );
+
+    CHK_FALSE( s2.raftServer->get_srv_config(3)->is_learner() );
+    CHK_EQ( 3, s2.fNet->getNumVotingMembers(s2.raftServer.get()) );
+    CHK_EQ( 0, s2.raftServer->get_current_params().custom_commit_quorum_size_ );
+    CHK_EQ( 0, s2.raftServer->get_current_params().custom_election_quorum_size_ );
+
+    fail_pending_requests(pkgs);
     s1.raftServer->shutdown();
     s2.raftServer->shutdown();
     s3.raftServer->shutdown();
@@ -1302,6 +1443,13 @@ int main(int argc, char** argv) {
     ts.doTest( "non voter does not keep adjusted quorum test",
                non_voter_does_not_keep_adjusted_quorum_test,
                TestRange<size_t>({NO_NON_VOTER, LEARNER, NEW_JOINER}) );
+
+    ts.doTest( "hand set quorum stays test",
+               hand_set_quorum_stays_test,
+               TestRange<size_t>({0, 1, 2, 3}) );
+
+    ts.doTest( "adjusted quorum ends when voters change test",
+               adjusted_quorum_ends_when_voters_change_test );
 
 #ifdef ENABLE_RAFT_STATS
     _msg("raft stats: ENABLED\n");
