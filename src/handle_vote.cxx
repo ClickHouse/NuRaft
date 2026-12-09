@@ -63,9 +63,15 @@ ulong raft_server::get_unapplied_voter_change_idx() {
     ulong e_idx = std::min( quick_commit_index_.load(),
                             log_store_->next_slot() - 1 );
     for (ulong ii = s_idx; ii <= e_idx; ++ii) {
-        if (!log_store_->is_conf(ii)) continue;
-        ptr<cluster_config> conf =
-            cluster_config::deserialize(log_store_->entry_at(ii)->get_buf());
+        ptr<cluster_config> conf;
+        try {
+            if (!log_store_->is_conf(ii)) continue;
+            conf = cluster_config::deserialize(log_store_->entry_at(ii)->get_buf());
+        } catch (std::exception& ex) {
+            p_er("failed to read log %" PRIu64 " while checking for a voter "
+                 "change, treat it as one: %s", ii, ex.what());
+            return ii;
+        }
         std::set<int32> voters;
         for (const ptr<srv_config>& s: conf->get_servers()) {
             if (!s->is_learner() && !s->is_new_joiner()) voters.insert(s->get_id());
@@ -235,7 +241,8 @@ void raft_server::initiate_vote(bool force_vote) {
     ulong voter_change_idx = get_unapplied_voter_change_idx();
     if (voter_change_idx) {
         p_wn("config %" PRIu64 " is committed but not applied and changes "
-             "the voters, will not initiate vote", voter_change_idx);
+             "the voters (or cannot be read), will not initiate vote",
+             voter_change_idx);
         // It has no leader now: it must not deny pre-votes.
         hb_alive_ = false;
         leader_ = -1;

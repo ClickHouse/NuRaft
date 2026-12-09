@@ -330,8 +330,8 @@ void raft_server::handle_election_timeout() {
         hb_alive_ = false;
         leader_ = -1;
         p_wn("election timeout while config %" PRIu64 " is committed but not "
-             "applied and changes the voters, grant pre-votes but do not "
-             "start an election.", voter_change_idx);
+             "applied and changes the voters (or cannot be read), grant "
+             "pre-votes but do not start an election.", voter_change_idx);
         return;
     }
 

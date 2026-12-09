@@ -1211,7 +1211,8 @@ protected:
     bool check_cond_for_zp_election();
 
     // Index of a committed config entry that is not applied yet and whose
-    // voters differ from the ones an election counts now, 0 if none.
+    // voters differ from the ones an election counts now, or of a committed
+    // unapplied entry that cannot be read, 0 if none.
     // Checked only when an election starts: the commit index does not move
     // while this server is a candidate (a same-term append, a higher term
     // and a snapshot install end the candidacy first).

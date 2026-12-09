@@ -2423,10 +2423,11 @@ int prevote_resp_during_forced_vote_test() {
 int committed_voter_changes_before_election_test(size_t mode) {
     // S2 holds committed config entries that change the voters but has not
     // applied them, so it must not start a pre-vote or vote. Mode 0: S4 and
-    // S5 are added, S2 times out; 1: as 0, S1 hands the leadership to S2,
-    // which runs the force vote once it applies them; 2: S3 and S4 become
-    // learners; 3: S2 becomes a learner; 4: S4 is added, then S5 while S2
-    // is offline, so S2 knows only the first committed change.
+    // S5 are added, S2 times out, first while its log store reads fail; 1:
+    // S4 and S5 are added, S1 hands the leadership to S2, which runs the
+    // force vote once it applies them; 2: S3 and S4 become learners; 3: S2
+    // becomes a learner; 4: S4 is added, then S5 while S2 is offline, so S2
+    // knows only the first committed change.
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
 
@@ -2522,6 +2523,24 @@ int committed_voter_changes_before_election_test(size_t mode) {
         for (RaftPkg* dst: pkgs) {
             if (dst != &s3) s3.fNet->makeReqFailAll(dst->myEndpoint);
         }
+    }
+    if (mode == 0) {
+        // A read that fails refuses the election too, without an exception.
+        ptr<inmem_log_store> s2_log = s2.getTestMgr()->get_inmem_log_store();
+        s2_log->set_read_failure(true);
+        bool thrown = false;
+        try {
+            s2.fTimer->invoke( timer_task_type::election_timer );
+        } catch (std::exception&) {
+            thrown = true;
+        }
+        s2_log->set_read_failure(false);
+        CHK_FALSE( thrown );
+        for (const std::string& addr: others) {
+            CHK_Z( s2.fNet->getNumPendingReqs(addr) );
+        }
+        CHK_FALSE( s2.raftServer->is_leader_alive() );
+        CHK_EQ( 1, s2.fTimer->getNumPendingTasks(timer_task_type::election_timer) );
     }
     s2.fTimer->invoke( timer_task_type::election_timer );
 
