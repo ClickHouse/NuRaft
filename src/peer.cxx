@@ -365,6 +365,9 @@ bool peer::is_current_rpc(uint64_t rpc_client_id)
 
 void peer::shutdown() {
     p_tr("peer %d shutdown", get_id());
+    // Once the peer is abandoned, `enable_hb()` cannot cancel the task.
+    enable_hb(false);
+
     // Should set the flag to block all incoming requests.
     abandoned_ = true;
 

@@ -134,19 +134,30 @@ void raft_server::handle_hb_timeout(int32 srv_id) {
     // To avoid freeing this pointer in the middle of this function.
     ptr<peer> p = pit->second;
 
-    if (p->is_leave_flag_set()) {
-        // Leave request has been sent but not removed yet,
-        // increase the counter.
+    // Before its removal config exists, a leaving server is counted from the
+    // leave request; after, only once that config is committed.
+    bool removal_config = (p == srv_to_leave_);
+    if ( p->is_leave_flag_set() &&
+         ( !removal_config ||
+           quick_commit_index_ >= srv_to_leave_target_idx_ ) ) {
         p->inc_hb_cnt_since_leave();
+        if (removal_config) p->inc_hb_cnt_since_removal();
         int32 cur_cnt = p->get_hb_cnt_since_leave();
-        p_in("peer %d is not responding for %d HBs since leave request",
-             p->get_id(), cur_cnt);
+        int32 removal_cnt = p->get_hb_cnt_since_removal();
+        p_in("peer %d is leaving, heartbeat count %d, since its removal %d",
+             p->get_id(), cur_cnt, removal_cnt);
 
-        if (cur_cnt >= raft_server::raft_limits_.leave_limit_) {
+        if ( cur_cnt >= raft_server::raft_limits_.leave_limit_ ||
+             removal_cnt >= raft_server::raft_limits_.response_limit_ ) {
             // Force remove the server.
             p_er("force remove peer %d", p->get_id());
-            handle_join_leave_rpc_err(msg_type::leave_cluster_request, p);
-            return;
+            if (removal_config) {
+                handle_join_leave_rpc_err(msg_type::leave_cluster_request, p);
+                return;
+            }
+            // The peer stays, also as the only peer, until it gets the
+            // commit of this config.
+            rm_srv_from_cluster(p->get_id());
         }
     }
 
@@ -167,6 +178,7 @@ void raft_server::handle_hb_timeout(int32 srv_id) {
     p_ts("heartbeat timeout for %d", p->get_id());
     if (role_ == srv_role::leader) {
         update_target_priority();
+        hb_alive_ = true;
         request_append_entries(p);
         {
             std::lock_guard<std::mutex> guard(p->get_lock());
@@ -391,9 +403,6 @@ void raft_server::cancel_schedulers() {
 
     for (peer_itor it = peers_.begin(); it != peers_.end(); ++it) {
         const ptr<peer>& p = it->second;
-        if (p->get_hb_task()) {
-            cancel_task(p->get_hb_task());
-        }
         // Shutdown peer to cut off smart pointers.
         p_tr("cancel_schedulers shutdown peer: %d", p->get_id());
         p->shutdown();

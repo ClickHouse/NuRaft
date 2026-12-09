@@ -2005,12 +2005,12 @@ protected:
     /**
      * Term whose leader is proven invalid, because it tried to roll back
      * committed logs. `is_from_rejected_leader` denies its `AppendEntries`,
-     * `InstallSnapshot`, join and leave requests, except snapshots to a server
-     * that was already catching up for a join when the marker was set. A
-     * step-down that a leave of this term started is cancelled, unless a
-     * committed config has removed this server. Set only by a refused append,
-     * so never while a snapshot is received. Kept only in memory, so it is
-     * lost at a restart.
+     * `InstallSnapshot`, join and leave requests and out-of-log-range
+     * warnings, except snapshots to a server that was already catching up
+     * for a join when the marker was set. A step-down that a leave of this
+     * term started is cancelled, unless a committed config has removed this
+     * server. Set only by a refused append, so never while a snapshot is
+     * received. Kept only in memory, so it is lost at a restart.
      * 0 if there is none. Accessed only under `lock_`.
      */
     ulong rejected_leader_term_;
