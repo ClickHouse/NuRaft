@@ -476,6 +476,13 @@ public:
         handle_ext_resp(srv, resp, err);
     }
 
+    void handleExtendedRespErr(raft_server* srv, ptr<req_msg> req) {
+        ptr<resp_msg> resp;
+        ptr<rpc_exception> err =
+            cs_new<rpc_exception>("failed for testing", req);
+        handle_ext_resp(srv, resp, err);
+    }
+
     ulong getPeerSnapshotSyncCtxLastLogIdx(raft_server* srv, int32 peer_id) {
         auto& peers = get_peers(srv);
         auto it = peers.find(peer_id);

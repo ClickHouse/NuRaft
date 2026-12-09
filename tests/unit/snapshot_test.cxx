@@ -446,9 +446,9 @@ int stalled_join_ends_test() {
     }
     CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
 
-    // A failed send is retried after the response timeout too. While no
-    // client to S5 can be created, the join is kept until its progress is
-    // older than the snapshot sync timeout.
+    // While no client to S5 can be created, a join with a failed send is
+    // kept after the response timeout, until its progress is older than the
+    // snapshot sync timeout.
     CHK_TRUE( s1.raftServer->add_srv(*s5.getTestMgr()->get_srv_config())
                   ->get_accepted() );
     for (size_t ii = 0; ii < 4; ++ii) {
@@ -795,6 +795,41 @@ int stale_join_heartbeat_test() {
         s1.fNet->execReqResp();
     }
     CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+
+    // The error handler of a failed send arms the task before the failed
+    // client is dropped. When the task runs first, it sends the snapshot
+    // again on a new client.
+    CHK_TRUE( s1.raftServer->add_srv(*s5.getTestMgr()->get_srv_config())
+                  ->get_accepted() );
+    for (size_t ii = 0; ii < 4; ++ii) {
+        s1.fNet->execReqResp(s5_addr);
+    }
+    ptr<peer> joiner = s1.fNet->getServerToJoin(s1.raftServer.get());
+    s1.fNet->handleExtendedRespErr( s1.raftServer.get(),
+                                    s1.fNet->getFirstPendingReq(s5_addr) );
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    CHK_EQ( 1, s1.fNet->getNumPendingReqs(s5_addr) );
+
+    // When S5 comes back after a heartbeat with no client to it, before the
+    // deadline, the same join creates a client again after an old response
+    // timer, sends the snapshot again and completes.
+    CHK_TRUE( s1.fNet->makeReqFail(s5_addr) );
+    s1.fNet->ageServerToJoinResponse(s1.raftServer.get(), long_ago_ms);
+    f_base->removeNetwork(s5_addr);
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    CHK_EQ( 0, s1.fNet->getNumPendingReqs(s5_addr) );
+    f_base->addNetwork(s5.fNet);
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    CHK_EQ( joiner.get(), s1.fNet->getServerToJoin(s1.raftServer.get()).get() );
+    CHK_EQ( 1, s1.fNet->getNumPendingReqs(s5_addr) );
+    CHK_EQ( msg_type::install_snapshot_request,
+            s1.fNet->getFirstPendingReq(s5_addr)->get_type() );
+    for (size_t ii = 0; ii < 100 && !s1.raftServer->get_config()->get_server(5); ++ii) {
+        if (ii % 10 == 9) s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+        s1.fNet->execReqResp();
+    }
+    CHK_NONNULL( s1.raftServer->get_config()->get_server(5).get() );
+    CHK_EQ( 2, s1_join_failed_count.load() );
 
     print_stats(pkgs);
 

@@ -78,14 +78,12 @@ void raft_server::handle_join_hb_timeout(ulong join_seq, int32 srv_id) {
     if (!srv_to_join_snp_retry_required_) return;
 
     p_in("retrying snapshot read for server %d", srv_id);
-    if (srv_to_join_->need_to_reconnect()) {
-        p_in("rpc client for %d needs reconnection", srv_id);
-        ptr<srv_config> s_config =
-            srv_config::deserialize( *srv_to_join_->get_config().serialize() );
-        srv_to_join_->recreate_rpc(s_config, *ctx_);
-    }
+    // A failed send may not have dropped its client yet.
+    ptr<srv_config> s_config =
+        srv_config::deserialize( *srv_to_join_->get_config().serialize() );
+    srv_to_join_->recreate_rpc(s_config, *ctx_, true);
 
-    // No client yet: during the reconnection back-off, or none was created.
+    // No client could be created.
     if (srv_to_join_->need_to_reconnect()) {
         if (is_join_stalled()) {
             end_join();
