@@ -5606,7 +5606,8 @@ int stale_declined_snapshot_after_reelection_test() {
     return 0;
 }
 
-// A joining server answers a snapshot its commit index covers without accepting it.
+// A joining server answers a snapshot its commit index covers with the marker,
+// without accepting it.
 int declined_snapshot_next_idx_past_leader_log_new_member_test() {
     LateAckFixture fx;
     CHK_Z( setup_late_ack_fixture(fx, /*use_bg_thread_for_snapshot_io=*/false) );
@@ -5620,21 +5621,29 @@ int declined_snapshot_next_idx_past_leader_log_new_member_test() {
 
     // S4's next slot is 100 entries past the end of S1's log.
     ulong pc_before = s1.fNet->getPrecommitIndex(s1.raftServer.get());
+    ulong snp_idx = fx.leader_snp->get_last_log_idx();
+    // A sync from the snapshot boundary is done.
+    raft_params p1 = s1.raftServer->get_current_params();
+    p1.log_sync_stop_gap_ = (int32)(pc_before - snp_idx);
+    s1.raftServer->update_params(p1);
     ptr<resp_msg> resp = cs_new<resp_msg>( fx.term,
                                            msg_type::install_snapshot_response,
                                            4,
                                            1,   // S1, the leader.
                                            pc_before + 101,
                                            false );
+    resp->set_ctx( make_snp_install_done_ctx(0, 0, 1) );
     s1.fNet->handleInstallSnapshotRespNewMember(s1.raftServer.get(), *resp);
 
     ulong joiner_next = s1.fNet->getServerToJoinNextLogIdx(s1.raftServer.get());
-    _msg("precommit before %zu, after %zu, joiner next %zu\n",
+    _msg("precommit before %zu, after %zu, snapshot %zu, joiner next %zu\n",
          (size_t)pc_before,
          (size_t)s1.fNet->getPrecommitIndex(s1.raftServer.get()),
+         (size_t)snp_idx,
          (size_t)joiner_next);
     CHK_FALSE( s1.fNet->hasServerToJoinSnapshotSyncCtx(s1.raftServer.get()) );
-    CHK_EQ( pc_before + 1, joiner_next );
+    CHK_EQ( snp_idx + 1, joiner_next );
+    CHK_EQ( snp_idx, s1.fNet->getServerToJoinMatchedIdx(s1.raftServer.get()) );
 
     // The join config commits, and S1's new peer S4 takes the joiner's index.
     s1.fNet->execReqResp(fx.s2->myEndpoint);
@@ -5647,14 +5656,14 @@ int declined_snapshot_next_idx_past_leader_log_new_member_test() {
          (size_t)s1.raftServer->get_last_log_idx());
     CHK_NULL( s1.fNet->getServerToJoin(s1.raftServer.get()).get() );
     CHK_EQ( pc_before + 1, s1.raftServer->get_committed_log_idx() );
-    CHK_EQ( pc_before + 1, peer_next );
+    CHK_EQ( snp_idx + 1, peer_next );
 
     // The first heartbeat to S4 starts there.
     s1.fTimer->invoke( timer_task_type::heartbeat_timer );
     ptr<req_msg> req = s1.fNet->getFirstPendingReq(s4.myEndpoint);
     CHK_NONNULL( req.get() );
     CHK_TRUE( req->get_type() == msg_type::append_entries_request );
-    CHK_EQ( pc_before, req->get_last_log_idx() );
+    CHK_EQ( snp_idx, req->get_last_log_idx() );
 
     s4.raftServer->shutdown();
     shutdown_late_ack_fixture(fx);
