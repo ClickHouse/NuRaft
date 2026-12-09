@@ -358,6 +358,10 @@ raft_server::~raft_server() {
                                 std::chrono::milliseconds(10),
                                 [this](){ return commit_bg_stopped_.load(); } );
     cancel_schedulers();
+    // The heartbeat task of a join is bound to this server.
+    if (srv_to_join_) {
+        reset_srv_to_join();
+    }
     delete bg_append_ea_;
     delete ea_sm_commit_exec_in_progress_;
     delete ea_follower_log_append_;
@@ -2102,11 +2106,10 @@ void raft_server::handle_ext_resp_err(rpc_exception& err) {
             }
             bool timed_out = check_snapshot_timeout(srv_to_join_);
             if (!timed_out) {
-                // Enable temp HB to retry snapshot.
                 p_wn("sending snapshot to joining server %d failed, "
-                     "retry with temp heartbeat", srv_to_join_->get_id());
+                     "retry with the heartbeat task of the join",
+                     srv_to_join_->get_id());
                 srv_to_join_snp_retry_required_ = true;
-                enable_hb_for_peer(*srv_to_join_);
             } else {
                 p_wn("sending snapshot to joining server %d failed after "
                      "its transfer timed out, abandon the join",
@@ -2170,8 +2173,8 @@ void raft_server::on_retryable_req_err(ptr<peer>& p, ptr<req_msg>& req) {
             srv_config::deserialize( *p->get_config().serialize() );
         if ( !p->recreate_rpc(s_config, *ctx_, true) ||
              p->need_to_reconnect() ) {
+            // The heartbeat task of the join ends it when it stalls.
             p_wn("cannot connect to the new coming server (%d)", p->get_id());
-            handle_join_leave_rpc_err(req->get_type(), p);
             return;
         }
     }

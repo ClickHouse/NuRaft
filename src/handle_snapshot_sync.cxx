@@ -726,7 +726,6 @@ void raft_server::handle_install_snapshot_resp_new_member(resp_msg& resp) {
         }
         // As after a failed snapshot read, send it again at the next heartbeat.
         srv_to_join_snp_retry_required_ = true;
-        enable_hb_for_peer(*srv_to_join_);
         return;
     }
 

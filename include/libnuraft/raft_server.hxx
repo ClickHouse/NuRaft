@@ -1799,7 +1799,7 @@ protected:
 
     /**
      * `true` if `sync_log_to_new_srv` needs to be called again upon
-     * a temporary heartbeat of the current join. Cleared when the join ends.
+     * the next heartbeat of the current join. Cleared when the join ends.
      */
     std::atomic<bool> srv_to_join_snp_retry_required_;
 

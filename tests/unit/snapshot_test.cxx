@@ -824,6 +824,24 @@ int stale_join_heartbeat_test() {
     CHK_EQ( 1, s1.fNet->getNumPendingReqs(s5_addr) );
     CHK_EQ( msg_type::install_snapshot_request,
             s1.fNet->getFirstPendingReq(s5_addr)->get_type() );
+
+    // Once the join stores its config, its heartbeat task stops, and a run
+    // of it that was already due does not end the join for an old progress.
+    auto join_config_stored = [&]() {
+        ptr<cluster_config> conf =
+            s1.fNet->getUncommittedConfig(s1.raftServer.get());
+        return conf && conf->get_server(5);
+    };
+    for (size_t ii = 0; ii < 100 && !join_config_stored(); ++ii) {
+        s1.fNet->execReqResp(s5_addr);
+    }
+    CHK_TRUE( join_config_stored() );
+    s1.fNet->ageServerToJoinProgress(s1.raftServer.get(), long_ago_ms);
+    ptr<delayed_task> join_task =
+        s1.fNet->getServerToJoin(s1.raftServer.get())->get_hb_task();
+    join_task->reset();
+    join_task->execute();
+    CHK_NONNULL( s1.fNet->getServerToJoin(s1.raftServer.get()).get() );
     for (size_t ii = 0; ii < 100 && !s1.raftServer->get_config()->get_server(5); ++ii) {
         if (ii % 10 == 9) s1.fTimer->invoke( timer_task_type::heartbeat_timer );
         s1.fNet->execReqResp();

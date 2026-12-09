@@ -3323,16 +3323,39 @@ int retry_join_without_client_test() {
     CHK_EQ( 1, s1.fTimer->getNumPendingTasks(0) );
     CHK_FALSE( join_failed );
 
-    // No client can be created for S2 when the retry fires.
+    // No client can be created for S2 when the retry fires. The heartbeat
+    // task of the join ends it after the response timeout.
     f_base->removeNetwork(s2_addr);
     s1.fTimer->invoke(0);
+    const int64_t response_ms =
+        (int64_t)raft_server::get_raft_limits().response_limit_ *
+        s1_params.heart_beat_interval_;
+    auto check_join_ends = [&]() {
+        s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+        CHK_FALSE( join_failed );
+        CHK_NONNULL( s1.fNet->getServerToJoin(s1.raftServer.get()).get() );
+        s1.fNet->ageServerToJoinProgress(s1.raftServer.get(), 2 * response_ms);
+        s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+        CHK_TRUE( join_failed );
+        CHK_NULL( s1.fNet->getServerToJoin(s1.raftServer.get()).get() );
+        join_failed = false;
+        return 0;
+    };
+    CHK_Z( check_join_ends() );
 
-    // The join ends instead of waiting for a request that was never sent.
-    CHK_TRUE( join_failed );
-    CHK_NULL( s1.fNet->getServerToJoin(s1.raftServer.get()).get() );
+    // So does a join whose invitation has no client.
+    CHK_Z( s1.raftServer->add_srv( *s2.getTestMgr()->get_srv_config() )
+               ->get_result_code() );
+    CHK_Z( check_join_ends() );
+
+    // And a join whose invitation S2 never answers.
+    f_base->addNetwork(s2.fNet);
+    CHK_Z( s1.raftServer->add_srv( *s2.getTestMgr()->get_srv_config() )
+               ->get_result_code() );
+    CHK_EQ( 1, s1.fNet->getNumPendingReqs(s2_addr) );
+    CHK_Z( check_join_ends() );
 
     // S2 can be added again at once.
-    f_base->addNetwork(s2.fNet);
     CHK_Z( s1.raftServer->add_srv( *s2.getTestMgr()->get_srv_config() )
                ->get_result_code() );
 

@@ -101,6 +101,7 @@ ptr<resp_msg> raft_server::handle_add_srv_req(req_msg& req) {
     srv_to_join_snp_best_ = 0;
     srv_to_join_snp_attempts_ = 0;
     srv_to_join_progress_timer_.reset();
+    enable_hb_for_peer(*srv_to_join_);
     invite_srv_to_join_cluster();
     resp->accept(log_store_->next_slot());
     return resp;
@@ -489,6 +490,8 @@ void raft_server::sync_log_to_new_srv(ulong start_idx) {
         new_conf->set_async_replication
                   ( cur_conf->is_async_replication() );
 
+        // Stops the heartbeat task of the join.
+        srv_to_join_->enable_hb(false);
         store_config_entry(new_conf);
         config_changing_ = true;
         uncommitted_config_ = new_conf;
@@ -510,9 +513,8 @@ void raft_server::sync_log_to_new_srv(ulong start_idx) {
                                         quick_commit_index_,
                                         succeeded_out );
         if (!succeeded_out) {
-            // If reading snapshot fails, enable HB temporarily to retry it.
+            // The heartbeat task of the join retries the read.
             srv_to_join_snp_retry_required_ = true;
-            enable_hb_for_peer(*srv_to_join_);
             return;
         }
 
