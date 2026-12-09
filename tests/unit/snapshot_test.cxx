@@ -3864,6 +3864,55 @@ int install_snapshot_to_other_server_test() {
     return 0;
 }
 
+int snapshot_response_from_other_server_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    // S1 has a background snapshot request to S3 in flight.
+    ptr<snapshot> snp = cs_new<snapshot>( s1.raftServer->get_committed_log_idx(),
+                                          s1.raftServer->get_term(),
+                                          s1.raftServer->get_config() );
+    s1.fNet->setPeerSnapshotInSync(s1.raftServer.get(), s3.myId, snp);
+    s1.fNet->beginPeerSnapshotAsyncRequest(s1.raftServer.get(), s3.myId);
+    CHK_TRUE( s1.fNet->getPeerAsyncSnapshotRequestInProgress(
+                  s1.raftServer.get(), s3.myId) );
+
+    // Server 5 answers it at S3's endpoint. S1 drops the answer and ends
+    // the request.
+    ptr<resp_msg> resp = cs_new<resp_msg>( s1.raftServer->get_term(),
+                                           msg_type::install_snapshot_response,
+                                           5,
+                                           s1.myId,
+                                           0 );
+    resp->set_peer( s1.fNet->getPeer(s1.raftServer.get(), s3.myId) );
+    resp->set_rpc_client_id( s1.fNet->findClient(s3_addr)->get_id() );
+    s1.fNet->handlePeerResp(s1.raftServer.get(), resp);
+    CHK_FALSE( s1.fNet->getPeerAsyncSnapshotRequestInProgress(
+                   s1.raftServer.get(), s3.myId) );
+
+    print_stats(pkgs);
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
 int deny_snapshot_from_invalid_leader_test(bool rejoin) {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -6154,6 +6203,9 @@ int main(int argc, char* argv[]) {
 
     ts.doTest( "install snapshot to other server test",
                install_snapshot_to_other_server_test );
+
+    ts.doTest( "snapshot response from other server test",
+               snapshot_response_from_other_server_test );
 
     ts.doTest( "deny snapshot from invalid leader test",
                deny_snapshot_from_invalid_leader_test,

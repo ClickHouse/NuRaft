@@ -163,6 +163,13 @@ protected:
         srv->handle_ext_resp(resp, err);
     }
 
+    /// Invokes the peer response handler (for testing).
+    static void handle_peer_resp(raft_server* srv,
+                                 ptr<resp_msg>& resp,
+                                 ptr<rpc_exception>& err) {
+        srv->handle_peer_resp(resp, err);
+    }
+
     /// Gets the server currently being added to the cluster (for testing).
     static ptr<peer> get_srv_to_join(raft_server* srv) {
         return srv->srv_to_join_;

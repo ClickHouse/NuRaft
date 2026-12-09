@@ -804,6 +804,48 @@ size_t raft_server::get_num_stale_peers() {
     return count;
 }
 
+// Add and remove requests carry no destination, so they are never refused.
+static bool get_refusal_type(msg_type req_type, msg_type& resp_type) {
+    switch (req_type) {
+    case msg_type::request_vote_request:
+        resp_type = msg_type::request_vote_response;
+        return true;
+    case msg_type::append_entries_request:
+        resp_type = msg_type::append_entries_response;
+        return true;
+    case msg_type::sync_log_request:
+        resp_type = msg_type::sync_log_response;
+        return true;
+    case msg_type::join_cluster_request:
+        resp_type = msg_type::join_cluster_response;
+        return true;
+    case msg_type::leave_cluster_request:
+        resp_type = msg_type::leave_cluster_response;
+        return true;
+    case msg_type::install_snapshot_request:
+        resp_type = msg_type::install_snapshot_response;
+        return true;
+    case msg_type::ping_request:
+        resp_type = msg_type::ping_response;
+        return true;
+    case msg_type::pre_vote_request:
+        resp_type = msg_type::pre_vote_response;
+        return true;
+    case msg_type::priority_change_request:
+    case msg_type::priority_change_request_v2:
+        resp_type = msg_type::priority_change_response;
+        return true;
+    case msg_type::reconnect_request:
+        resp_type = msg_type::reconnect_response;
+        return true;
+    case msg_type::custom_notification_request:
+        resp_type = msg_type::custom_notification_response;
+        return true;
+    default:
+        return false;
+    }
+}
+
 ptr<resp_msg> raft_server::process_req(req_msg& req,
                                        const req_ext_params& ext_params) {
     cb_func::Param param(id_, leader_);
@@ -848,23 +890,15 @@ ptr<resp_msg> raft_server::process_req(req_msg& req,
         return nullptr;
     }
 
-    msg_type type = req.get_type();
-    if ( ( type == msg_type::join_cluster_request ||
-           type == msg_type::leave_cluster_request ||
-           type == msg_type::sync_log_request ||
-           type == msg_type::install_snapshot_request ) &&
-         req.get_dst() != id_ ) {
-        p_wn( "ignore %s from %d to server %d, my id %d",
-              msg_type_to_string(type).c_str(),
+    // An append from this server goes on to the misbehaving message callback.
+    msg_type resp_type;
+    if ( req.get_dst() != id_ &&
+         !( req.get_type() == msg_type::append_entries_request &&
+            req.get_src() == id_ ) &&
+         get_refusal_type(req.get_type(), resp_type) ) {
+        p_wn( "refuse %s from %d to server %d, my id %d",
+              msg_type_to_string(req.get_type()).c_str(),
               req.get_src(), req.get_dst(), id_ );
-        msg_type resp_type =
-            type == msg_type::join_cluster_request
-            ? msg_type::join_cluster_response
-            : type == msg_type::leave_cluster_request
-              ? msg_type::leave_cluster_response
-              : type == msg_type::sync_log_request
-                ? msg_type::sync_log_response
-                : msg_type::install_snapshot_response;
         return cs_new<resp_msg>( state_->get_term(), resp_type, id_,
                                  req.get_src(), log_store_->next_slot() );
     }
@@ -1008,12 +1042,33 @@ bool raft_server::is_stale_rpc_result(ptr<resp_msg>& resp,
 // A peer object names an endpoint, and a server of another ID can run there.
 bool raft_server::is_resp_from_other_server(ptr<resp_msg>& resp) {
     ptr<peer> source_peer = resp ? resp->get_peer() : nullptr;
-    if (!source_peer || resp->get_src() == source_peer->get_id()) {
+    if (!source_peer) return false;
+    if (resp->get_src() == source_peer->get_id()) {
+        source_peer->reset_other_server_responses();
         return false;
     }
-    p_wn("ignore %s from server %d at the endpoint of server %d",
-         msg_type_to_string(resp->get_type()).c_str(),
-         resp->get_src(), source_peer->get_id());
+
+    int32 num_resps = source_peer->inc_other_server_responses();
+    int32 limit = raft_server::raft_limits_.response_limit_;
+    if (num_resps < limit) {
+        p_wn("ignore %s from server %d at the endpoint of server %d, "
+             "close the connection",
+             msg_type_to_string(resp->get_type()).c_str(),
+             resp->get_src(), source_peer->get_id());
+    } else if (num_resps == limit) {
+        p_wn("too verbose responses from other servers at the endpoint of "
+             "server %d, will suppress it from now",
+             source_peer->get_id());
+    }
+
+    // As on an RPC error, the next request connects again.
+    source_peer->close_rpc(resp->get_rpc_client_id());
+    if (resp->get_type() == msg_type::install_snapshot_response) {
+        ptr<snapshot_sync_ctx> sync_ctx = source_peer->get_snapshot_sync_ctx();
+        if (sync_ctx) {
+            sync_ctx->finish_async_snapshot_request();
+        }
+    }
     return true;
 }
 
