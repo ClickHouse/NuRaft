@@ -239,6 +239,7 @@ void raft_server::initiate_vote(bool force_vote) {
         // It has no leader now: it must not deny pre-votes.
         hb_alive_ = false;
         leader_ = -1;
+        if (force_vote) refused_takeover_term_ = state_->get_term();
         return;
     }
 

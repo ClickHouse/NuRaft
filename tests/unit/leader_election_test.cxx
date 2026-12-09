@@ -2145,8 +2145,10 @@ int prevote_resp_during_forced_vote_test() {
 int committed_voter_changes_before_election_test(size_t mode) {
     // S2 holds committed config entries that change the voters but has not
     // applied them, so it must not start a pre-vote or vote. Mode 0: S4 and
-    // S5 are added, S2 times out; 1: as 0, S1 hands the leadership to S2;
-    // 2: S3 and S4 become learners; 3: S2 becomes a learner.
+    // S5 are added, S2 times out; 1: as 0, S1 hands the leadership to S2,
+    // which runs the force vote once it applies them; 2: S3 and S4 become
+    // learners; 3: S2 becomes a learner; 4: S4 is added, then S5 while S2
+    // is offline, so S2 knows only the first committed change.
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
 
@@ -2162,7 +2164,7 @@ int committed_voter_changes_before_election_test(size_t mode) {
     RaftPkg s4(f_base, 4, s4_addr);
     RaftPkg s5(f_base, 5, s5_addr);
     std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3, &s4};
-    if (mode <= 1) pkgs.push_back(&s5);
+    if (mode <= 1 || mode == 4) pkgs.push_back(&s5);
     std::vector<std::string> others = {s1_addr, s3_addr, s4_addr, s5_addr};
 
     CHK_Z( launch_servers( pkgs ) );
@@ -2195,7 +2197,7 @@ int committed_voter_changes_before_election_test(size_t mode) {
         CHK_FALSE( s2.raftServer->get_srv_config(4)->is_learner() );
         stop_hearing_leader(s3, pkgs);
         stop_hearing_leader(s4, pkgs);
-    } else {
+    } else if (mode == 3) {
         CHK_Z( make_group( pkgs ) );
         s2.raftServer->pause_state_machine_execution();
         CHK_Z( make_learner(s1, 2) );
@@ -2205,6 +2207,18 @@ int committed_voter_changes_before_election_test(size_t mode) {
         CHK_FALSE( s2.raftServer->get_srv_config(2)->is_learner() );
         stop_hearing_leader(s3, pkgs);
         stop_hearing_leader(s4, pkgs);
+    } else {
+        CHK_Z( make_group( {&s1, &s2, &s3} ) );
+        s2.raftServer->pause_state_machine_execution();
+        CHK_Z( make_group( {&s1, &s4} ) );
+        const uint64_t s2_last_idx = s2.raftServer->get_last_log_idx();
+        CHK_EQ( s2_last_idx, s2.raftServer->get_target_committed_log_idx() );
+        s2.fNet->goesOffline();
+        CHK_Z( make_group( {&s1, &s5} ) );
+        CHK_Z( wait_for_sm_exec({&s1, &s3, &s4, &s5}, COMMIT_TIMEOUT_SEC) );
+        CHK_EQ( 5, s1.raftServer->get_config()->get_servers().size() );
+        CHK_EQ( s2_last_idx, s2.raftServer->get_last_log_idx() );
+        CHK_NULL( s2.raftServer->get_srv_config(4).get() );
     }
     CHK_GT( s2.raftServer->get_target_committed_log_idx(),
             s2.raftServer->get_committed_log_idx() );
@@ -2239,6 +2253,7 @@ int committed_voter_changes_before_election_test(size_t mode) {
     CHK_EQ( term, s2.raftServer->get_term() );
     CHK_FALSE( s2.raftServer->is_leader() );
     CHK_FALSE( s2.raftServer->is_leader_alive() );
+    CHK_EQ( -1, s2.raftServer->get_leader() );
 
     // Once S2 applies them, it elects with the voters of the new config.
     s2.raftServer->resume_state_machine_execution();
@@ -2248,18 +2263,30 @@ int committed_voter_changes_before_election_test(size_t mode) {
     } else if (mode == 2) {
         CHK_TRUE( s2.raftServer->get_srv_config(3)->is_learner() );
         CHK_TRUE( s2.raftServer->get_srv_config(4)->is_learner() );
-    } else {
+    } else if (mode == 3) {
         CHK_TRUE( s2.raftServer->get_srv_config(2)->is_learner() );
+    } else {
+        CHK_EQ( 4, s2.raftServer->get_config()->get_servers().size() );
     }
 
+    // Mode 1: the refused takeover runs as a force vote, without a pre-vote.
     s2.fTimer->invoke( timer_task_type::election_timer );
     for (const std::string& addr: others) {
-        bool asked = mode <= 1 || (mode == 2 && addr == s1_addr);
+        bool asked = mode <= 1 || (mode == 2 && addr == s1_addr) ||
+                     (mode == 4 && addr != s5_addr);
         CHK_EQ( asked ? 1 : 0, s2.fNet->getNumPendingReqs(addr) );
         if (asked) {
-            CHK_TRUE( s2.fNet->getFirstPendingReq(addr)->get_type() ==
-                      msg_type::pre_vote_request );
+            ptr<req_msg> req = s2.fNet->getFirstPendingReq(addr);
+            CHK_TRUE( req->get_type() == ( mode == 1
+                                           ? msg_type::request_vote_request
+                                           : msg_type::pre_vote_request ) );
+            CHK_EQ( mode == 1 ? 1 : 0, req->log_entries().size() );
         }
+    }
+    if (mode == 1) {
+        CHK_EQ( term + 1, s2.raftServer->get_term() );
+        s2.fNet->execReqResp();
+        CHK_TRUE( s2.raftServer->is_leader() );
     }
 
     if (mode == 2) {
@@ -2463,7 +2490,7 @@ int main(int argc, char** argv) {
 
     ts.doTest( "committed voter changes before election test",
                committed_voter_changes_before_election_test,
-               TestRange<size_t>({0, 1, 2, 3}) );
+               TestRange<size_t>({0, 1, 2, 3, 4}) );
 
     ts.doTest( "uncommitted voter change keeps election test",
                uncommitted_voter_change_keeps_election_test );
