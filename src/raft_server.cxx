@@ -1062,7 +1062,8 @@ bool raft_server::is_resp_from_other_server(ptr<resp_msg>& resp) {
     }
 
     // As on an RPC error, the next request connects again. A background
-    // snapshot request sent through this client gets only stale replies now.
+    // snapshot request sent through this client gets only stale replies
+    // now, and one not sent yet is dropped.
     source_peer->close_rpc(resp->get_rpc_client_id());
     ptr<snapshot_sync_ctx> sync_ctx = source_peer->get_snapshot_sync_ctx();
     if (sync_ctx) {
