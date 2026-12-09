@@ -2179,7 +2179,11 @@ void raft_server::on_retryable_req_err(ptr<peer>& p, ptr<req_msg>& req) {
         }
     }
     if (p->make_busy()) {
-        p->send_req(p, req, ex_resp_handler_);
+        if (p == srv_to_join_) {
+            send_to_srv_to_join(req);
+        } else {
+            p->send_req(p, req, ex_resp_handler_);
+        }
     } else {
         p_er("retry request %d failed: peer %d is busy",
              req->get_type(), p->get_id());

@@ -496,10 +496,7 @@ void snapshot_io_mgr::async_io_loop() {
                             elem->raft_->srv_to_join_ == elem->dst_ &&
                             elem->dst_->get_snapshot_sync_ctx() == elem->sync_ctx_ ) {
                     // If it is joing the server (not in the peer list),
-                    // the heartbeat task of the join retries the request. It
-                    // can run at once, so this request must be finished first.
-                    elem->sync_ctx_->finish_async_snapshot_request();
-                    request_guard.disarm();
+                    // the heartbeat task of the join retries the request.
                     elem->raft_->srv_to_join_snp_retry_required_ = true;
                 } else {
                     // This means this server has been removed from the cluster,

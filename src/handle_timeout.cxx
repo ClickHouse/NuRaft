@@ -63,7 +63,8 @@ void raft_server::check_srv_to_leave_timeout() {
 }
 
 // The heartbeat task of the current join runs until the join stores its
-// config. It ends the join when it stalls, and retries a failed snapshot read.
+// config. It ends the join when it stalls, and retries a snapshot request
+// that failed or was declined.
 void raft_server::handle_join_hb_timeout(ulong join_seq, int32 srv_id) {
     recur_lock(lock_);
 
@@ -79,13 +80,18 @@ void raft_server::handle_join_hb_timeout(ulong join_seq, int32 srv_id) {
     // The join stored its config.
     if (!srv_to_join_->is_hb_enabled()) return;
 
-    if (is_join_stalled()) {
+    // Nothing advances the join while its snapshot object is in flight, so it
+    // is not timed then: a new server that stops answering inside an object
+    // keeps the join until the next membership change.
+    bool object_in_flight = srv_to_join_->get_snapshot_sync_ctx() &&
+                            !srv_to_join_snp_retry_required_;
+    if (!object_in_flight && is_join_stalled()) {
         end_join();
         return;
     }
 
     if (srv_to_join_snp_retry_required_) {
-        p_in("retrying snapshot read for server %d", srv_id);
+        p_in("retrying snapshot sync for server %d", srv_id);
         // A failed send may not have dropped its client yet.
         ptr<srv_config> s_config =
             srv_config::deserialize( *srv_to_join_->get_config().serialize() );

@@ -509,6 +509,34 @@ int stalled_join_ends_test() {
     }
     CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
 
+    // A response to an object with a malformed context is dropped, and the
+    // object is sent again, so the join is timed: past the snapshot sync
+    // timeout, the task ends it.
+    CHK_TRUE( s1.raftServer->add_srv(*s5.getTestMgr()->get_srv_config())
+                  ->get_accepted() );
+    for (size_t ii = 0; ii < 4; ++ii) {
+        s1.fNet->execReqResp(s5_addr);
+    }
+    CHK_TRUE( s1.fNet->delieverReqTo(s5_addr) );
+    ptr<buffer> bad_ctx = buffer::alloc(5);
+    {
+        buffer_serializer bs(*bad_ctx);
+        bs.put_u8(1);
+        while (bs.pos() < bad_ctx->size()) bs.put_u8(0);
+        bad_ctx->pos(0);
+    }
+    s1.fNet->getFirstPendingResp(s5_addr)->set_ctx(bad_ctx);
+    CHK_TRUE( s1.fNet->handleRespFrom(s5_addr) );
+    CHK_TRUE( s1.fNet->isServerToJoinSnapshotRetryRequired(s1.raftServer.get()) );
+    s1.fNet->ageServerToJoinProgress(s1.raftServer.get(), 5 * response_ms);
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    CHK_EQ( 9, s1_join_failed_count.load() );
+    CHK_NULL( s1.fNet->getServerToJoin(s1.raftServer.get()).get() );
+    for (size_t ii = 0; ii < 5; ++ii) {
+        s1.fNet->execReqResp();
+    }
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+
     // Within the snapshot sync timeout, the join survives the failed read.
     CHK_Z( start_and_fail_read(2 * response_ms) );
     CHK_EQ( cmd_result_code::SERVER_IS_JOINING,
@@ -520,7 +548,7 @@ int stalled_join_ends_test() {
         s1.fNet->execReqResp();
     }
     CHK_NONNULL( s1.raftServer->get_config()->get_server(5).get() );
-    CHK_EQ( 8, s1_join_failed_count.load() );
+    CHK_EQ( 9, s1_join_failed_count.load() );
 
     print_stats(pkgs);
 
@@ -796,7 +824,7 @@ int stale_join_heartbeat_test() {
     }
     CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
 
-    // The error handler of a failed send arms the task before the failed
+    // The error handler of a failed send flags the retry before the failed
     // client is dropped. When the task runs first, it sends the snapshot
     // again on a new client.
     CHK_TRUE( s1.raftServer->add_srv(*s5.getTestMgr()->get_srv_config())
@@ -824,6 +852,15 @@ int stale_join_heartbeat_test() {
     CHK_EQ( 1, s1.fNet->getNumPendingReqs(s5_addr) );
     CHK_EQ( msg_type::install_snapshot_request,
             s1.fNet->getFirstPendingReq(s5_addr)->get_type() );
+    CHK_EQ( 0, s1.fNet->getFirstPendingReqTimeout(s5_addr) );
+
+    // While that object is in flight, the task keeps the join, however old
+    // its progress is.
+    s1.fNet->ageServerToJoinProgress(s1.raftServer.get(), long_ago_ms);
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    CHK_EQ( joiner.get(), s1.fNet->getServerToJoin(s1.raftServer.get()).get() );
+    CHK_EQ( 1, s1.fNet->getNumPendingReqs(s5_addr) );
+    CHK_EQ( 2, s1_join_failed_count.load() );
 
     // Once the join stores its config, its heartbeat task stops, and a run
     // of it that was already due does not end the join for an old progress.
@@ -848,6 +885,123 @@ int stale_join_heartbeat_test() {
     }
     CHK_NONNULL( s1.raftServer->get_config()->get_server(5).get() );
     CHK_EQ( 2, s1_join_failed_count.load() );
+
+    print_stats(pkgs);
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+    s5.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+// The IO thread removes a request from its queue when the batch that sent
+// it ends. A response to a snapshot object of a join that arrives before
+// then is followed by the next object, not by the first one again.
+int join_snapshot_resp_before_io_batch_ends_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s5_addr = "S5";
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    RaftPkg s5(f_base, 5, s5_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    s1_join_failed_count = 0;
+    s5_snp_declines = 0;
+    CHK_Z( launch_servers( {&s1, &s2, &s3, &s5},
+                           nullptr, false, s1_join_failed_cb ) );
+    CHK_Z( make_group( pkgs ) );
+
+    for (auto& entry: pkgs) {
+        raft_params param = entry->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        param.snapshot_distance_ = 5;
+        param.use_bg_thread_for_snapshot_io_ = true;
+        entry->raftServer->update_params(param);
+    }
+    CHK_Z( append_and_replicate(s1, pkgs, 0, 20) );
+    CHK_GT( s1.getTestMgr()->load_log_store()->start_index(), 1 );
+
+    auto obj_idx = [](ptr<req_msg> req) {
+        return snapshot_sync_req::deserialize
+                   ( req->log_entries()[0]->get_buf() )->get_offset();
+    };
+    auto io_queue_has_s5 = [&]() {
+        return snapshot_io_mgr::instance().has_pending_request
+                   ( s1.raftServer.get(), 5 );
+    };
+    // The IO thread queues a request to S5 on the fake network before it
+    // removes it from its own queue, so the test thread touches the fake
+    // network only after that.
+    auto wait_for_io_thread = [&]() {
+        for (size_t ii = 0; ii < 1000 && io_queue_has_s5(); ++ii) {
+            TestSuite::sleep_ms(10);
+        }
+        return io_queue_has_s5() ? -1 : 0;
+    };
+
+    // On the IO thread, inside the send of the first object, once the test
+    // thread has left the fake network, S5 installs the object and S1
+    // handles the response.
+    std::atomic<bool> test_thread_out(false);
+    std::atomic<bool> first_obj_answered(false);
+    s1.fNet->setSendHook( [&](ptr<req_msg>& req) {
+        if ( req->get_type() != msg_type::install_snapshot_request ||
+             first_obj_answered ) {
+            return;
+        }
+        for (size_t ii = 0; ii < 1000 && !test_thread_out; ++ii) {
+            TestSuite::sleep_ms(10);
+        }
+        if (test_thread_out) {
+            s1.fNet->execReqResp(s5_addr);
+        }
+        first_obj_answered = true;
+    } );
+
+    CHK_TRUE( s1.raftServer->add_srv(*s5.getTestMgr()->get_srv_config())
+                  ->get_accepted() );
+    CHK_TRUE( s1.fNet->execReqResp(s5_addr) );
+    test_thread_out = true;
+    for (size_t ii = 0; ii < 1000 && !first_obj_answered; ++ii) {
+        TestSuite::sleep_ms(10);
+    }
+    CHK_TRUE( first_obj_answered );
+    CHK_Z( wait_for_io_thread() );
+    s1.fNet->setSendHook(nullptr);
+    CHK_Z( s1.fNet->getNumPendingReqs(s5_addr) );
+
+    // The join keeps its snapshot context, and its heartbeat task sends the
+    // second object.
+    ptr<peer> joiner = s1.fNet->getServerToJoin(s1.raftServer.get());
+    CHK_NONNULL( joiner.get() );
+    CHK_TRUE( s1.fNet->isServerToJoinSnapshotRetryRequired(s1.raftServer.get()) );
+    ptr<snapshot_sync_ctx> sync_ctx = joiner->get_snapshot_sync_ctx();
+    CHK_NONNULL( sync_ctx.get() );
+    ulong next_obj = sync_ctx->get_offset();
+    CHK_GT( next_obj, 0 );
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    CHK_Z( wait_for_io_thread() );
+    CHK_EQ( 1, s1.fNet->getNumPendingReqs(s5_addr) );
+    CHK_EQ( next_obj, obj_idx(s1.fNet->getFirstPendingReq(s5_addr)) );
+
+    for (size_t ii = 0; ii < 1000 && !s1.raftServer->get_config()->get_server(5); ++ii) {
+        if (ii % 10 == 9) {
+            s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+            CHK_Z( wait_for_io_thread() );
+        }
+        s1.fNet->execReqResp();
+        CHK_Z( wait_for_io_thread() );
+    }
+    CHK_NONNULL( s1.raftServer->get_config()->get_server(5).get() );
+    CHK_Z( s1_join_failed_count.load() );
 
     print_stats(pkgs);
 
@@ -6087,6 +6241,9 @@ int main(int argc, char* argv[]) {
 
     ts.doTest( "join snapshot restart test",
                join_snapshot_restart_test );
+
+    ts.doTest( "join snapshot response before io batch ends test",
+               join_snapshot_resp_before_io_batch_ends_test );
 
     ts.doTest( "stale join heartbeat test",
                stale_join_heartbeat_test );

@@ -3202,6 +3202,13 @@ int retry_join_after_rpc_error_test(bool log_sync) {
     CHK_EQ( 1, s1.fNet->getNumPendingReqs(s2_addr) );
     CHK_EQ( type, (int)s1.fNet->getFirstPendingReq(s2_addr)->get_type() );
 
+    // The read of its response fails when the join would stall.
+    const uint64_t response_ms =
+        (uint64_t)raft_server::get_raft_limits().response_limit_ *
+        s1_params.heart_beat_interval_;
+    CHK_GT( s1.fNet->getFirstPendingReqTimeout(s2_addr), response_ms / 2 );
+    CHK_GTEQ( response_ms, s1.fNet->getFirstPendingReqTimeout(s2_addr) );
+
     // One transient error: the request is scheduled for a retry.
     CHK_TRUE( s1.fNet->makeReqFail(s2_addr) );
     CHK_EQ( 1, s1.fTimer->getNumPendingTasks(0) );
@@ -3209,7 +3216,9 @@ int retry_join_after_rpc_error_test(bool log_sync) {
     CHK_TRUE( joiner == s1.fNet->getServerToJoin(s1.raftServer.get()) );
     CHK_EQ( 0, s1.fNet->getNumPendingReqs(s2_addr) );
 
-    // The retry fires; the network is healthy again.
+    // The retry fires; the network is healthy again. The join is half way
+    // to its deadline, and so is the read of the retried request.
+    s1.fNet->ageServerToJoinProgress(s1.raftServer.get(), response_ms / 2);
     s1.fTimer->invoke(0);
     _msg( "after the retry: %zu pending reqs to S2, joiner busy %d, "
           "join failed %d\n",
@@ -3219,6 +3228,8 @@ int retry_join_after_rpc_error_test(bool log_sync) {
     // The retried request is sent.
     CHK_EQ( 1, s1.fNet->getNumPendingReqs(s2_addr) );
     CHK_EQ( type, (int)s1.fNet->getFirstPendingReq(s2_addr)->get_type() );
+    CHK_GT( s1.fNet->getFirstPendingReqTimeout(s2_addr), 0 );
+    CHK_GTEQ( response_ms / 2, s1.fNet->getFirstPendingReqTimeout(s2_addr) );
 
     // Its response releases the peer.
     CHK_TRUE( s1.fNet->delieverReqTo(s2_addr) );

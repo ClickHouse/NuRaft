@@ -135,6 +135,15 @@ ptr<req_msg> raft_server::create_sync_snapshot_req(ptr<peer>& pp,
     if (stopping_) return ptr<req_msg>();
     peer& p = *pp;
     ptr<raft_params> params = ctx_->get_params();
+    // A request stays queued until its batch ends, also once it is sent or has
+    // failed, and `push` refuses another one for the same peer until then.
+    // Keep the context, so that the next try sends the same object.
+    if ( params->use_bg_thread_for_snapshot_io_ &&
+         snapshot_io_mgr::instance().has_pending_request(this, p.get_id()) ) {
+        p_tr("previous snapshot request for peer %d already exists",
+             p.get_id());
+        return ptr<req_msg>();
+    }
     std::unique_lock<std::mutex> guard(p.get_lock());
     p.reset_cnt_backward_log_probe();
     ptr<snapshot_sync_ctx> sync_ctx = p.get_snapshot_sync_ctx();
@@ -686,6 +695,11 @@ void raft_server::handle_install_snapshot_resp_new_member(resp_msg& resp) {
         p_wn("joining peer %d sent an install snapshot response with a malformed terminal context "
              "of %zu bytes, drop the response",
              srv_to_join_->get_id(), resp.get_ctx()->size());
+        // The object is no longer in flight: send it again at the next heartbeat.
+        if (sync_ctx) {
+            sync_ctx->finish_async_snapshot_request();
+        }
+        srv_to_join_snp_retry_required_ = true;
         return;
     }
 
