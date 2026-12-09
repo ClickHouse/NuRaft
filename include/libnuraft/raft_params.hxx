@@ -437,6 +437,7 @@ public:
     /**
      * Max number of logs that can be packed in a RPC
      * for catch-up of joining an empty node.
+     * A value of 0 is taken as 1.
      */
     int32 log_sync_batch_size_;
 
@@ -448,6 +449,8 @@ public:
      *
      * If zero, the new node will be added to the peer list
      * immediately.
+     * If negative and `use_new_joiner_type_` is off,
+     * it is added once the gap is zero.
      */
     int32 log_sync_stop_gap_;
 
