@@ -580,10 +580,17 @@ ptr<resp_msg> raft_server::handle_log_sync_req(req_msg& req) {
     ulong first_idx = req.get_last_log_idx() + 1;
     if (first_idx != quick_commit_index_ + 1) {
         // Apply a pack only from the commit index + 1: an earlier start is a resent or
-        // late copy, and a later one would keep the uncommitted entries below it.
-        p_in("ignore a log sync pack starting at %" PRIu64
-             ", commit idx %" PRIu64,
-             first_idx, quick_commit_index_.load());
+        // late copy, and a later one would commit the entries below its start.
+        if (first_idx <= quick_commit_index_) {
+            p_in("ignore a log sync pack starting at %" PRIu64
+                 ", commit idx %" PRIu64,
+                 first_idx, quick_commit_index_.load());
+        } else {
+            p_wn("ignore a log sync pack starting at %" PRIu64
+                 " past commit idx %" PRIu64 " + 1, from an older leader "
+                 "or sent before this server restarted",
+                 first_idx, quick_commit_index_.load());
+        }
         resp->accept(quick_commit_index_ + 1);
         return resp;
     }

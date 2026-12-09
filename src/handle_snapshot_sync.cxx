@@ -648,26 +648,27 @@ void raft_server::handle_install_snapshot_resp_new_member(resp_msg& resp) {
             *resp.get_ctx(), acked_snp_idx, has_acked_snp_idx);
     }
 
-    // Credit a terminal acknowledgement only when it belongs to the current
-    // leader term and describes a valid, already-written snapshot boundary.
-    auto advance_joiner_to_acked_idx = [&](ulong acked_idx) -> bool {
+    // Credit a terminal acknowledgement, or the marker of a snapshot that the
+    // joiner has committed, only when it belongs to the current leader term
+    // and describes a valid, already-written snapshot boundary.
+    auto advance_joiner_to_acked_idx = [&](ulong acked_idx, const char* what) -> bool {
         if (resp.get_term() != state_->get_term()) {
-            p_wn("ignore the install of snapshot idx %" PRIu64 " acknowledged by joining peer %d: "
+            p_wn("ignore the %s of snapshot idx %" PRIu64 " from joining peer %d: "
                  "response term %" PRIu64 " is not the current term %" PRIu64,
-                 acked_idx, srv_to_join_->get_id(), resp.get_term(), state_->get_term());
+                 what, acked_idx, srv_to_join_->get_id(), resp.get_term(), state_->get_term());
             return false;
         }
         if (acked_idx == 0 ||
             acked_idx == std::numeric_limits<ulong>::max()) {
-            p_wn("ignore the install acknowledged by joining peer %d: "
+            p_wn("ignore the %s from joining peer %d: "
                  "snapshot idx %" PRIu64 " is out of range",
-                 srv_to_join_->get_id(), acked_idx);
+                 what, srv_to_join_->get_id(), acked_idx);
             return false;
         }
         if (acked_idx > precommit_index_) {
-            p_wn("ignore the install of snapshot idx %" PRIu64 " acknowledged by joining peer %d: "
+            p_wn("ignore the %s of snapshot idx %" PRIu64 " from joining peer %d: "
                  "it is beyond this server's precommit index %" PRIu64,
-                 acked_idx, srv_to_join_->get_id(), precommit_index_.load());
+                 what, acked_idx, srv_to_join_->get_id(), precommit_index_.load());
             return false;
         }
 
@@ -689,7 +690,8 @@ void raft_server::handle_install_snapshot_resp_new_member(resp_msg& resp) {
     }
 
     if (sync_ctx == nullptr) {
-        if (has_acked_snp_idx && advance_joiner_to_acked_idx(acked_snp_idx)) {
+        if ( has_acked_snp_idx &&
+             advance_joiner_to_acked_idx(acked_snp_idx, "install acknowledgement") ) {
             p_in("snapshot install is done for joining peer %d: "
                  "late acknowledgement of snapshot idx %" PRIu64
                  ", the sync context was already gone",
@@ -706,18 +708,25 @@ void raft_server::handle_install_snapshot_resp_new_member(resp_msg& resp) {
         // A decline reports the joiner's log end, which can count uncommitted entries.
         // Only the marker of a snapshot its commit index covers is progress.
         ulong snp_idx = sync_ctx->get_snapshot()->get_last_log_idx();
+        clear_snapshot_sync_ctx(*srv_to_join_);
         if ( resp.get_ctx() && !has_acked_snp_idx &&
-             advance_joiner_to_acked_idx(snp_idx) ) {
+             advance_joiner_to_acked_idx(snp_idx, "already-covered marker") ) {
             p_in("joining peer %d has committed snapshot idx %" PRIu64 ", "
                  "reported next log idx %" PRIu64,
                  srv_to_join_->get_id(), snp_idx, resp.get_next_idx());
-        } else {
-            p_wn("joining peer %d declined snapshot idx %" PRIu64 ", "
-                 "reported next log idx %" PRIu64 ", not progress",
-                 srv_to_join_->get_id(), snp_idx, resp.get_next_idx());
+            sync_log_to_new_srv(srv_to_join_->get_next_log_idx());
+            return;
         }
-        clear_snapshot_sync_ctx(*srv_to_join_);
-        sync_log_to_new_srv(srv_to_join_->get_next_log_idx());
+        p_wn("joining peer %d declined snapshot idx %" PRIu64 ", "
+             "reported next log idx %" PRIu64 ", not progress",
+             srv_to_join_->get_id(), snp_idx, resp.get_next_idx());
+        if (is_join_stalled()) {
+            end_join();
+            return;
+        }
+        // As after a failed snapshot read, send it again at the next heartbeat.
+        srv_to_join_snp_retry_required_ = true;
+        enable_hb_for_peer(*srv_to_join_);
         return;
     }
 
@@ -734,7 +743,7 @@ void raft_server::handle_install_snapshot_resp_new_member(resp_msg& resp) {
              "snapshot idx %" PRIu64 " is in flight, "
              "do not treat the in-flight install as done",
              srv_to_join_->get_id(), acked_snp_idx, snp->get_last_log_idx());
-        advance_joiner_to_acked_idx(acked_snp_idx);
+        advance_joiner_to_acked_idx(acked_snp_idx, "install acknowledgement");
 
     } else if (snp_install_done) {
         // snapshot is done

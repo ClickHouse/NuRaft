@@ -3224,7 +3224,10 @@ int log_sync_refusal_from_joiner_without_state_test()
     return 0;
 }
 
-int log_sync_after_snapshot_rolls_back_kept_tail_test()
+// With `lose_last_ack`, the accepted response to the last snapshot object
+// is lost, so the join heartbeat sends that object again and S1 answers with
+// the marker of a snapshot that it has committed.
+int log_sync_after_snapshot_rolls_back_kept_tail_test(bool lose_last_ack)
 {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -3365,15 +3368,53 @@ int log_sync_after_snapshot_rolls_back_kept_tail_test()
     ptr<req_msg> req = s2.fNet->getFirstPendingReq( s1_addr );
     CHK_NONNULL( req.get() );
     CHK_EQ( msg_type::install_snapshot_request, req->get_type() );
+    auto is_last_object = [](ptr<req_msg>& r) {
+        return snapshot_sync_req::deserialize
+                   ( r->log_entries()[0]->get_buf() )->is_done();
+    };
+    bool last_ack_lost = false;
     for (size_t ii = 0; ii < 50; ++ii)
     {
-        CHK_TRUE( s2.fNet->delieverReqTo( s1_addr ) );
-        CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+        if (lose_last_ack && is_last_object(req)) {
+            // S1 installs the snapshot and keeps its tail, but S2 gets an
+            // RPC error instead of the accepted response.
+            ptr<resp_msg> done_resp = s1.fNet->gotMsg( req );
+            CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+            CHK_NONNULL( done_resp.get() );
+            CHK_TRUE( done_resp->get_accepted() );
+            CHK_EQ( snp_idx, s1.raftServer->get_last_snapshot_idx() );
+            CHK_EQ( snp_idx, s1.raftServer->get_committed_log_idx() );
+            CHK_EQ( idx_after_tail,
+                    s1.getTestMgr()->load_log_store()->next_slot() - 1 );
+            CHK_TRUE( s2.fNet->makeReqFail( s1_addr ) );
+            CHK_Z( s2.fNet->getNumPendingReqs( s1_addr ) );
+
+            // The join heartbeat sends the last object again, and S1
+            // declines it with the marker and the end of its kept tail.
+            s2.fTimer->invoke( timer_task_type::heartbeat_timer );
+            req = s2.fNet->getFirstPendingReq( s1_addr );
+            CHK_NONNULL( req.get() );
+            CHK_EQ( msg_type::install_snapshot_request, req->get_type() );
+            CHK_TRUE( is_last_object(req) );
+            CHK_TRUE( s2.fNet->delieverReqTo( s1_addr ) );
+            CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+            ptr<resp_msg> marker = s2.fNet->getFirstPendingResp( s1_addr );
+            CHK_NONNULL( marker.get() );
+            CHK_FALSE( marker->get_accepted() );
+            CHK_NONNULL( marker->get_ctx().get() );
+            CHK_EQ( 1, marker->get_ctx()->size() );
+            CHK_EQ( idx_after_tail + 1, marker->get_next_idx() );
+            last_ack_lost = true;
+        } else {
+            CHK_TRUE( s2.fNet->delieverReqTo( s1_addr ) );
+            CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+        }
         CHK_TRUE( s2.fNet->handleRespFrom( s1_addr ) );
         req = s2.fNet->getFirstPendingReq( s1_addr );
         CHK_NONNULL( req.get() );
         if (req->get_type() != msg_type::install_snapshot_request) break;
     }
+    CHK_EQ( lose_last_ack, last_ack_lost );
 
     // S1 kept the part of its tail above the snapshot, and the log sync
     // starts right after the snapshot.
@@ -3524,16 +3565,21 @@ int declined_join_snapshot_test(size_t sync_done_at_tail)
     CHK_NULL( resp->get_ctx().get() );
     CHK_TRUE( s2.fNet->handleRespFrom( s1_addr ) );
 
-    // S2 neither adds S1 nor takes the decline as S1's progress: it sends
-    // the snapshot again.
+    // S2 neither adds S1 nor takes the decline as S1's progress, and it
+    // sends the snapshot again from the start at the next heartbeat.
     CHK_FALSE( s2.fNet->isConfigChanging( s2.raftServer.get() ) );
     CHK_NULL( s2.fNet->getUncommittedConfig( s2.raftServer.get() ).get() );
     CHK_EQ( s2_last, s2.raftServer->get_last_log_idx() );
     CHK_EQ( next_before,
             s2.fNet->getServerToJoinNextLogIdx( s2.raftServer.get() ) );
+    CHK_Z( s2.fNet->getNumPendingReqs( s1_addr ) );
+    CHK_FALSE( s2.fNet->hasServerToJoinSnapshotSyncCtx( s2.raftServer.get() ) );
+    s2.fTimer->invoke( timer_task_type::heartbeat_timer );
     req = s2.fNet->getFirstPendingReq( s1_addr );
     CHK_NONNULL( req.get() );
     CHK_EQ( msg_type::install_snapshot_request, req->get_type() );
+    CHK_Z( snapshot_sync_req::deserialize
+               ( req->log_entries()[0]->get_buf() )->get_offset() );
     CHK_TRUE( s2.fNet->hasServerToJoinSnapshotSyncCtx( s2.raftServer.get() ) );
 
     // Finish the join.
@@ -3600,8 +3646,7 @@ int log_sync_pack_past_commit_test()
     CHK_EQ( msg_type::sync_log_request, sync_req->get_type() );
     CHK_EQ( start, sync_req->get_last_log_idx() + 1 );
 
-    // A pack from the end of S1's tail, as a leader that took that end as
-    // S1's progress sends it.
+    // A pack from the end of S1's tail, as an older leader sends it.
     uint64_t commit2 = s2.raftServer->get_committed_log_idx();
     CHK_GT( commit2, tail_next );
     ptr<req_msg> late = cs_new<req_msg>( s2.raftServer->get_term(),
@@ -7066,8 +7111,10 @@ int main(int argc, char** argv) {
     ts.doTest( "log sync refused by a joiner that lost its state test",
                log_sync_refusal_from_joiner_without_state_test );
 
+    // The accepted response to the last snapshot object arrives, or is lost.
     ts.doTest( "log sync after snapshot rolls back kept tail test",
-               log_sync_after_snapshot_rolls_back_kept_tail_test );
+               log_sync_after_snapshot_rolls_back_kept_tail_test,
+               TestRange<bool>( {false, true} ) );
 
     // A sync from the end of the joiner's tail sends a pack, or is done.
     ts.doTest( "declined join snapshot is not progress test",
