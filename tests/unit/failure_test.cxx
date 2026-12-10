@@ -2037,6 +2037,95 @@ int new_leader_takes_over_removal_test(bool silent) {
     return 0;
 }
 
+// As in `new_leader_takes_over_removal_test`, S2 takes over S1's removal of
+// S3. While S1 receives a snapshot, S2 commits alone only once S3 has left.
+int snapshot_receiver_waits_for_taken_over_removal_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    uint64_t b = 0;
+    CHK_Z( start_group_for_leave_test(pkgs, b) );
+    raft_params param = s2.raftServer->get_current_params();
+    param.exclude_snp_receiver_from_quorum_ = true;
+    // S2 keeps its log after its snapshot: only S1 receives the snapshot.
+    param.reserved_log_items_ = 100;
+    s2.raftServer->update_params(param);
+
+    // S2 is busy with a heartbeat while S1 appends the removal config `T`.
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    CHK_TRUE( s1.fNet->delieverReqTo(s3.myEndpoint) );
+    CHK_TRUE( s1.fNet->handleRespFrom(s3.myEndpoint) );
+
+    CHK_TRUE( s1.raftServer->remove_srv(3)->get_accepted() );
+    CHK_TRUE( s1.fNet->delieverReqTo(s3.myEndpoint) );
+    CHK_TRUE( s1.fNet->handleRespFrom(s3.myEndpoint) );
+    uint64_t T = b + 1;
+    CHK_EQ( T, s1.raftServer->get_last_log_idx() );
+    // S1 commits `T` with S2, which does not learn the commit.
+    CHK_TRUE( s1.fNet->execReqResp(s2.myEndpoint) );
+    CHK_TRUE( s1.fNet->execReqResp(s2.myEndpoint) );
+    CHK_Z( wait_for_sm_exec({&s1}, COMMIT_TIMEOUT_SEC) );
+    CHK_EQ( T, s1.raftServer->get_committed_log_idx() );
+    CHK_GT( T, s2.raftServer->get_target_committed_log_idx() );
+
+    // S2 appends its config at `T + 1`, and commits both with S1.
+    CHK_Z( elect_s2_without_s3(s1, s2, s3, T, false) );
+    s2.fTimer->invoke( timer_task_type::heartbeat_timer );
+    CHK_EQ( 1, s2.fNet->getNumPendingReqs(s3.myEndpoint) );
+    CHK_TRUE( s2.fNet->execReqResp(s1.myEndpoint) );
+    CHK_GT( drain_peer(s2, s1.myEndpoint, 100), -1 );
+    CHK_Z( wait_for_sm_exec({&s2}, COMMIT_TIMEOUT_SEC) );
+    CHK_EQ( T + 1, s2.raftServer->get_committed_log_idx() );
+    CHK_NULL( s2.raftServer->get_config()->get_server(3).get() );
+    CHK_EQ( 2, s2.fNet->getNumVotingMembers(s2.raftServer.get()) );
+    ptr<peer> leaving = s2.fNet->getSrvToLeave(s2.raftServer.get());
+    CHK_NONNULL( leaving.get() );
+    CHK_EQ( 3, leaving->get_id() );
+
+    CHK_GT( s2.raftServer->create_snapshot(), 0 );
+    s2.fNet->setPeerSnapshotSyncNeeded(s2.raftServer.get(), s1.myId, true);
+    s2.fNet->setPeerNextLogIdx(s2.raftServer.get(), s1.myId, 1);
+    s2.fTimer->invoke( timer_task_type::heartbeat_timer );
+    CHK_TRUE( s2.fNet->hasPeerSnapshotSyncCtx(s2.raftServer.get(), s1.myId) );
+
+    ptr<buffer> msg = buffer::alloc(2);
+    msg->put("y");
+    CHK_TRUE( s2.raftServer->append_entries( {msg} )->get_accepted() );
+    uint64_t y_idx = s2.raftServer->get_last_log_idx();
+    CHK_GT( y_idx, s2.raftServer->get_target_committed_log_idx() );
+
+    for (size_t ii = 0; ii < 10; ++ii) {
+        if (!s2.fNet->getPeer(s2.raftServer.get(), 3)) break;
+        if (!s2.fNet->getNumPendingReqs(s3.myEndpoint)) {
+            s2.fTimer->invoke( timer_task_type::heartbeat_timer );
+        }
+        CHK_TRUE( s2.fNet->execReqResp(s3.myEndpoint) );
+    }
+    CHK_NULL( s2.fNet->getSrvToLeave(s2.raftServer.get()).get() );
+    CHK_NULL( s2.fNet->getPeer(s2.raftServer.get(), 3).get() );
+    CHK_TRUE( s2.fNet->hasPeerSnapshotSyncCtx(s2.raftServer.get(), s1.myId) );
+
+    // With no new write, the next heartbeat commits the held-back entry.
+    s2.fTimer->invoke( timer_task_type::heartbeat_timer );
+    CHK_GTEQ( s2.raftServer->get_target_committed_log_idx(), y_idx );
+
+    print_stats(pkgs);
+
+    fail_pending_requests(pkgs);
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
 // S1 removes S4 (A), then S3 (mode 0), or adds S6 (B) and removes S6 (mode 1),
 // or makes S3 a learner (mode 2). S2, whose state machine is behind these
 // configs, is elected and applies them as the leader.
@@ -4153,6 +4242,9 @@ int main(int argc, char** argv) {
     ts.doTest( "new leader takes over removal test",
                new_leader_takes_over_removal_test,
                TestRange<bool>({false, true}) );
+
+    ts.doTest( "snapshot receiver waits for taken over removal test",
+               snapshot_receiver_waits_for_taken_over_removal_test );
 
     ts.doTest( "new leader takes over newest removal test",
                new_leader_takes_over_newest_removal_test,

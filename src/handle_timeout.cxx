@@ -186,6 +186,13 @@ void raft_server::handle_hb_timeout(int32 srv_id) {
     if (role_ == srv_role::leader) {
         update_target_priority();
         hb_alive_ = true;
+        // The leader alone can become enough to commit without a new write,
+        // e.g. when a removed server leaves while a voter receives a snapshot.
+        uint64_t leader_index = get_current_leader_index();
+        if ( get_quorum_for_commit() == 0 &&
+             leader_index > quick_commit_index_ ) {
+            commit(leader_index);
+        }
         request_append_entries(p);
         {
             std::lock_guard<std::mutex> guard(p->get_lock());

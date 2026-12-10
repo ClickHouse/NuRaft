@@ -668,8 +668,22 @@ int32 raft_server::get_quorum_for_election() {
 int32 raft_server::get_quorum_for_commit() {
     ptr<raft_params> params = ctx_->get_params();
     int32 num_voting_members = get_num_voting_members();
+    // A leaving voter counts until it has left: it can still elect with the
+    // configuration before its removal.
+    int32 num_voters = num_voting_members;
+    if ( srv_to_leave_ &&
+         !srv_to_leave_->is_learner() &&
+         !srv_to_leave_->is_new_joiner() ) {
+        num_voters++;
+    }
+    // Receivers are left out only with two voters that both have to vote,
+    // where the leader alone meets every election.
+    bool exclude_receivers =
+        params->exclude_snp_receiver_from_quorum_ &&
+        num_voters == 2 &&
+        get_quorum_for_election() == 1;
 
-    if (params->exclude_snp_receiver_from_quorum_){
+    if (exclude_receivers) {
         // If the option is on, exclude any voting member who is
         // receiving a snapshot.
         for_each_voting_members([&](const ptr<peer>& p, int32_t) {

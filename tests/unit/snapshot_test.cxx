@@ -264,6 +264,312 @@ int snapshot_basic_test() {
     return 0;
 }
 
+// The voters, how many of them (the last ones) receive a snapshot, whether
+// S1 excludes them, the custom commit and election quorums of S1 (0: the
+// default), and the number of follower acks S1 needs to commit. An
+// `acks_to_commit` above the healthy follower count means S1 never commits
+// within the test.
+struct SnpReceiverQuorumCase {
+    size_t num_voters;
+    size_t num_receivers;
+    bool exclude_receivers;
+    int32 custom_commit_quorum;
+    int32 custom_election_quorum;
+    size_t acks_to_commit;
+};
+
+static const SnpReceiverQuorumCase snp_receiver_quorum_cases[] = {
+    {2, 1, true, 0, 0, 0},
+    {3, 2, true, 0, 0, 1},
+    {4, 1, true, 0, 0, 2},
+    {4, 3, true, 0, 0, 2},
+    {5, 2, true, 0, 0, 2},
+    {5, 4, true, 0, 0, 2},
+    {5, 2, true, 2, 0, 1},
+    {5, 2, true, 4, 0, 3},
+    {5, 2, true, 4, 2, 3},
+    {5, 1, true, 5, 1, 4},
+    {5, 2, true, 0, 4, 2},
+    {5, 2, false, 0, 2, 2},
+    {5, 0, true, 0, 2, 2},
+    {2, 1, true, 0, 1, 1},
+    {2, 0, true, 0, 0, 1},
+    {2, 1, false, 0, 0, 1},
+};
+
+static ptr<raft_result> append_one(RaftPkg& leader) {
+    std::string test_msg = "test";
+    ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
+    msg->put(test_msg);
+    return leader.raftServer->append_entries( {msg} );
+}
+
+// S1 excludes the voters receiving a snapshot from the commit quorum, and
+// commits a new entry exactly at the follower ack the case expects.
+int snapshot_receivers_keep_commit_quorum_test(size_t variant) {
+    const SnpReceiverQuorumCase& tc = snp_receiver_quorum_cases[variant];
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::vector< ptr<RaftPkg> > servers;
+    std::vector<RaftPkg*> pkgs;
+    for (size_t ii = 1; ii <= tc.num_voters; ++ii) {
+        servers.push_back( cs_new<RaftPkg>( f_base, (int)ii,
+                                            "S" + std::to_string(ii) ) );
+        pkgs.push_back( servers.back().get() );
+    }
+    RaftPkg& s1 = *pkgs[0];
+    // The healthy followers are pkgs[1 .. num_healthy].
+    size_t num_healthy = tc.num_voters - 1 - tc.num_receivers;
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    for (RaftPkg* pp: pkgs) {
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        if (pp == &s1) {
+            param.exclude_snp_receiver_from_quorum_ = tc.exclude_receivers;
+            param.custom_commit_quorum_size_ = tc.custom_commit_quorum;
+            param.custom_election_quorum_size_ = tc.custom_election_quorum;
+        }
+        pp->raftServer->update_params(param);
+    }
+
+    CHK_Z( append_and_replicate(s1, pkgs, 0, 6) );
+    CHK_NONNULL( s1.fNet->getLastSnapshot(s1.raftServer.get()).get() );
+
+    for (size_t ii = num_healthy + 1; ii < tc.num_voters; ++ii) {
+        s1.fNet->setPeerSnapshotSyncNeeded(s1.raftServer.get(),
+                                           pkgs[ii]->myId, true);
+        s1.fNet->setPeerNextLogIdx(s1.raftServer.get(), pkgs[ii]->myId, 1);
+    }
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    // Nothing is ever delivered to a receiver, so it keeps its snapshot
+    // request pending and stays excluded.
+    for (size_t ii = 1; ii < tc.num_voters; ++ii) {
+        bool receiver = ii > num_healthy;
+        CHK_EQ( receiver, s1.fNet->hasPeerSnapshotSyncCtx(s1.raftServer.get(),
+                                                          pkgs[ii]->myId) );
+    }
+    for (size_t ii = 1; ii <= num_healthy; ++ii) {
+        CHK_GT( drain_peer(s1, pkgs[ii]->myEndpoint, 10), -1 );
+    }
+
+    CHK_TRUE( append_one(s1)->get_accepted() );
+    ulong new_idx = s1.raftServer->get_last_log_idx();
+    for (size_t acks = 0; acks <= num_healthy; ++acks) {
+        if (acks > 0) {
+            // The new entry to the next healthy follower, and its ack.
+            CHK_TRUE( s1.fNet->execReqResp(pkgs[acks]->myEndpoint) );
+        }
+        if (acks >= tc.acks_to_commit) {
+            CHK_GTEQ( s1.raftServer->get_target_committed_log_idx(), new_idx );
+        } else {
+            CHK_GT( new_idx, s1.raftServer->get_target_committed_log_idx() );
+        }
+        if (acks > 0) {
+            CHK_GT( drain_peer(s1, pkgs[acks]->myEndpoint, 10), -1 );
+        }
+    }
+    for (size_t ii = num_healthy + 1; ii < tc.num_voters; ++ii) {
+        CHK_TRUE( s1.fNet->hasPeerSnapshotSyncCtx(s1.raftServer.get(),
+                                                  pkgs[ii]->myId) );
+    }
+
+    for (size_t ii = 1; ii < tc.num_voters; ++ii) {
+        s1.fNet->makeReqFailAll(pkgs[ii]->myEndpoint);
+    }
+    for (RaftPkg* pp: pkgs) {
+        pp->raftServer->shutdown();
+    }
+    f_base->destroy();
+
+    return 0;
+}
+
+// The ack at which S1 commits a removal while a voter receives a snapshot.
+int snapshot_receivers_keep_commit_quorum_on_removal_test(size_t variant) {
+    struct RemovalCase {
+        size_t num_voters;
+        int32 custom_commit_quorum;
+        int32 custom_election_quorum;
+        size_t acks_to_commit;
+    };
+    static const RemovalCase cases[] = {
+        {3, 0, 0, 1},
+        {5, 0, 0, 2},
+        {5, 4, 2, 3},
+    };
+    const RemovalCase& tc = cases[variant];
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::vector< ptr<RaftPkg> > servers;
+    std::vector<RaftPkg*> pkgs;
+    for (size_t ii = 1; ii <= tc.num_voters; ++ii) {
+        servers.push_back( cs_new<RaftPkg>( f_base, (int)ii,
+                                            "S" + std::to_string(ii) ) );
+        pkgs.push_back( servers.back().get() );
+    }
+    RaftPkg& s1 = *pkgs[0];
+    RaftPkg& receiver = *pkgs[tc.num_voters - 2];
+    RaftPkg& leaving = *pkgs[tc.num_voters - 1];
+    // The healthy followers are pkgs[1 .. num_healthy].
+    size_t num_healthy = tc.num_voters - 3;
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    for (RaftPkg* pp: pkgs) {
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        if (pp == &s1) {
+            param.exclude_snp_receiver_from_quorum_ = true;
+            param.custom_commit_quorum_size_ = tc.custom_commit_quorum;
+            param.custom_election_quorum_size_ = tc.custom_election_quorum;
+        }
+        pp->raftServer->update_params(param);
+    }
+
+    CHK_Z( append_and_replicate(s1, pkgs, 0, 6) );
+    CHK_NONNULL( s1.fNet->getLastSnapshot(s1.raftServer.get()).get() );
+
+    s1.fNet->setPeerSnapshotSyncNeeded(s1.raftServer.get(),
+                                       receiver.myId, true);
+    s1.fNet->setPeerNextLogIdx(s1.raftServer.get(), receiver.myId, 1);
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    CHK_TRUE( s1.fNet->hasPeerSnapshotSyncCtx(s1.raftServer.get(),
+                                              receiver.myId) );
+    for (size_t ii = 1; ii <= num_healthy; ++ii) {
+        CHK_GT( drain_peer(s1, pkgs[ii]->myEndpoint, 10), -1 );
+    }
+    CHK_GT( drain_peer(s1, leaving.myEndpoint, 10), -1 );
+
+    CHK_TRUE( s1.raftServer->remove_srv(leaving.myId)->get_accepted() );
+    ptr<req_msg> leave_req = s1.fNet->getFirstPendingReq(leaving.myEndpoint);
+    CHK_NONNULL( leave_req.get() );
+    CHK_EQ( (int)msg_type::leave_cluster_request, (int)leave_req->get_type() );
+    CHK_TRUE( s1.fNet->execReqResp(leaving.myEndpoint) );
+    ulong conf_idx = s1.raftServer->get_last_log_idx();
+    CHK_EQ( (int)log_val_type::conf,
+            (int)s1.getTestMgr()->load_log_store()->entry_at(conf_idx)
+                                                 ->get_val_type() );
+
+    for (size_t acks = 0; acks <= num_healthy; ++acks) {
+        if (acks > 0) {
+            // The removal entry to the next healthy follower, and its ack.
+            CHK_TRUE( s1.fNet->execReqResp(pkgs[acks]->myEndpoint) );
+        }
+        if (acks >= tc.acks_to_commit) {
+            CHK_GTEQ( s1.raftServer->get_target_committed_log_idx(), conf_idx );
+        } else {
+            CHK_GT( conf_idx, s1.raftServer->get_target_committed_log_idx() );
+        }
+        if (acks > 0) {
+            CHK_GT( drain_peer(s1, pkgs[acks]->myEndpoint, 10), -1 );
+        }
+    }
+    CHK_TRUE( s1.fNet->hasPeerSnapshotSyncCtx(s1.raftServer.get(),
+                                              receiver.myId) );
+
+    for (size_t ii = 1; ii < tc.num_voters; ++ii) {
+        s1.fNet->makeReqFailAll(pkgs[ii]->myEndpoint);
+    }
+    for (RaftPkg* pp: pkgs) {
+        pp->raftServer->shutdown();
+    }
+    f_base->destroy();
+
+    return 0;
+}
+
+// S2 receives a snapshot after S1 commits the removal of S3: S1 commits
+// alone only once S3 has left, also an entry it held back.
+int snapshot_receiver_waits_for_removed_server_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    for (RaftPkg* pp: pkgs) {
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        if (pp == &s1) {
+            param.exclude_snp_receiver_from_quorum_ = true;
+        }
+        pp->raftServer->update_params(param);
+    }
+
+    CHK_Z( append_and_replicate(s1, pkgs, 0, 6) );
+    CHK_NONNULL( s1.fNet->getLastSnapshot(s1.raftServer.get()).get() );
+    CHK_GT( drain_peer(s1, s2.myEndpoint, 10), -1 );
+    CHK_GT( drain_peer(s1, s3.myEndpoint, 10), -1 );
+
+    CHK_TRUE( s1.raftServer->remove_srv(3)->get_accepted() );
+    ptr<req_msg> leave_req = s1.fNet->getFirstPendingReq(s3.myEndpoint);
+    CHK_NONNULL( leave_req.get() );
+    CHK_EQ( (int)msg_type::leave_cluster_request, (int)leave_req->get_type() );
+    CHK_TRUE( s1.fNet->execReqResp(s3.myEndpoint) );
+    ulong conf_idx = s1.raftServer->get_last_log_idx();
+    CHK_EQ( (int)log_val_type::conf,
+            (int)s1.getTestMgr()->load_log_store()->entry_at(conf_idx)
+                                                 ->get_val_type() );
+    CHK_GT( conf_idx, s1.raftServer->get_target_committed_log_idx() );
+
+    CHK_TRUE( s1.fNet->execReqResp(s2.myEndpoint) );
+    CHK_GTEQ( s1.raftServer->get_target_committed_log_idx(), conf_idx );
+    CHK_GT( drain_peer(s1, s2.myEndpoint, 10), -1 );
+    CHK_Z( wait_for_sm_exec({&s1, &s2}, COMMIT_TIMEOUT_SEC) );
+    CHK_GTEQ( s2.raftServer->get_committed_log_idx(), conf_idx );
+    CHK_NULL( s1.raftServer->get_config()->get_server(3).get() );
+    CHK_NONNULL( s1.fNet->getSrvToLeave(s1.raftServer.get()).get() );
+
+    s1.fNet->setPeerSnapshotSyncNeeded(s1.raftServer.get(), s2.myId, true);
+    s1.fNet->setPeerNextLogIdx(s1.raftServer.get(), s2.myId, 1);
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    CHK_TRUE( s1.fNet->hasPeerSnapshotSyncCtx(s1.raftServer.get(), s2.myId) );
+
+    CHK_TRUE( append_one(s1)->get_accepted() );
+    ulong x_idx = s1.raftServer->get_last_log_idx();
+    CHK_NONNULL( s1.fNet->getSrvToLeave(s1.raftServer.get()).get() );
+    CHK_GT( x_idx, s1.raftServer->get_target_committed_log_idx() );
+
+    for (size_t ii = 0; ii < 10; ++ii) {
+        if (!s1.fNet->getPeer(s1.raftServer.get(), 3)) break;
+        if (!s1.fNet->getNumPendingReqs(s3.myEndpoint)) {
+            s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+        }
+        CHK_TRUE( s1.fNet->execReqResp(s3.myEndpoint) );
+    }
+    CHK_NULL( s1.fNet->getSrvToLeave(s1.raftServer.get()).get() );
+    CHK_NULL( s1.fNet->getPeer(s1.raftServer.get(), 3).get() );
+    CHK_TRUE( s1.fNet->hasPeerSnapshotSyncCtx(s1.raftServer.get(), s2.myId) );
+
+    // With no new write, the next heartbeat commits the held-back entry.
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    CHK_GTEQ( s1.raftServer->get_target_committed_log_idx(), x_idx );
+
+    CHK_TRUE( append_one(s1)->get_accepted() );
+    CHK_GTEQ( s1.raftServer->get_target_committed_log_idx(),
+              s1.raftServer->get_last_log_idx() );
+
+    s1.fNet->makeReqFailAll(s2.myEndpoint);
+    s1.fNet->makeReqFailAll(s3.myEndpoint);
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+    f_base->destroy();
+
+    return 0;
+}
+
 // Counts the `ServerJoinFailed` callbacks of S1, and makes S5 decline
 // the next `s5_snp_declines` snapshot objects.
 static std::atomic<int> s1_join_failed_count(0);
@@ -6453,6 +6759,18 @@ int main(int argc, char* argv[]) {
 
     ts.doTest( "snapshot basic test",
                snapshot_basic_test );
+
+    ts.doTest( "snapshot receivers keep commit quorum test",
+               snapshot_receivers_keep_commit_quorum_test,
+               TestRange<size_t>({0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
+                                  14, 15}) );
+
+    ts.doTest( "snapshot receivers keep commit quorum on removal test",
+               snapshot_receivers_keep_commit_quorum_on_removal_test,
+               TestRange<size_t>({0, 1, 2}) );
+
+    ts.doTest( "snapshot receiver waits for removed server test",
+               snapshot_receiver_waits_for_removed_server_test );
 
     ts.doTest( "snapshot new member restart test",
                snapshot_new_member_restart_test );

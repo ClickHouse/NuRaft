@@ -603,6 +603,14 @@ public:
      * not be counted in quorum. It is useful when there are only two servers
      * in the cluster. Once the follower is receiving snapshot, the
      * leader cannot make any progress.
+     *
+     * The option applies only with two voters that both have to vote in an
+     * election. Both servers must use the same `custom_election_quorum_size_`
+     * and `auto_adjust_quorum_for_small_cluster_`: the leader checks only its
+     * own election quorum. A membership change to or from two voters is not
+     * covered until every server has applied it, as a server that has not
+     * can still elect with the configuration before it. With more voters,
+     * the commit quorum stays the one without the option.
      */
     bool exclude_snp_receiver_from_quorum_;
 
