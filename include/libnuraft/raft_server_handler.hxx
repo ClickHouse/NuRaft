@@ -100,6 +100,13 @@ protected:
     }
 
     /**
+     * Gets the number of stale peers (for testing).
+     */
+    static size_t get_num_stale_peers(raft_server* srv) {
+        return srv->get_num_stale_peers();
+    }
+
+    /**
      * Gets the remaining self-removal timeout steps (for testing).
      */
     static int32 get_steps_to_down(raft_server* srv) {
