@@ -139,6 +139,52 @@ int blocking_commit_timeout_result_test() {
     return 0;
 }
 
+// A commit thread can wake `wait_for_sm_exec` late, from a check it made
+// before this wait started, and a condition variable can wake it
+// spuriously. Such a wake-up must not end the wait while a server has not
+// executed its committed logs.
+int wait_for_sm_exec_early_wakeup_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers(pkgs) );
+    CHK_Z( make_group(pkgs) );
+
+    raft_params params = s1.raftServer->get_current_params();
+    params.return_method_ = raft_params::async_handler;
+    s1.raftServer->update_params(params);
+
+    // S1 commits an entry, but does not execute it yet.
+    s1.raftServer->pause_state_machine_execution();
+    CHK_TRUE( append_one(s1, 4)->get_accepted() );
+    s1.fNet->execReqResp();
+    s1.fNet->execReqResp();
+    CHK_GT( s1.raftServer->get_target_committed_log_idx(),
+            s1.raftServer->get_committed_log_idx() );
+
+    // Wake the wait before S1 executes the entry, then let S1 execute it.
+    std::thread waker([&]() {
+        TestSuite::sleep_ms(100);
+        ea_wait_for_commit.invoke();
+        TestSuite::sleep_ms(100);
+        s1.raftServer->resume_state_machine_execution();
+    });
+    int rc = wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC);
+    waker.join();
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+    f_base->destroy();
+
+    CHK_Z( rc );
+    return 0;
+}
+
 int make_group_test() {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -7912,6 +7958,9 @@ int main(int argc, char** argv) {
 
     ts.doTest( "blocking commit timeout result test",
                blocking_commit_timeout_result_test );
+
+    ts.doTest( "wait for sm exec early wakeup test",
+               wait_for_sm_exec_early_wakeup_test );
 
     ts.doTest( "init options test",
                init_options_test );

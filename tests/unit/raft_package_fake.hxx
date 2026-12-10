@@ -207,18 +207,24 @@ static int ATTR_UNUSED wait_for_sm_exec(const std::vector<RaftPkg*>& pkgs,
         pkgs_to_watch.clear();
     });
 
-    ea_wait_for_commit.reset();
-    commit_done = false;
-    if (check_pkgs()) {
-        // Already executed even before sleeping.
-        return 0;
+    // Only `check_pkgs` decides. A wake-up only makes the wait check again:
+    // a commit thread can wake it late, from a check that it made before
+    // this wait started, and the condition variable can wake it spuriously.
+    TestSuite::Timer timer(timeout_sec * 1000);
+    while (true) {
+        // Reset before the check, so that a callback after the check
+        // wakes the wait below.
+        ea_wait_for_commit.reset();
+        commit_done = false;
+        if (check_pkgs()) {
+            return 0;
+        }
+        if (timer.timeout()) {
+            return -1;
+        }
+        // Bounded, so that a wake-up lost in a race costs at most this.
+        ea_wait_for_commit.wait_ms(100);
     }
-    ea_wait_for_commit.wait_ms(timeout_sec * 1000);
-
-    if (commit_done) {
-        return 0;
-    }
-    return -1;
 }
 
 static cb_func::ReturnCode ATTR_UNUSED cb_default(
