@@ -339,6 +339,11 @@ void nuraft_global_mgr::commit_worker_loop(ptr<worker_handle> handle) {
         p_tr("execute commit by global worker, queue length %zu", queue_length);
         bool finished_in_time =
             target->commit_in_bg_exec(config_.max_scheduling_unit_ms_, is_initial_commit_exec);
+        // The pass can raise the notify target.
+        if (target->sm_commit_notifier_target_idx_ >
+                target->sm_commit_notifier_notified_idx_) {
+            target->scan_sm_commit_and_notify(target->sm_commit_notifier_target_idx_);
+        }
         if (!finished_in_time) {
             // Commit took too long time and aborted in the middle.
             // Put this server to queue again.
