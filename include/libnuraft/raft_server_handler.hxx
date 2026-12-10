@@ -100,6 +100,13 @@ protected:
     }
 
     /**
+     * Gets the number of stale peers (for testing).
+     */
+    static size_t get_num_stale_peers(raft_server* srv) {
+        return srv->get_num_stale_peers();
+    }
+
+    /**
      * Gets the remaining self-removal timeout steps (for testing).
      */
     static int32 get_steps_to_down(raft_server* srv) {
@@ -168,6 +175,13 @@ protected:
                                 ptr<resp_msg>& resp,
                                 ptr<rpc_exception>& err) {
         srv->handle_ext_resp(resp, err);
+    }
+
+    /// Invokes the peer response handler (for testing).
+    static void handle_peer_resp(raft_server* srv,
+                                 ptr<resp_msg>& resp,
+                                 ptr<rpc_exception>& err) {
+        srv->handle_peer_resp(resp, err);
     }
 
     /// Gets the server currently being added to the cluster (for testing).

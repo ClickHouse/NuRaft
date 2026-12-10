@@ -496,9 +496,8 @@ void snapshot_io_mgr::async_io_loop() {
                             elem->raft_->srv_to_join_ == elem->dst_ &&
                             elem->dst_->get_snapshot_sync_ctx() == elem->sync_ctx_ ) {
                     // If it is joing the server (not in the peer list),
-                    // enable HB temporarily to retry the request.
+                    // the heartbeat task of the join retries the request.
                     elem->raft_->srv_to_join_snp_retry_required_ = true;
-                    elem->raft_->enable_hb_for_peer(*elem->raft_->srv_to_join_);
                 } else {
                     // This means this server has been removed from the cluster,
                     // but a stale snapshot request is still in the queue.
@@ -522,6 +521,12 @@ void snapshot_io_mgr::async_io_loop() {
                      ", term %" PRIu64,
                      dst_id, obj_idx, snp_log_idx, snp_log_term);
                 request_guard.clear_context_if_current();
+                continue;
+            }
+            if (!elem->sync_ctx_->is_async_snapshot_request_in_progress()) {
+                p_tr("drop snapshot request for peer %d, ended before it was "
+                     "sent, object %" PRIu64, dst_id, obj_idx);
+                request_guard.disarm();
                 continue;
             }
 

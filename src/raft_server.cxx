@@ -358,6 +358,10 @@ raft_server::~raft_server() {
                                 std::chrono::milliseconds(10),
                                 [this](){ return commit_bg_stopped_.load(); } );
     cancel_schedulers();
+    // The heartbeat task of a join is bound to this server.
+    if (srv_to_join_) {
+        reset_srv_to_join();
+    }
     delete bg_append_ea_;
     delete ea_sm_commit_exec_in_progress_;
     delete ea_follower_log_append_;
@@ -382,6 +386,11 @@ void raft_server::update_params(const raft_params& new_params) {
 
     ptr<raft_params> clone = cs_new<raft_params>(new_params);
     ctx_->set_params(clone);
+    if ( clone->custom_commit_quorum_size_ != 1 ||
+         clone->custom_election_quorum_size_ != 1 ) {
+        // The quorum the automatic adjustment wrote is replaced.
+        quorum_auto_adjusted_ = false;
+    }
     apply_and_log_current_params();
 
     update_rand_timeout();
@@ -668,15 +677,13 @@ int32 raft_server::get_quorum_for_commit() {
         get_quorum_for_election() == 1;
 
     if (exclude_receivers) {
-        // If the option is on, exclude any peer who is
-        // receiving snapshot.
-        for (auto& entry: peers_) {
-            ptr<peer>& p = entry.second;
-            if ( num_voting_members &&
-                 p->get_snapshot_sync_ctx() ) {
+        // If the option is on, exclude any voting member who is
+        // receiving a snapshot.
+        for_each_voting_members([&](const ptr<peer>& p, int32_t) {
+            if (num_voting_members && p->get_snapshot_sync_ctx()) {
                 num_voting_members--;
             }
-        }
+        });
     }
 
     if ( params->custom_commit_quorum_size_ <= 0 ||
@@ -796,19 +803,70 @@ void raft_server::for_each_voting_members(
     }
 }
 
+void raft_server::restore_auto_adjusted_quorum(const char* reason) {
+    if (!quorum_auto_adjusted_) return;
+    p_wn("%s, restore quorum with default value", reason);
+    ptr<raft_params> clone = cs_new<raft_params>(*ctx_->get_params());
+    clone->custom_commit_quorum_size_ = 0;
+    clone->custom_election_quorum_size_ = 0;
+    ctx_->set_params(clone);
+    quorum_auto_adjusted_ = false;
+}
+
 size_t raft_server::get_num_stale_peers() {
-    // Check the number of peers lagging more than `stale_log_gap_`.
+    // Check the number of voting members lagging more than `stale_log_gap_`.
     if (leader_ != id_) return 0;
 
     size_t count = 0;
-    for (auto& entry: peers_) {
-        ptr<peer>& pp = entry.second;
+    for_each_voting_members([&](const ptr<peer>& pp, int32_t) {
         if ( get_last_log_idx() > pp->get_last_accepted_log_idx() +
                                   ctx_->get_params()->stale_log_gap_ ) {
             count++;
         }
-    }
+    });
     return count;
+}
+
+// Add and remove requests carry no destination, so they are never refused.
+static bool get_refusal_type(msg_type req_type, msg_type& resp_type) {
+    switch (req_type) {
+    case msg_type::request_vote_request:
+        resp_type = msg_type::request_vote_response;
+        return true;
+    case msg_type::append_entries_request:
+        resp_type = msg_type::append_entries_response;
+        return true;
+    case msg_type::sync_log_request:
+        resp_type = msg_type::sync_log_response;
+        return true;
+    case msg_type::join_cluster_request:
+        resp_type = msg_type::join_cluster_response;
+        return true;
+    case msg_type::leave_cluster_request:
+        resp_type = msg_type::leave_cluster_response;
+        return true;
+    case msg_type::install_snapshot_request:
+        resp_type = msg_type::install_snapshot_response;
+        return true;
+    case msg_type::ping_request:
+        resp_type = msg_type::ping_response;
+        return true;
+    case msg_type::pre_vote_request:
+        resp_type = msg_type::pre_vote_response;
+        return true;
+    case msg_type::priority_change_request:
+    case msg_type::priority_change_request_v2:
+        resp_type = msg_type::priority_change_response;
+        return true;
+    case msg_type::reconnect_request:
+        resp_type = msg_type::reconnect_response;
+        return true;
+    case msg_type::custom_notification_request:
+        resp_type = msg_type::custom_notification_response;
+        return true;
+    default:
+        return false;
+    }
 }
 
 ptr<resp_msg> raft_server::process_req(req_msg& req,
@@ -853,6 +911,19 @@ ptr<resp_msg> raft_server::process_req(req_msg& req,
     if (stopping_) {
         p_wn("stopping, return null");
         return nullptr;
+    }
+
+    // An append from this server goes on to the misbehaving message callback.
+    msg_type resp_type;
+    if ( req.get_dst() != id_ &&
+         !( req.get_type() == msg_type::append_entries_request &&
+            req.get_src() == id_ ) &&
+         get_refusal_type(req.get_type(), resp_type) ) {
+        p_wn( "refuse %s from %d to server %d, my id %d",
+              msg_type_to_string(req.get_type()).c_str(),
+              req.get_src(), req.get_dst(), id_ );
+        return cs_new<resp_msg>( state_->get_term(), resp_type, id_,
+                                 req.get_src(), log_store_->next_slot() );
     }
 
     if ( req.get_type() == msg_type::append_entries_request ||
@@ -991,6 +1062,39 @@ bool raft_server::is_stale_rpc_result(ptr<resp_msg>& resp,
     return true;
 }
 
+// A peer object names an endpoint, and a server of another ID can run there.
+bool raft_server::is_resp_from_other_server(ptr<resp_msg>& resp) {
+    ptr<peer> source_peer = resp ? resp->get_peer() : nullptr;
+    if (!source_peer) return false;
+    if (resp->get_src() == source_peer->get_id()) {
+        source_peer->reset_other_server_responses();
+        return false;
+    }
+
+    int32 num_resps = source_peer->inc_other_server_responses();
+    int32 limit = raft_server::raft_limits_.response_limit_;
+    if (num_resps < limit) {
+        p_wn("ignore %s from server %d at the endpoint of server %d, "
+             "close the connection",
+             msg_type_to_string(resp->get_type()).c_str(),
+             resp->get_src(), source_peer->get_id());
+    } else if (num_resps == limit) {
+        p_wn("too verbose responses from other servers at the endpoint of "
+             "server %d, will suppress it from now",
+             source_peer->get_id());
+    }
+
+    // As on an RPC error, the next request connects again. A background
+    // snapshot request sent through this client gets only stale replies
+    // now, and one not sent yet is dropped.
+    source_peer->close_rpc(resp->get_rpc_client_id());
+    ptr<snapshot_sync_ctx> sync_ctx = source_peer->get_snapshot_sync_ctx();
+    if (sync_ctx) {
+        sync_ctx->finish_async_snapshot_request();
+    }
+    return true;
+}
+
 void raft_server::handle_peer_resp(ptr<resp_msg>& resp, ptr<rpc_exception>& err) {
     recur_lock(lock_);
     if (stopping_) {
@@ -1019,6 +1123,9 @@ void raft_server::handle_peer_resp(ptr<resp_msg>& resp, ptr<rpc_exception>& err)
     }
 
     if (is_stale_rpc_result(resp, err)) {
+        return;
+    }
+    if (is_resp_from_other_server(resp)) {
         return;
     }
     if (err) {
@@ -1867,16 +1974,7 @@ void raft_server::become_follower() {
         pre_vote_.quorum_reject_count_ = 0;
         pre_vote_.no_response_failure_count_ = 0;
 
-        if ( params->auto_adjust_quorum_for_small_cluster_ &&
-             peers_.size() == 1 &&
-             params->custom_commit_quorum_size_ == 1 ) {
-            p_wn("became 2-node cluster's follower, "
-                 "restore quorum with default value");
-            ptr<raft_params> clone = cs_new<raft_params>(*params);
-            clone->custom_commit_quorum_size_ = 0;
-            clone->custom_election_quorum_size_ = 0;
-            ctx_->set_params(clone);
-        }
+        restore_auto_adjusted_quorum("became follower");
 
         // Drain all pending callback functions.
         drop_all_pending_commit_elems();
@@ -2015,12 +2113,8 @@ void raft_server::handle_ext_resp(ptr<resp_msg>& resp, ptr<rpc_exception>& err) 
         return;
     }
 
-    // A peer object names an endpoint, and a server of another ID can run
-    // there. Its reply is dropped, and a join to that endpoint cannot succeed.
-    if (resp && source_peer && resp->get_src() != source_peer->get_id()) {
-        p_wn("ignore %s from server %d at the endpoint of server %d",
-             msg_type_to_string(resp->get_type()).c_str(),
-             resp->get_src(), source_peer->get_id());
+    // A join to an endpoint where another server answers cannot succeed.
+    if (is_resp_from_other_server(resp)) {
         if (source_peer == srv_to_join_) {
             end_join();
         }
@@ -2037,8 +2131,7 @@ void raft_server::handle_ext_resp(ptr<resp_msg>& resp, ptr<rpc_exception>& err) 
     if ( !resp->get_accepted() &&
          resp->get_term() > state_->get_term() &&
          srv_to_join_ &&
-         source_peer == srv_to_join_ &&
-         resp->get_src() == srv_to_join_->get_id() ) {
+         source_peer == srv_to_join_ ) {
         p_wn( "server %d refused %s with a higher term %" PRIu64
               ", my term %" PRIu64 ", step down",
               resp->get_src(),
@@ -2109,11 +2202,10 @@ void raft_server::handle_ext_resp_err(rpc_exception& err) {
             }
             bool timed_out = check_snapshot_timeout(srv_to_join_);
             if (!timed_out) {
-                // Enable temp HB to retry snapshot.
                 p_wn("sending snapshot to joining server %d failed, "
-                     "retry with temp heartbeat", srv_to_join_->get_id());
+                     "retry with the heartbeat task of the join",
+                     srv_to_join_->get_id());
                 srv_to_join_snp_retry_required_ = true;
-                enable_hb_for_peer(*srv_to_join_);
             } else {
                 p_wn("sending snapshot to joining server %d failed after "
                      "its transfer timed out, abandon the join",
@@ -2177,13 +2269,17 @@ void raft_server::on_retryable_req_err(ptr<peer>& p, ptr<req_msg>& req) {
             srv_config::deserialize( *p->get_config().serialize() );
         if ( !p->recreate_rpc(s_config, *ctx_, true) ||
              p->need_to_reconnect() ) {
+            // The heartbeat task of the join ends it when it stalls.
             p_wn("cannot connect to the new coming server (%d)", p->get_id());
-            handle_join_leave_rpc_err(req->get_type(), p);
             return;
         }
     }
     if (p->make_busy()) {
-        p->send_req(p, req, ex_resp_handler_);
+        if (p == srv_to_join_) {
+            send_to_srv_to_join(req);
+        } else {
+            p->send_req(p, req, ex_resp_handler_);
+        }
     } else {
         p_er("retry request %d failed: peer %d is busy",
              req->get_type(), p->get_id());

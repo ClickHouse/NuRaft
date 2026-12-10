@@ -31,7 +31,8 @@ namespace nuraft {
 void peer::send_req( ptr<peer> myself,
                      ptr<req_msg>& req,
                      rpc_handler& handler,
-                     bool streaming )
+                     bool streaming,
+                     uint64_t timeout_ms )
 {
     if (abandoned_) {
         p_er("peer %d has been shut down, cannot send request",
@@ -81,7 +82,7 @@ void peer::send_req( ptr<peer> myself,
                       std::placeholders::_2 );
     if (rpc_local) {
         myself->bytes_in_flight_add(req_size_bytes);
-        rpc_local->send(req, h);
+        rpc_local->send(req, h, timeout_ms);
     }
 }
 
@@ -222,22 +223,8 @@ void peer::handle_rpc_result( ptr<peer> myself,
         {   std::lock_guard<std::mutex> l(rpc_protector_);
             uint64_t cur_rpc_id = rpc_ ? rpc_->get_id() : 0;
             if (cur_rpc_id == my_rpc_client_id) {
-                rpc_.reset();
-                uint64_t last_streamed_log_idx = get_last_streamed_log_idx();
-                reset_stream();
-                if (last_streamed_log_idx) {
-                    p_in("stop stream mode for peer %d at idx: %" PRIu64 "",
-                         get_id(), last_streamed_log_idx);
-                }
-                reset_stale_rpc_responses();
-                reset_bytes_in_flight();
+                close_rpc_locked();
                 try_set_free(req->get_type(), streaming);
-
-                // On disconnection, reset `snapshot_sync_is_needed` flag.
-                // The first request on the next connection will re-check
-                // the flag.
-                set_snapshot_sync_is_needed(false);
-                reset_cnt_backward_log_probe();
 
             } else {
                 // WARNING (MONSTOR-9378):
@@ -270,6 +257,31 @@ void peer::handle_rpc_result( ptr<peer> myself,
                 }
             }
         }
+    }
+}
+
+void peer::close_rpc_locked() {
+    rpc_.reset();
+    uint64_t last_streamed_log_idx = get_last_streamed_log_idx();
+    reset_stream();
+    if (last_streamed_log_idx) {
+        p_in("stop stream mode for peer %d at idx: %" PRIu64 "",
+             get_id(), last_streamed_log_idx);
+    }
+    reset_stale_rpc_responses();
+    reset_bytes_in_flight();
+
+    // On disconnection, reset `snapshot_sync_is_needed` flag.
+    // The first request on the next connection will re-check
+    // the flag.
+    set_snapshot_sync_is_needed(false);
+    reset_cnt_backward_log_probe();
+}
+
+void peer::close_rpc(uint64_t rpc_client_id) {
+    std::lock_guard<std::mutex> l(rpc_protector_);
+    if (rpc_ && rpc_->get_id() == rpc_client_id) {
+        close_rpc_locked();
     }
 }
 

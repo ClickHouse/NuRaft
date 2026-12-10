@@ -743,6 +743,659 @@ int promotion_waits_for_leave_test() {
     return 0;
 }
 
+// The kind of peer S3 is for S1. `NO_NON_VOTER`: S3 is not in the group.
+static const size_t LEARNER = 0;
+static const size_t LEAVING = 1;
+static const size_t NEW_JOINER = 2;
+static const size_t NO_NON_VOTER = 3;
+
+// Delivers the requests of `from` to `to` one at a time, until none is
+// pending or `max` are delivered. Returns the number of deliveries.
+static size_t deliver_to(RaftPkg& from, const std::string& to, size_t max) {
+    size_t count = 0;
+    while (count < max && from.fNet->getNumPendingReqs(to)) {
+        from.fNet->execReqResp(to);
+        count++;
+    }
+    return count;
+}
+
+static void fail_pending_requests(const std::vector<RaftPkg*>& pkgs) {
+    for (RaftPkg* src: pkgs) {
+        for (RaftPkg* dst: pkgs) {
+            if (src != dst) src->fNet->makeReqFailAll(dst->myEndpoint);
+        }
+    }
+}
+
+static ptr<raft_result> append_one(RaftPkg& leader) {
+    std::string test_msg = "test";
+    ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
+    msg->put(test_msg);
+    return leader.raftServer->append_entries( {msg} );
+}
+
+// S1 makes S3 a learner and commits the change.
+static int make_s3_learner(RaftPkg& s1, const std::vector<RaftPkg*>& pkgs) {
+    CHK_TRUE( s1.raftServer->flip_learner_flag(3, true)->get_accepted() );
+    ulong flip_idx = s1.raftServer->get_last_log_idx();
+    for (size_t ii = 0; ii < 5; ++ii) {
+        if (s1.raftServer->get_target_committed_log_idx() >= flip_idx) break;
+        s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+        s1.fNet->execReqResp();
+        s1.fNet->execReqResp();
+    }
+    CHK_GTEQ( s1.raftServer->get_target_committed_log_idx(), flip_idx );
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+
+    CHK_TRUE( s1.raftServer->get_srv_config(3)->is_learner() );
+    CHK_TRUE( s1.fNet->getPeer(s1.raftServer.get(), 3)->is_learner() );
+    CHK_EQ( 2, s1.fNet->getNumVotingMembers(s1.raftServer.get()) );
+    return 0;
+}
+
+// S1 removes S3 and commits the removal config with S2 only. S3 is not
+// told, so S1 keeps it in its peers as the server to leave.
+static int remove_s3_kept(RaftPkg& s1) {
+    CHK_TRUE( s1.raftServer->remove_srv(3)->get_accepted() );
+    // The leave request, and the response accepting it.
+    CHK_TRUE( s1.fNet->execReqResp("S3") );
+    ptr<cluster_config> removal =
+        s1.fNet->getUncommittedConfig(s1.raftServer.get());
+    CHK_NONNULL( removal.get() );
+    CHK_NULL( removal->get_server(3).get() );
+
+    deliver_to(s1, "S2", 10);
+    CHK_EQ( removal->get_log_idx(),
+            s1.raftServer->get_target_committed_log_idx() );
+    CHK_Z( wait_for_sm_exec({&s1}, COMMIT_TIMEOUT_SEC) );
+
+    ptr<peer> to_leave = s1.fNet->getSrvToLeave(s1.raftServer.get());
+    CHK_NONNULL( to_leave.get() );
+    CHK_EQ( 3, to_leave->get_id() );
+    CHK_NONNULL( s1.fNet->getPeer(s1.raftServer.get(), 3).get() );
+    CHK_NULL( s1.raftServer->get_config()->get_server(3).get() );
+    CHK_EQ( 2, s1.fNet->getNumVotingMembers(s1.raftServer.get()) );
+    return 0;
+}
+
+// S1 adds S3 as a new joiner and commits the change with S2 only. Nothing
+// is delivered to S3 after the join response.
+static int add_s3_new_joiner(RaftPkg& s1, RaftPkg& s2, RaftPkg& s3) {
+    CHK_TRUE( s1.raftServer->add_srv( *s3.getTestMgr()->get_srv_config() )
+                  ->get_accepted() );
+    // The join request, and the response: S1 appends the config adding S3.
+    CHK_TRUE( s1.fNet->execReqResp("S3") );
+    ptr<cluster_config> join =
+        s1.fNet->getUncommittedConfig(s1.raftServer.get());
+    CHK_NONNULL( join.get() );
+    CHK_NONNULL( join->get_server(3).get() );
+    CHK_TRUE( join->get_server(3)->is_new_joiner() );
+
+    deliver_to(s1, "S2", 10);
+    CHK_GTEQ( s1.raftServer->get_target_committed_log_idx(),
+              join->get_log_idx() );
+    CHK_Z( wait_for_sm_exec({&s1, &s2}, COMMIT_TIMEOUT_SEC) );
+
+    ptr<peer> joiner = s1.fNet->getPeer(s1.raftServer.get(), 3);
+    CHK_NONNULL( joiner.get() );
+    CHK_TRUE( joiner->is_new_joiner() );
+    CHK_EQ( 2, s1.fNet->getNumVotingMembers(s1.raftServer.get()) );
+    return 0;
+}
+
+static bool is_s3_new_joiner(RaftPkg& s1) {
+    ptr<peer> p = s1.fNet->getPeer(s1.raftServer.get(), 3);
+    return p && p->is_new_joiner();
+}
+
+// S3 is a learner, the server being removed or a new joiner, and receives a
+// snapshot. The commit quorum of S1 and S2 must not change.
+int non_voter_snapshot_keeps_commit_quorum_test(size_t kind) {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    if (kind == NEW_JOINER) {
+        CHK_Z( make_group( {&s1, &s2} ) );
+    } else {
+        CHK_Z( make_group( pkgs ) );
+    }
+
+    for (RaftPkg* pp: pkgs) {
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        if (kind == NEW_JOINER) {
+            param.use_new_joiner_type_ = true;
+        }
+        if (pp == &s1) {
+            param.exclude_snp_receiver_from_quorum_ = true;
+        }
+        pp->raftServer->update_params(param);
+    }
+
+    if (kind == LEARNER) {
+        CHK_Z( make_s3_learner(s1, pkgs) );
+    }
+
+    // S3 falls behind the start of S1's log.
+    for (size_t ii = 0; ii < 10; ++ii) {
+        CHK_TRUE( append_one(s1)->get_accepted() );
+        deliver_to(s1, "S2", 10);
+    }
+    CHK_Z( wait_for_sm_exec({&s1, &s2}, COMMIT_TIMEOUT_SEC) );
+    CHK_GT( s1.getTestMgr()->load_log_store()->start_index(),
+            s3.raftServer->get_last_log_idx() + 1 );
+    if (kind != NEW_JOINER) {
+        CHK_EQ( (size_t)1, s1.fNet->getNumPendingReqs("S3") );
+    }
+
+    if (kind == LEAVING) {
+        // The leave request waits until S3 is not busy.
+        CHK_TRUE( s1.raftServer->remove_srv(3)->get_accepted() );
+    } else if (kind == NEW_JOINER) {
+        CHK_Z( add_s3_new_joiner(s1, s2, s3) );
+        s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    }
+
+    // S3's append (a new joiner: snapshot) request, then (`LEAVING`) the
+    // leave request.
+    size_t num_deliveries = kind == LEAVING ? 2 : 1;
+    for (size_t ii = 0; ii < num_deliveries; ++ii) {
+        CHK_TRUE( s1.fNet->execReqResp("S3") );
+    }
+    CHK_TRUE( s1.fNet->hasPeerSnapshotSyncCtx(s1.raftServer.get(), 3) );
+    ulong removal_idx = 0;
+    if (kind == LEAVING) {
+        ptr<peer> to_leave = s1.fNet->getSrvToLeave(s1.raftServer.get());
+        CHK_NONNULL( to_leave.get() );
+        CHK_EQ( 3, to_leave->get_id() );
+        ptr<cluster_config> removal =
+            s1.fNet->getUncommittedConfig(s1.raftServer.get());
+        CHK_NONNULL( removal.get() );
+        CHK_NULL( removal->get_server(3).get() );
+        removal_idx = removal->get_log_idx();
+    }
+
+    // Nothing is delivered: S1 cannot commit without S2.
+    CHK_TRUE( append_one(s1)->get_accepted() );
+    ulong new_idx = s1.raftServer->get_last_log_idx();
+    CHK_EQ( kind == NEW_JOINER, is_s3_new_joiner(s1) );
+    CHK_GT( new_idx, s1.raftServer->get_target_committed_log_idx() );
+    if (kind == LEAVING) {
+        CHK_GT( removal_idx, s1.raftServer->get_target_committed_log_idx() );
+    }
+
+    deliver_to(s1, "S2", 10);
+    CHK_EQ( new_idx, s1.raftServer->get_target_committed_log_idx() );
+    CHK_Z( wait_for_sm_exec({&s1, &s2}, COMMIT_TIMEOUT_SEC) );
+
+    // S2 is a voter: while it receives a snapshot, S1 commits alone.
+    s1.fNet->setPeerSnapshotSyncNeeded(s1.raftServer.get(), 2, true);
+    s1.fNet->setPeerNextLogIdx(s1.raftServer.get(), 2, 1);
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    CHK_TRUE( s1.fNet->hasPeerSnapshotSyncCtx(s1.raftServer.get(), 2) );
+    CHK_TRUE( append_one(s1)->get_accepted() );
+    ulong voter_snp_idx = s1.raftServer->get_last_log_idx();
+    CHK_EQ( kind == NEW_JOINER, is_s3_new_joiner(s1) );
+    CHK_EQ( voter_snp_idx, s1.raftServer->get_target_committed_log_idx() );
+
+    fail_pending_requests(pkgs);
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+// A learner, the server being removed or a new joiner that lags behind is
+// not a stale peer.
+int non_voter_is_not_a_stale_peer_test(size_t kind) {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    if (kind == NEW_JOINER) {
+        CHK_Z( make_group( {&s1, &s2} ) );
+    } else {
+        CHK_Z( make_group( pkgs ) );
+    }
+
+    for (RaftPkg* pp: pkgs) {
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        if (kind == NEW_JOINER) {
+            param.use_new_joiner_type_ = true;
+        }
+        // Avoid snapshot.
+        param.reserved_log_items_ = 1000;
+        param.snapshot_distance_ = 1000;
+        if (pp == &s1) {
+            param.stale_log_gap_ = 3;
+        }
+        pp->raftServer->update_params(param);
+    }
+
+    if (kind == LEARNER) {
+        CHK_Z( make_s3_learner(s1, pkgs) );
+    } else if (kind == LEAVING) {
+        CHK_Z( remove_s3_kept(s1) );
+    } else {
+        CHK_Z( add_s3_new_joiner(s1, s2, s3) );
+    }
+
+    // From here, nothing is delivered to S3.
+    for (size_t ii = 0; ii < 5; ++ii) {
+        CHK_TRUE( append_one(s1)->get_accepted() );
+        deliver_to(s1, "S2", 10);
+    }
+    ulong last_idx = s1.raftServer->get_last_log_idx();
+    CHK_EQ( last_idx, s1.fNet->getPeerLastAcceptedLogIdx(s1.raftServer.get(), 2) );
+    CHK_GT( last_idx,
+            s1.fNet->getPeerLastAcceptedLogIdx(s1.raftServer.get(), 3) + 3 );
+    CHK_EQ( kind == NEW_JOINER, is_s3_new_joiner(s1) );
+    CHK_EQ( (size_t)0, s1.fNet->getNumStalePeers(s1.raftServer.get()) );
+
+    // S2 lags behind too.
+    for (size_t ii = 0; ii < 5; ++ii) {
+        CHK_TRUE( append_one(s1)->get_accepted() );
+    }
+    CHK_EQ( kind == NEW_JOINER, is_s3_new_joiner(s1) );
+    CHK_EQ( (size_t)1, s1.fNet->getNumStalePeers(s1.raftServer.get()) );
+
+    fail_pending_requests(pkgs);
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+// With `track_peers_sm_commit_idx_`, a learner, the server being removed or a
+// new joiner whose state machine lags behind does not hold back the result
+// of a write, while a voter does.
+int non_voter_does_not_hold_back_result_test(size_t kind) {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    if (kind == NEW_JOINER) {
+        CHK_Z( make_group( {&s1, &s2} ) );
+    } else {
+        CHK_Z( make_group( pkgs ) );
+    }
+
+    // For a new joiner, S1 sends at most this many entries in one request.
+    const int max_append = 10;
+    for (RaftPkg* pp: pkgs) {
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        param.track_peers_sm_commit_idx_ = true;
+        // Avoid snapshot.
+        param.reserved_log_items_ = 1000;
+        param.snapshot_distance_ = 1000;
+        if (kind == NEW_JOINER) {
+            param.use_new_joiner_type_ = true;
+            if (pp == &s1) {
+                param.max_append_size_ = max_append;
+            }
+        }
+        pp->raftServer->update_params(param);
+    }
+
+    // Every follower reports its state machine commit index.
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    for (size_t ii = 0; ii < 3; ++ii) {
+        s1.fNet->execReqResp();
+    }
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    if (kind != NEW_JOINER) {
+        CHK_GT( s1.fNet->getPeer(s1.raftServer.get(), 3)->get_sm_committed_idx(),
+                (uint64_t)0 );
+    }
+
+    if (kind == LEARNER) {
+        CHK_Z( make_s3_learner(s1, pkgs) );
+        s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+        for (size_t ii = 0; ii < 3; ++ii) {
+            s1.fNet->execReqResp();
+        }
+        CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+        // S3 keeps answering, but its state machine does not apply anything.
+        s3.raftServer->pause_state_machine_execution(1000);
+        CHK_TRUE( s3.raftServer->is_state_machine_execution_paused() );
+    } else if (kind == LEAVING) {
+        CHK_Z( remove_s3_kept(s1) );
+    } else {
+        // S3 joins behind S1 and S2, and catches up `max_append` entries at
+        // a time.
+        for (size_t ii = 0; ii < 25; ++ii) {
+            CHK_TRUE( append_one(s1)->get_accepted() );
+            deliver_to(s1, "S2", 10);
+        }
+        CHK_Z( add_s3_new_joiner(s1, s2, s3) );
+        // S1 finds where S3's log ends, then sends the first entries.
+        s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+        CHK_TRUE( s1.fNet->execReqResp("S3") );
+        CHK_TRUE( s1.fNet->execReqResp("S3") );
+        CHK_Z( wait_for_sm_exec({&s3}, COMMIT_TIMEOUT_SEC) );
+        // Its response reports what S3's state machine has applied.
+        CHK_TRUE( s1.fNet->execReqResp("S3") );
+        CHK_GT( s1.fNet->getPeer(s1.raftServer.get(), 3)->get_sm_committed_idx(),
+                (uint64_t)0 );
+        CHK_TRUE( is_s3_new_joiner(s1) );
+        CHK_GT( s1.raftServer->get_last_log_idx(),
+                s1.fNet->getPeerMatchedIdx(s1.raftServer.get(), 3) );
+    }
+
+    EventAwaiter ea;
+    ptr<raft_result> ret = append_one(s1);
+    CHK_TRUE( ret->get_accepted() );
+    ulong new_idx = s1.raftServer->get_last_log_idx();
+    raft_result::handler_type handler =
+        [&ea](ptr<buffer>&, ptr<std::exception>&) { ea.invoke(); };
+    ret->when_ready(handler);
+
+    if (kind == LEARNER) {
+        // The entry and the commit index, to S2 and S3.
+        for (size_t ii = 0; ii < 2; ++ii) {
+            s1.fNet->execReqResp();
+        }
+    } else {
+        deliver_to(s1, "S2", 10);
+    }
+    CHK_Z( wait_for_sm_exec({&s1, &s2}, COMMIT_TIMEOUT_SEC) );
+    CHK_EQ( new_idx, s1.raftServer->get_committed_log_idx() );
+
+    // S2 reports that its state machine has applied the entry.
+    deliver_to(s1, "S2", 10);
+    if (kind == LEARNER) {
+        deliver_to(s1, "S3", 4);
+        // S3 has every entry; its lagging state machine is no reason to send
+        // it another message.
+        CHK_EQ( s1.raftServer->get_last_log_idx(),
+                s1.fNet->getPeerMatchedIdx(s1.raftServer.get(), 3) );
+        CHK_Z( s1.fNet->getNumPendingReqs("S3") );
+    }
+    CHK_EQ( new_idx,
+            s1.fNet->getPeer(s1.raftServer.get(), 2)->get_sm_committed_idx() );
+    uint64_t s3_sm_idx =
+        s1.fNet->getPeer(s1.raftServer.get(), 3)->get_sm_committed_idx();
+    CHK_GT( s3_sm_idx, (uint64_t)0 );
+    CHK_GT( new_idx, s3_sm_idx );
+    if (kind == LEAVING) {
+        CHK_EQ( 3, s1.fNet->getSrvToLeave(s1.raftServer.get())->get_id() );
+    }
+    if (kind == NEW_JOINER) {
+        // Within `max_append_size_` of the commit index: not excluded as
+        // unhealthy.
+        CHK_GTEQ( s1.fNet->getPeerMatchedIdx(s1.raftServer.get(), 3) + max_append,
+                  s1.raftServer->get_committed_log_idx() );
+    }
+    CHK_EQ( kind == NEW_JOINER, is_s3_new_joiner(s1) );
+
+    ea.wait_ms(COMMIT_TIMEOUT_SEC * 1000);
+    CHK_TRUE( ret->has_result() );
+    CHK_EQ( cmd_result_code::OK, ret->get_result_code() );
+
+    // S2 is a voter: while its state machine lags, the result waits.
+    s2.raftServer->pause_state_machine_execution(1000);
+    CHK_TRUE( s2.raftServer->is_state_machine_execution_paused() );
+    EventAwaiter ea_voter;
+    ptr<raft_result> ret_voter = append_one(s1);
+    CHK_TRUE( ret_voter->get_accepted() );
+    ulong voter_idx = s1.raftServer->get_last_log_idx();
+    raft_result::handler_type handler_voter =
+        [&ea_voter](ptr<buffer>&, ptr<std::exception>&) { ea_voter.invoke(); };
+    ret_voter->when_ready(handler_voter);
+
+    deliver_to(s1, "S2", 10);
+    CHK_Z( wait_for_sm_exec({&s1}, COMMIT_TIMEOUT_SEC) );
+    CHK_EQ( voter_idx, s1.raftServer->get_committed_log_idx() );
+    deliver_to(s1, "S2", 10);
+    CHK_GT( voter_idx,
+            s1.fNet->getPeer(s1.raftServer.get(), 2)->get_sm_committed_idx() );
+    // A lagging voter keeps getting messages that report its progress.
+    CHK_EQ( s1.raftServer->get_last_log_idx(),
+            s1.fNet->getPeerMatchedIdx(s1.raftServer.get(), 2) );
+    CHK_GT( s1.fNet->getNumPendingReqs("S2"), 0 );
+    CHK_EQ( kind == NEW_JOINER, is_s3_new_joiner(s1) );
+    CHK_FALSE( ret_voter->has_result() );
+
+    s2.raftServer->resume_state_machine_execution();
+    CHK_Z( wait_for_sm_exec({&s1, &s2}, COMMIT_TIMEOUT_SEC) );
+    deliver_to(s1, "S2", 10);
+    CHK_EQ( voter_idx,
+            s1.fNet->getPeer(s1.raftServer.get(), 2)->get_sm_committed_idx() );
+    ea_voter.wait_ms(COMMIT_TIMEOUT_SEC * 1000);
+    CHK_TRUE( ret_voter->has_result() );
+    CHK_EQ( cmd_result_code::OK, ret_voter->get_result_code() );
+
+    if (kind == LEARNER) {
+        s3.raftServer->resume_state_machine_execution();
+    }
+
+    fail_pending_requests(pkgs);
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+// S1 stops answering S2. S2's pre-votes get no response until the automatic
+// adjustment for two voters sets quorum 1, and S2 then elects itself.
+static int s2_adjusts_quorum_and_leads(RaftPkg& s2) {
+    raft_params param = s2.raftServer->get_current_params();
+    param.auto_adjust_quorum_for_small_cluster_ = true;
+    // S1 stays behind the log of S2, so S2 as the leader does not take it
+    // for recovered.
+    param.stale_log_gap_ = 0;
+    s2.raftServer->update_params(param);
+    CHK_EQ( 2, s2.fNet->getNumVotingMembers(s2.raftServer.get()) );
+
+    const int32 rounds = raft_server::get_raft_limits().vote_limit_ + 3;
+    for (int32 ii = 0; ii < rounds && !s2.raftServer->is_leader(); ++ii) {
+        s2.fTimer->invoke( timer_task_type::election_timer );
+    }
+    CHK_TRUE( s2.raftServer->is_leader() );
+    CHK_EQ( 1, s2.raftServer->get_current_params().custom_commit_quorum_size_ );
+    CHK_EQ( 1, s2.raftServer->get_current_params().custom_election_quorum_size_ );
+    return 0;
+}
+
+static int launch_s1_s2_s3(RaftPkg& s1,
+                           RaftPkg& s2,
+                           RaftPkg& s3,
+                           size_t kind) {
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+    CHK_Z( launch_servers( pkgs ) );
+    if (kind == LEARNER) {
+        CHK_Z( make_group( pkgs ) );
+    } else {
+        CHK_Z( make_group( {&s1, &s2} ) );
+    }
+
+    for (RaftPkg* pp: pkgs) {
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        if (kind == NEW_JOINER) {
+            param.use_new_joiner_type_ = true;
+        }
+        pp->raftServer->update_params(param);
+    }
+
+    if (kind == LEARNER) {
+        CHK_Z( make_s3_learner(s1, pkgs) );
+    } else if (kind == NEW_JOINER) {
+        CHK_Z( add_s3_new_joiner(s1, s2, s3) );
+        CHK_TRUE( s2.fNet->getPeer(s2.raftServer.get(), 3)->is_new_joiner() );
+    }
+    CHK_TRUE( s1.raftServer->is_leader() );
+    return 0;
+}
+
+// S1 and S2 are the voters; S3 is not in the group, a learner or a new
+// joiner. A leader that steps down restores the quorum the automatic
+// adjustment for two voters set, also after the parameters were read and
+// written back, and only once.
+int non_voter_does_not_keep_adjusted_quorum_test(size_t kind) {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_s1_s2_s3(s1, s2, s3, kind) );
+    CHK_Z( s2_adjusts_quorum_and_leads(s2) );
+
+    raft_params param = s2.raftServer->get_current_params();
+    s2.raftServer->update_params(param);
+    CHK_EQ( 1, s2.raftServer->get_current_params().custom_commit_quorum_size_ );
+
+    s2.fNet->forceBecomeFollower(s2.raftServer.get());
+    CHK_EQ( 0, s2.raftServer->get_current_params().custom_commit_quorum_size_ );
+    CHK_EQ( 0, s2.raftServer->get_current_params().custom_election_quorum_size_ );
+
+    // The restored adjustment is over: a quorum of 1 set by hand now stays.
+    param = s2.raftServer->get_current_params();
+    param.custom_commit_quorum_size_ = 1;
+    param.custom_election_quorum_size_ = 1;
+    s2.raftServer->update_params(param);
+    s2.fNet->forceBecomeFollower(s2.raftServer.get());
+    CHK_EQ( 1, s2.raftServer->get_current_params().custom_commit_quorum_size_ );
+    CHK_EQ( 1, s2.raftServer->get_current_params().custom_election_quorum_size_ );
+
+    if (kind == NO_NON_VOTER) {
+        fail_pending_requests({&s1, &s2});
+    } else {
+        fail_pending_requests(pkgs);
+    }
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+// A quorum set by hand stays when the server steps down: 1 on a two-voter
+// leader (mode 0), or a commit and an election quorum of which at least one
+// is not 1, written over an automatic adjustment (modes 1 to 3).
+int hand_set_quorum_stays_test(size_t mode) {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+    CHK_TRUE( s1.raftServer->is_leader() );
+
+    const int32 commit_q[] = {1, 2, 2, 1};
+    const int32 election_q[] = {1, 2, 1, 2};
+    RaftPkg& leader = mode ? s2 : s1;
+    if (mode) {
+        CHK_Z( s2_adjusts_quorum_and_leads(s2) );
+    }
+
+    raft_params param = leader.raftServer->get_current_params();
+    param.auto_adjust_quorum_for_small_cluster_ = true;
+    param.custom_commit_quorum_size_ = commit_q[mode];
+    param.custom_election_quorum_size_ = election_q[mode];
+    leader.raftServer->update_params(param);
+
+    leader.fNet->forceBecomeFollower(leader.raftServer.get());
+    CHK_EQ( commit_q[mode],
+            leader.raftServer->get_current_params().custom_commit_quorum_size_ );
+    CHK_EQ( election_q[mode],
+            leader.raftServer->get_current_params().custom_election_quorum_size_ );
+
+    fail_pending_requests(pkgs);
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+// S2 leads with the adjusted quorum 1, and S3 is a learner. Once S2 makes
+// S3 a voter, the adjusted quorum does not stay for three voters.
+int adjusted_quorum_ends_when_voters_change_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_s1_s2_s3(s1, s2, s3, LEARNER) );
+    CHK_Z( s2_adjusts_quorum_and_leads(s2) );
+
+    // S2 commits the config entry of its term alone.
+    ulong leader_idx = s2.raftServer->get_last_log_idx();
+    for (size_t ii = 0; ii < 5; ++ii) {
+        if (s2.raftServer->get_committed_log_idx() >= leader_idx) break;
+        s2.fTimer->invoke( timer_task_type::heartbeat_timer );
+        s2.fNet->execReqResp("S3");
+        CHK_Z( wait_for_sm_exec({&s2}, COMMIT_TIMEOUT_SEC) );
+    }
+    CHK_GTEQ( s2.raftServer->get_committed_log_idx(), leader_idx );
+    CHK_EQ( 1, s2.raftServer->get_current_params().custom_commit_quorum_size_ );
+
+    CHK_TRUE( s2.raftServer->flip_learner_flag(3, false)->get_accepted() );
+    ulong flip_idx = s2.raftServer->get_last_log_idx();
+    for (size_t ii = 0; ii < 5; ++ii) {
+        if (s2.raftServer->get_target_committed_log_idx() >= flip_idx) break;
+        s2.fTimer->invoke( timer_task_type::heartbeat_timer );
+        s2.fNet->execReqResp("S3");
+    }
+    CHK_GTEQ( s2.raftServer->get_target_committed_log_idx(), flip_idx );
+    CHK_Z( wait_for_sm_exec({&s2}, COMMIT_TIMEOUT_SEC) );
+
+    CHK_FALSE( s2.raftServer->get_srv_config(3)->is_learner() );
+    CHK_EQ( 3, s2.fNet->getNumVotingMembers(s2.raftServer.get()) );
+    CHK_EQ( 0, s2.raftServer->get_current_params().custom_commit_quorum_size_ );
+    CHK_EQ( 0, s2.raftServer->get_current_params().custom_election_quorum_size_ );
+
+    fail_pending_requests(pkgs);
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
 int main(int argc, char** argv) {
     TestSuite ts(argc, argv);
 
@@ -774,6 +1427,29 @@ int main(int argc, char** argv) {
 
     ts.doTest( "promotion waits for leave test",
                promotion_waits_for_leave_test );
+
+    ts.doTest( "non voter snapshot keeps commit quorum test",
+               non_voter_snapshot_keeps_commit_quorum_test,
+               TestRange<size_t>({LEARNER, LEAVING, NEW_JOINER}) );
+
+    ts.doTest( "non voter is not a stale peer test",
+               non_voter_is_not_a_stale_peer_test,
+               TestRange<size_t>({LEARNER, LEAVING, NEW_JOINER}) );
+
+    ts.doTest( "non voter does not hold back result test",
+               non_voter_does_not_hold_back_result_test,
+               TestRange<size_t>({LEARNER, LEAVING, NEW_JOINER}) );
+
+    ts.doTest( "non voter does not keep adjusted quorum test",
+               non_voter_does_not_keep_adjusted_quorum_test,
+               TestRange<size_t>({NO_NON_VOTER, LEARNER, NEW_JOINER}) );
+
+    ts.doTest( "hand set quorum stays test",
+               hand_set_quorum_stays_test,
+               TestRange<size_t>({0, 1, 2, 3}) );
+
+    ts.doTest( "adjusted quorum ends when voters change test",
+               adjusted_quorum_ends_when_voters_change_test );
 
 #ifdef ENABLE_RAFT_STATS
     _msg("raft stats: ENABLED\n");

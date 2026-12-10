@@ -623,17 +623,16 @@ uint64_t raft_server::find_sm_commit_idx_to_notify() {
     commit_idx_list.reserve(16);
     commit_idx_list.push_back(sm_commit_index_);
 
-    for (auto& pp: peers_) {
-        uint64_t last_resp_time_ms = pp.second->get_resp_timer_us() / 1000;
-        if (is_excluded_from_quorum(*pp.second, last_resp_time_ms,
+    for_each_voting_members([&](const ptr<peer>& pp, int32_t resp_elapsed_ms) {
+        if (is_excluded_from_quorum(*pp, resp_elapsed_ms,
                                     expiry, required_log_idx)) {
-            continue;
+            return;
         }
-        if (pp.second->get_sm_committed_idx() == 0) {
-            continue;
+        if (pp->get_sm_committed_idx() == 0) {
+            return;
         }
-        commit_idx_list.push_back(pp.second->get_sm_committed_idx());
-    }
+        commit_idx_list.push_back(pp->get_sm_committed_idx());
+    });
     // Sort it (decending order).
     std::sort(commit_idx_list.begin(), commit_idx_list.end(),
               std::greater<uint64_t>());
@@ -1211,6 +1210,22 @@ void raft_server::reconfigure(const ptr<cluster_config>& new_config) {
     }
 
     set_config(new_config);
+
+    if (quorum_auto_adjusted_) {
+        auto voters = [](const cluster_config& conf) {
+            std::vector<int32> ids;
+            for (const ptr<srv_config>& s: conf.get_servers()) {
+                if (!s->is_learner() && !s->is_new_joiner()) {
+                    ids.push_back(s->get_id());
+                }
+            }
+            std::sort(ids.begin(), ids.end());
+            return ids;
+        };
+        if (voters(*cur_config) != voters(*new_config)) {
+            restore_auto_adjusted_quorum("voters changed");
+        }
+    }
 
     if ( uncommitted_config_ &&
          uncommitted_config_->get_log_idx() == new_config->get_log_idx() ) {
