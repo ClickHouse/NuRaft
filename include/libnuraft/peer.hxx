@@ -254,10 +254,13 @@ public:
         hb_interval_ = new_interval;
     }
 
+    // A non-zero `timeout_ms` bounds the connection, the send and the read
+    // of the response.
     void send_req(ptr<peer> myself,
                   ptr<req_msg>& req,
                   rpc_handler& handler,
-                  bool streaming = false);
+                  bool streaming = false,
+                  uint64_t timeout_ms = 0);
 
     void shutdown();
 

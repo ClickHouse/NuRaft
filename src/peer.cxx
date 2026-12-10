@@ -31,7 +31,8 @@ namespace nuraft {
 void peer::send_req( ptr<peer> myself,
                      ptr<req_msg>& req,
                      rpc_handler& handler,
-                     bool streaming )
+                     bool streaming,
+                     uint64_t timeout_ms )
 {
     if (abandoned_) {
         p_er("peer %d has been shut down, cannot send request",
@@ -81,7 +82,7 @@ void peer::send_req( ptr<peer> myself,
                       std::placeholders::_2 );
     if (rpc_local) {
         myself->bytes_in_flight_add(req_size_bytes);
-        rpc_local->send(req, h);
+        rpc_local->send(req, h, timeout_ms);
     }
 }
 

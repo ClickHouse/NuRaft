@@ -383,6 +383,12 @@ ptr<req_msg> FakeNetwork::getFirstPendingReq(const std::string& endpoint) {
     return conn->pendingReqs.begin()->req;
 }
 
+uint64_t FakeNetwork::getFirstPendingReqTimeout(const std::string& endpoint) {
+    ptr<FakeClient> conn = findClient(endpoint);
+    if (!conn || conn->pendingReqs.empty()) return 0;
+    return conn->pendingReqs.begin()->timeoutMs;
+}
+
 ptr<resp_msg> FakeNetwork::getFirstPendingResp(const std::string& endpoint) {
     ptr<FakeClient> conn = findClient(endpoint);
     if (!conn || conn->pendingResps.empty()) return nullptr;
@@ -420,7 +426,7 @@ FakeClient::~FakeClient() {}
 
 void FakeClient::send(ptr<req_msg>& req,
                       rpc_handler& when_done,
-                      uint64_t /*send_timeout_ms*/)
+                      uint64_t send_timeout_ms)
 {
     SimpleLogger* ll = motherNet->getBase()->getLogger();
     _log_info(ll, "got request %s -> %s, %s",
@@ -435,7 +441,9 @@ void FakeClient::send(ptr<req_msg>& req,
         when_done(rsp, exp);
         return;
     }
-    pendingReqs.push_back( FakeNetwork::ReqPkg(req, when_done) );
+    pendingReqs.push_back( FakeNetwork::ReqPkg(req, when_done, send_timeout_ms) );
+    std::function<void(ptr<req_msg>&)> hook = motherNet->getSendHook();
+    if (hook) hook(req);
 }
 
 void FakeClient::dropPackets() {

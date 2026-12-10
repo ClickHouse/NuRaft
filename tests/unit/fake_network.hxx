@@ -22,7 +22,9 @@ limitations under the License.
 #include "peer.hxx"
 #include "raft_server_handler.hxx"
 
+#include <functional>
 #include <map>
+#include <mutex>
 #include <unordered_map>
 
 class SimpleLogger;
@@ -42,11 +44,13 @@ public:
                 ptr<FakeNetworkBase>& _base);
 
     struct ReqPkg {
-        ReqPkg(ptr<req_msg>& _req, rpc_handler& _when_done)
-            : req(_req), whenDone(_when_done)
+        ReqPkg(ptr<req_msg>& _req, rpc_handler& _when_done,
+               uint64_t _timeout_ms = 0)
+            : req(_req), whenDone(_when_done), timeoutMs(_timeout_ms)
             {}
         ptr<req_msg> req;
         rpc_handler whenDone;
+        uint64_t timeoutMs;
     };
 
     struct RespPkg {
@@ -97,6 +101,9 @@ public:
     size_t getNumPendingResps(const std::string& endpoint);
 
     ptr<req_msg> getFirstPendingReq(const std::string& endpoint);
+
+    // The timeout that the first pending request was sent with.
+    uint64_t getFirstPendingReqTimeout(const std::string& endpoint);
 
     ptr<resp_msg> getFirstPendingResp(const std::string& endpoint);
 
@@ -226,6 +233,18 @@ public:
     void setFailSendsInline(bool to) { failSendsInline = to; }
 
     bool failsSendsInline() const { return failSendsInline; }
+
+    // Clients of this network call `hook` after queueing a request, on the
+    // thread that sends it.
+    void setSendHook(std::function<void(ptr<req_msg>&)> hook) {
+        std::lock_guard<std::mutex> l(sendHookLock);
+        sendHook = std::move(hook);
+    }
+
+    std::function<void(ptr<req_msg>&)> getSendHook() {
+        std::lock_guard<std::mutex> l(sendHookLock);
+        return sendHook;
+    }
 
     void stop();
 
@@ -568,6 +587,9 @@ private:
     std::list< ptr<FakeClient> > staleClients;
     bool online;
     bool failSendsInline;
+
+    std::mutex sendHookLock;
+    std::function<void(ptr<req_msg>&)> sendHook;
 };
 
 class FakeNetworkBase {

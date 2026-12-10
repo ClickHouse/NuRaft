@@ -271,7 +271,9 @@ public:
      * sync timeout (`snapshot_sync_ctx_timeout_` while the new server needs a
      * snapshot, else `response_limit_` heartbeats), or when its snapshot
      * transfer starts over more than `join_snapshot_attempt_limit_` times
-     * without getting further.
+     * without getting further. While a snapshot object is in flight, the
+     * join is not timed, so a new server that stops answering inside an
+     * object keeps the join until the next membership change.
      * `ServerJoinFailed` is then invoked with the server lock held, on the
      * thread of the response or timer that ended the join, or inside this
      * call, on the caller's thread, when this call finds the join stalled.
@@ -1282,6 +1284,10 @@ protected:
     // `true` if the join has not advanced within its sync timeout, or its
     // snapshot transfer started over too many times without getting further.
     bool is_join_stalled();
+    // The time in ms that the join may go without advancing.
+    ulong get_join_sync_timeout();
+    // Sends a request of the join to the new server.
+    void send_to_srv_to_join(ptr<req_msg>& req);
     // Resets `srv_to_join_`, then invokes `ServerJoinFailed`.
     void end_join();
     void enable_hb_for_peer(peer& p);
@@ -1819,7 +1825,7 @@ protected:
 
     /**
      * `true` if `sync_log_to_new_srv` needs to be called again upon
-     * a temporary heartbeat of the current join. Cleared when the join ends.
+     * the next heartbeat of the current join. Cleared when the join ends.
      */
     std::atomic<bool> srv_to_join_snp_retry_required_;
 

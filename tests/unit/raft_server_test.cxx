@@ -3612,10 +3612,15 @@ int declined_join_snapshot_test(size_t sync_done_at_tail)
     CHK_FALSE( resp->get_accepted() );
     CHK_EQ( tail_next, resp->get_next_idx() );
     CHK_NULL( resp->get_ctx().get() );
+    size_t num_hb_tasks =
+        s2.fTimer->getNumPendingTasks( timer_task_type::heartbeat_timer );
     CHK_TRUE( s2.fNet->handleRespFrom( s1_addr ) );
 
-    // S2 neither adds S1 nor takes the decline as S1's progress, and it
-    // sends the snapshot again from the start at the next heartbeat.
+    // S2 neither adds S1 nor takes the decline as S1's progress, and the
+    // heartbeat task of the join, already armed, sends the snapshot again
+    // from the start.
+    CHK_EQ( num_hb_tasks,
+            s2.fTimer->getNumPendingTasks( timer_task_type::heartbeat_timer ) );
     CHK_FALSE( s2.fNet->isConfigChanging( s2.raftServer.get() ) );
     CHK_NULL( s2.fNet->getUncommittedConfig( s2.raftServer.get() ).get() );
     CHK_EQ( s2_last, s2.raftServer->get_last_log_idx() );

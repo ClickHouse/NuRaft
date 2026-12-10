@@ -62,7 +62,9 @@ void raft_server::check_srv_to_leave_timeout() {
     }
 }
 
-// Only the heartbeat task of the current join retries its snapshot read.
+// The heartbeat task of the current join runs until the join stores its
+// config. It ends the join when it stalls, and retries a snapshot request
+// that failed or was declined.
 void raft_server::handle_join_hb_timeout(ulong join_seq, int32 srv_id) {
     recur_lock(lock_);
 
@@ -75,25 +77,37 @@ void raft_server::handle_join_hb_timeout(ulong join_seq, int32 srv_id) {
         p_in("heartbeat task of an ended join of server %d, ignore it", srv_id);
         return;
     }
-    if (!srv_to_join_snp_retry_required_) return;
+    // The join stored its config.
+    if (!srv_to_join_->is_hb_enabled()) return;
 
-    p_in("retrying snapshot read for server %d", srv_id);
-    // A failed send may not have dropped its client yet.
-    ptr<srv_config> s_config =
-        srv_config::deserialize( *srv_to_join_->get_config().serialize() );
-    srv_to_join_->recreate_rpc(s_config, *ctx_, true);
-
-    // No client could be created.
-    if (srv_to_join_->need_to_reconnect()) {
-        if (is_join_stalled()) {
-            end_join();
-            return;
-        }
-        p_in("no rpc client for server %d yet, retry later", srv_id);
-        enable_hb_for_peer(*srv_to_join_);
+    // Nothing advances the join while its snapshot object is in flight, so it
+    // is not timed then: a new server that stops answering inside an object
+    // keeps the join until the next membership change.
+    bool object_in_flight = srv_to_join_->get_snapshot_sync_ctx() &&
+                            !srv_to_join_snp_retry_required_;
+    if (!object_in_flight && is_join_stalled()) {
+        end_join();
         return;
     }
-    sync_log_to_new_srv(0);
+
+    if (srv_to_join_snp_retry_required_) {
+        p_in("retrying snapshot sync for server %d", srv_id);
+        // A failed send may not have dropped its client yet.
+        ptr<srv_config> s_config =
+            srv_config::deserialize( *srv_to_join_->get_config().serialize() );
+        srv_to_join_->recreate_rpc(s_config, *ctx_, true);
+        if (srv_to_join_->need_to_reconnect()) {
+            p_in("no rpc client for server %d yet, retry later", srv_id);
+        } else {
+            sync_log_to_new_srv(0);
+            if ( !srv_to_join_ || join_seq != srv_to_join_seq_ ||
+                 !srv_to_join_->is_hb_enabled() ) {
+                return;
+            }
+        }
+    }
+    schedule_task( srv_to_join_->get_hb_task(),
+                   ctx_->get_params()->heart_beat_interval_ );
 }
 
 void raft_server::handle_hb_timeout(int32 srv_id) {

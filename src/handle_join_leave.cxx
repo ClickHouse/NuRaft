@@ -101,6 +101,7 @@ ptr<resp_msg> raft_server::handle_add_srv_req(req_msg& req) {
     srv_to_join_snp_best_ = 0;
     srv_to_join_snp_attempts_ = 0;
     srv_to_join_progress_timer_.reset();
+    enable_hb_for_peer(*srv_to_join_);
     invite_srv_to_join_cluster();
     resp->accept(log_store_->next_slot());
     return resp;
@@ -214,21 +215,35 @@ bool raft_server::is_join_stalled() {
     }
 
     ulong stalled_ms = srv_to_join_progress_timer_.get_us() / 1000;
-
-    // The new server needs a snapshot while the largest log index that it
-    // reported is below the log start.
-    ulong sync_timeout = (ulong)raft_limits_.response_limit_ *
-                         ctx_->get_params()->heart_beat_interval_;
-    if ( srv_to_join_log_idx_ &&
-         srv_to_join_log_idx_ < log_store_->start_index() ) {
-        sync_timeout = (ulong)get_snapshot_sync_ctx_timeout();
-    }
-
+    ulong sync_timeout = get_join_sync_timeout();
     if (stalled_ms <= sync_timeout) return false;
     p_wn("adding server (%d) has not advanced for %" PRIu64 " ms, "
          "sync timeout %" PRIu64 " ms, abandon the join",
          srv_to_join_->get_id(), stalled_ms, sync_timeout);
     return true;
+}
+
+ulong raft_server::get_join_sync_timeout() {
+    // The new server needs a snapshot while the largest log index that it
+    // reported is below the log start.
+    if ( srv_to_join_log_idx_ &&
+         srv_to_join_log_idx_ < log_store_->start_index() ) {
+        return (ulong)get_snapshot_sync_ctx_timeout();
+    }
+    return (ulong)raft_limits_.response_limit_ *
+           ctx_->get_params()->heart_beat_interval_;
+}
+
+// Nothing advances the join while its request is in flight, so the read of
+// an invitation or a log sync response fails when the join would stall.
+void raft_server::send_to_srv_to_join(ptr<req_msg>& req) {
+    uint64_t timeout_ms = 0;
+    if (req->get_type() != msg_type::install_snapshot_request) {
+        ulong stalled_ms = srv_to_join_progress_timer_.get_us() / 1000;
+        ulong sync_timeout = get_join_sync_timeout();
+        timeout_ms = (sync_timeout > stalled_ms) ? sync_timeout - stalled_ms : 1;
+    }
+    srv_to_join_->send_req(srv_to_join_, req, ex_resp_handler_, false, timeout_ms);
 }
 
 void raft_server::end_join() {
@@ -263,7 +278,7 @@ void raft_server::invite_srv_to_join_cluster() {
     req->log_entries().push_back
         ( cs_new<log_entry>
           ( state_->get_term(), c_conf->serialize(), log_val_type::conf ) );
-    srv_to_join_->send_req(srv_to_join_, req, ex_resp_handler_);
+    send_to_srv_to_join(req);
     p_in("sent join request to peer %d, %s",
          srv_to_join_->get_id(),
          srv_to_join_->get_endpoint().c_str());
@@ -483,6 +498,8 @@ void raft_server::sync_log_to_new_srv(ulong start_idx) {
         new_conf->set_async_replication
                   ( cur_conf->is_async_replication() );
 
+        // Stops the heartbeat task of the join.
+        srv_to_join_->enable_hb(false);
         store_config_entry(new_conf);
         config_changing_ = true;
         uncommitted_config_ = new_conf;
@@ -504,9 +521,8 @@ void raft_server::sync_log_to_new_srv(ulong start_idx) {
                                         quick_commit_index_,
                                         succeeded_out );
         if (!succeeded_out) {
-            // If reading snapshot fails, enable HB temporarily to retry it.
+            // The heartbeat task of the join retries the read.
             srv_to_join_snp_retry_required_ = true;
-            enable_hb_for_peer(*srv_to_join_);
             return;
         }
 
@@ -531,7 +547,7 @@ void raft_server::sync_log_to_new_srv(ulong start_idx) {
         // Dispatch on what was built, not on the IO mode: only the snapshot branch
         // defers to the IO thread, and nothing enqueues a log pack with
         // `snapshot_io_mgr`, so keying this on the mode dropped the log-pack request.
-        srv_to_join_->send_req(srv_to_join_, req, ex_resp_handler_);
+        send_to_srv_to_join(req);
     } else if (params->use_bg_thread_for_snapshot_io_) {
         // `create_sync_snapshot_req` queued the read; the IO thread sends it.
         snapshot_io_mgr::instance().invoke();
