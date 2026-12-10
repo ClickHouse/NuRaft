@@ -597,6 +597,12 @@ public:
      * counted in quorum. It is useful when there are only two servers
      * in the cluster. Once the follower is receiving snapshot, the
      * leader cannot make any progress.
+     *
+     * The option applies only with two voters that both have to vote in an
+     * election, and not until a removed server has left. With more voters,
+     * a server that has not applied a membership change can still elect
+     * with the configuration before it, so the commit quorum stays the one
+     * without the option.
      */
     bool exclude_snp_receiver_from_quorum_;
 
