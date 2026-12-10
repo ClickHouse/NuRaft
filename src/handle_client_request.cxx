@@ -224,10 +224,11 @@ ptr<resp_msg> raft_server::handle_cli_req(req_msg& req,
         log_store_->end_of_append_batch(last_idx - num_entries + 1, num_entries);
     }
 
+    ptr<commit_ret_elem> elem = nullptr;
     if (!get_config()->is_async_replication()) {
         // Sync replication:
         //   Set callback function for `last_idx`.
-        ptr<commit_ret_elem> elem = cs_new<commit_ret_elem>();
+        elem = cs_new<commit_ret_elem>();
         elem->idx_ = last_idx;
         elem->result_code_ = cmd_result_code::TIMEOUT;
 
@@ -281,7 +282,17 @@ ptr<resp_msg> raft_server::handle_cli_req(req_msg& req,
     cb_func::Param param(id_, leader_);
     param.ctx = &last_idx;
     CbReturnCode rc = ctx_->cb_func_.call(cb_func::AppendLogs, &param);
-    if (rc == CbReturnCode::ReturnNull) return nullptr;
+    if (rc == CbReturnCode::ReturnNull) {
+        if (resp->has_cb()) {
+            // Blocking mode: nobody waits for the result, as after a timeout.
+            auto_lock(commit_ret_elems_lock_);
+            elem->callback_invoked_ = true;
+            if (elem->result_code_ != cmd_result_code::TIMEOUT) {
+                commit_ret_elems_.erase(elem->idx_);
+            }
+        }
+        return nullptr;
+    }
 
     size_t sleep_us = debugging_options::get_instance()
                       .handle_cli_req_sleep_us_.load(std::memory_order_relaxed);

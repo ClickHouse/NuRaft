@@ -76,6 +76,7 @@ public:
         ptr<buffer> ret = buffer::alloc(sizeof(ulong));
         buffer_serializer bs(ret);
         bs.put_u64(log_idx);
+        commitResults[log_idx] = ret;
         return ret;
     }
 
@@ -433,6 +434,14 @@ public:
         return entry->second;
     }
 
+    // The buffer `commit` returned for `log_idx`, if anybody still holds it.
+    ptr<buffer> getHeldCommitResult(ulong log_idx) const {
+        std::lock_guard<std::mutex> ll(dataLock);
+        auto entry = commitResults.find(log_idx);
+        if (entry == commitResults.end()) return nullptr;
+        return entry->second.lock();
+    }
+
     void truncateData(ulong log_idx_upto) {
         auto entry = preCommits.lower_bound(log_idx_upto);
         preCommits.erase(entry, preCommits.end());
@@ -500,6 +509,7 @@ private:
     uint64_t numRollbacksWithoutPreCommit = 0;
     uint64_t numRepeatedPreCommits = 0;
     std::map<uint64_t, ptr<buffer>> commits;
+    std::map<uint64_t, std::weak_ptr<buffer>> commitResults;
     // Objects of the snapshot in transfer, see `keepReceivedSnapshotApart`.
     std::map<uint64_t, ptr<buffer>> receivedCommits;
     std::list<uint64_t> rollbacks;
