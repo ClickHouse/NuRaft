@@ -173,6 +173,28 @@ static ptr<buffer> make_resp_appendix_ctx(uint8_t order) {
     return ctx;
 }
 
+// Runs the requests of `leader`, with a heartbeat every 10 rounds, until the
+// committed config of `leader` has server `srv_id`. The commit thread of
+// `leader` applies that config, so each round also waits for it. `after_step`,
+// if set, runs after each heartbeat and each round.
+static int run_until_in_config(RaftPkg& leader,
+                               int srv_id,
+                               size_t max_rounds = 100,
+                               std::function<int()> after_step = nullptr) {
+    for (size_t ii = 0; ii < max_rounds; ++ii) {
+        if (leader.raftServer->get_config()->get_server(srv_id)) return 0;
+        if (ii % 10 == 9) {
+            leader.fTimer->invoke( timer_task_type::heartbeat_timer );
+            if (after_step) CHK_Z( after_step() );
+        }
+        leader.fNet->execReqResp();
+        if (after_step) CHK_Z( after_step() );
+        CHK_Z( wait_for_sm_exec({&leader}, COMMIT_TIMEOUT_SEC) );
+    }
+    CHK_NONNULL( leader.raftServer->get_config()->get_server(srv_id).get() );
+    return 0;
+}
+
 static int append_and_replicate(RaftPkg& leader,
                                 const std::vector<RaftPkg*>& pkgs,
                                 size_t begin,
@@ -630,11 +652,7 @@ int stalled_join_ends_test() {
     CHK_TRUE( s4.raftServer->is_receiving_snapshot() );
     CHK_NONNULL( s1.fNet->getServerToJoin(s1.raftServer.get()).get() );
     CHK_EQ( 0, s1_join_failed_count.load() );
-    for (size_t ii = 0; ii < 100 && !s1.raftServer->get_config()->get_server(4); ++ii) {
-        if (ii % 10 == 9) s1.fTimer->invoke( timer_task_type::heartbeat_timer );
-        s1.fNet->execReqResp();
-    }
-    CHK_NONNULL( s1.raftServer->get_config()->get_server(4).get() );
+    CHK_Z( run_until_in_config(s1, 4) );
     pkgs.push_back(&s4);
     s1.fTimer->invoke( timer_task_type::heartbeat_timer );
     for (size_t ii = 0; ii < 5; ++ii) {
@@ -849,11 +867,7 @@ int stalled_join_ends_test() {
             s1.raftServer->flip_learner_flag(2, true)->get_result_code() );
     s1.fTimer->invoke( timer_task_type::heartbeat_timer );
     CHK_NONNULL( s1.fNet->getServerToJoin(s1.raftServer.get()).get() );
-    for (size_t ii = 0; ii < 100 && !s1.raftServer->get_config()->get_server(5); ++ii) {
-        if (ii % 10 == 9) s1.fTimer->invoke( timer_task_type::heartbeat_timer );
-        s1.fNet->execReqResp();
-    }
-    CHK_NONNULL( s1.raftServer->get_config()->get_server(5).get() );
+    CHK_Z( run_until_in_config(s1, 5) );
     CHK_EQ( 9, s1_join_failed_count.load() );
 
     print_stats(pkgs);
@@ -934,11 +948,7 @@ int join_snapshot_restart_test() {
     }
     CHK_FALSE( s4.raftServer->is_receiving_snapshot() );
     CHK_NONNULL( s1.fNet->getServerToJoin(s1.raftServer.get()).get() );
-    for (size_t ii = 0; ii < 100 && !s1.raftServer->get_config()->get_server(4); ++ii) {
-        if (ii % 10 == 9) s1.fTimer->invoke( timer_task_type::heartbeat_timer );
-        s1.fNet->execReqResp();
-    }
-    CHK_NONNULL( s1.raftServer->get_config()->get_server(4).get() );
+    CHK_Z( run_until_in_config(s1, 4) );
     CHK_EQ( 0, s1_join_failed_count.load() );
     pkgs.push_back(&s4);
     s1.fTimer->invoke( timer_task_type::heartbeat_timer );
@@ -999,11 +1009,7 @@ int join_snapshot_restart_test() {
     // S7 cycles one time fewer, also with a failed send, so its join
     // completes.
     CHK_Z( cycle_ids(s7, attempt_limit + 1, true) );
-    for (size_t ii = 0; ii < 100 && !s1.raftServer->get_config()->get_server(7); ++ii) {
-        if (ii % 10 == 9) s1.fTimer->invoke( timer_task_type::heartbeat_timer );
-        s1.fNet->execReqResp();
-    }
-    CHK_NONNULL( s1.raftServer->get_config()->get_server(7).get() );
+    CHK_Z( run_until_in_config(s1, 7) );
     CHK_EQ( 2, s1_join_failed_count.load() );
     pkgs.push_back(&s7);
     s1.fTimer->invoke( timer_task_type::heartbeat_timer );
@@ -1016,11 +1022,7 @@ int join_snapshot_restart_test() {
     s5.getTestSm()->setSnpObjRestart(attempt_limit + 1);
     CHK_TRUE( s1.raftServer->add_srv(*s5.getTestMgr()->get_srv_config())
                   ->get_accepted() );
-    for (size_t ii = 0; ii < 100 && !s1.raftServer->get_config()->get_server(5); ++ii) {
-        if (ii % 10 == 9) s1.fTimer->invoke( timer_task_type::heartbeat_timer );
-        s1.fNet->execReqResp();
-    }
-    CHK_NONNULL( s1.raftServer->get_config()->get_server(5).get() );
+    CHK_Z( run_until_in_config(s1, 5) );
     CHK_EQ( 0, s5.getTestSm()->getSnpObjRestart() );
     CHK_EQ( 2, s1_join_failed_count.load() );
     pkgs.push_back(&s5);
@@ -1185,11 +1187,7 @@ int stale_join_heartbeat_test() {
     join_task->reset();
     join_task->execute();
     CHK_NONNULL( s1.fNet->getServerToJoin(s1.raftServer.get()).get() );
-    for (size_t ii = 0; ii < 100 && !s1.raftServer->get_config()->get_server(5); ++ii) {
-        if (ii % 10 == 9) s1.fTimer->invoke( timer_task_type::heartbeat_timer );
-        s1.fNet->execReqResp();
-    }
-    CHK_NONNULL( s1.raftServer->get_config()->get_server(5).get() );
+    CHK_Z( run_until_in_config(s1, 5) );
     CHK_EQ( 2, s1_join_failed_count.load() );
 
     print_stats(pkgs);
@@ -1298,15 +1296,7 @@ int join_snapshot_resp_before_io_batch_ends_test() {
     CHK_EQ( 1, s1.fNet->getNumPendingReqs(s5_addr) );
     CHK_EQ( next_obj, obj_idx(s1.fNet->getFirstPendingReq(s5_addr)) );
 
-    for (size_t ii = 0; ii < 1000 && !s1.raftServer->get_config()->get_server(5); ++ii) {
-        if (ii % 10 == 9) {
-            s1.fTimer->invoke( timer_task_type::heartbeat_timer );
-            CHK_Z( wait_for_io_thread() );
-        }
-        s1.fNet->execReqResp();
-        CHK_Z( wait_for_io_thread() );
-    }
-    CHK_NONNULL( s1.raftServer->get_config()->get_server(5).get() );
+    CHK_Z( run_until_in_config(s1, 5, 1000, wait_for_io_thread) );
     CHK_Z( s1_join_failed_count.load() );
 
     print_stats(pkgs);
