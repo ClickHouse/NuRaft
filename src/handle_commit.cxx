@@ -1050,17 +1050,7 @@ void raft_server::reconfigure(const ptr<cluster_config>& new_config) {
     for ( std::vector<ptr<srv_config>>::const_iterator it = srvs_added.begin();
           it != srvs_added.end(); ++it ) {
         ptr<srv_config> srv_added = *it;
-        timer_task<int32>::executor exec =
-            (timer_task<int32>::executor)
-            std::bind( &raft_server::handle_hb_timeout,
-                       this,
-                       std::placeholders::_1 );
-        ptr<peer> p = cs_new< peer,
-                              ptr<srv_config>&,
-                              context&,
-                              timer_task<int32>::executor&,
-                              ptr<logger>& >
-                            ( srv_added, *ctx_, exec, l_ );
+        ptr<peer> p = new_member_peer(srv_added);
         p->set_next_log_idx(log_store_->next_slot());
 
         str_buf << "add peer " << srv_added->get_id()

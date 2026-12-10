@@ -252,6 +252,12 @@ void raft_server::send_to_srv_to_join(ptr<req_msg>& req) {
     srv_to_join_->send_req(srv_to_join_, req, ex_resp_handler_, false, timeout_ms);
 }
 
+bool raft_server::reconnect_srv_to_join() {
+    ptr<srv_config> s_config =
+        srv_config::deserialize( *srv_to_join_->get_config().serialize() );
+    return srv_to_join_->recreate_rpc(s_config, *ctx_, true);
+}
+
 void raft_server::end_join() {
     int32 joiner_id = srv_to_join_->get_id();
     reset_srv_to_join();
@@ -315,34 +321,8 @@ ptr<resp_msg> raft_server::handle_join_cluster_req(req_msg& req) {
 
     ptr<cluster_config> c_config = cluster_config::deserialize(entries[0]->get_buf());
 
-    // Handle Race Condition: Simultaneous Add Server
-    // Problem: Two single-node clusters try to add each other at the same time.
-    // Both set srv_to_join_ (busy state) and send JoinRequests.
-    // When they receive the request from the other, they must decide who yields.
-
-    if (srv_to_join_) {
-        // Symmetry Breaking: the higher term wins, then the lower ID.
-        // A join from a lower term was refused above.
-        if (req.get_term() > state_->get_term() || id_ > req.get_src()) {
-            p_wn("Race condition detected: I (id %d, term %" PRIu64 ") am "
-                 "adding server %d, but detected incoming join request from "
-                 "%d with term %" PRIu64 ". "
-                 "Yielding (cancelling my operation) to join them.",
-                 id_, state_->get_term(), srv_to_join_->get_id(),
-                 req.get_src(), req.get_term());
-
-            // Cancel my attempt to add them, so I can become their follower.
-            reset_srv_to_join();
-        } else {
-            p_wn("Race condition detected: I (id %d) am adding server %d, "
-                 "and detected incoming join request from higher ID %d "
-                 "with my term. Rejecting them so they can yield and join me.",
-                 id_, srv_to_join_->get_id(), req.get_src());
-
-            // Reject their request. They yield when my join request reaches
-            // them.
-            return resp;
-        }
+    if (!yield_own_join(req)) {
+        return resp;
     }
 
     // MONSTOR-8244:
@@ -398,14 +378,51 @@ ptr<resp_msg> raft_server::handle_join_cluster_req(req_msg& req) {
     // The join request comes from the leader.
     hb_alive_ = true;
 
-    // Replace every retained peer at the membership boundary. In addition to
-    // RPC state, a peer contains leave flags, replication cursors, snapshot
-    // state, and heartbeat counters that must not cross into the new epoch.
-    // Old callbacks remain attached to detached, abandoned objects.
+    replace_peers_for_join(*c_config);
+
+    resp->accept( quick_commit_index_.load() + 1 );
+    return resp;
+}
+
+// Two single-node clusters can add each other at the same time: both set
+// `srv_to_join_` and send a join request. When one gets the request of the
+// other, the higher term wins, then the lower ID (a join from a lower term
+// was refused before). `false` if this server keeps adding the other server
+// and refuses `req`.
+bool raft_server::yield_own_join(req_msg& req) {
+    if (!srv_to_join_) return true;
+
+    if (req.get_term() > state_->get_term() || id_ > req.get_src()) {
+        p_wn("Race condition detected: I (id %d, term %" PRIu64 ") am "
+             "adding server %d, but detected incoming join request from "
+             "%d with term %" PRIu64 ". "
+             "Yielding (cancelling my operation) to join them.",
+             id_, state_->get_term(), srv_to_join_->get_id(),
+             req.get_src(), req.get_term());
+
+        // Cancel my attempt to add them, so I can become their follower.
+        reset_srv_to_join();
+        return true;
+    }
+
+    p_wn("Race condition detected: I (id %d) am adding server %d, "
+         "and detected incoming join request from higher ID %d "
+         "with my term. Rejecting them so they can yield and join me.",
+         id_, srv_to_join_->get_id(), req.get_src());
+
+    // Reject their request. They yield when my join request reaches them.
+    return false;
+}
+
+// Replaces every retained peer at the membership boundary of a join. In
+// addition to RPC state, a peer contains leave flags, replication cursors,
+// snapshot state, and heartbeat counters that must not cross into the new
+// epoch. Old callbacks remain attached to detached, abandoned objects.
+void raft_server::replace_peers_for_join(const cluster_config& c_config) {
     for (auto it = peers_.begin(); it != peers_.end(); ++it)
     {
         ptr<peer> pp = it->second;
-        ptr<srv_config> s_config = c_config->get_server(pp->get_id());
+        ptr<srv_config> s_config = c_config.get_server(pp->get_id());
         if (!s_config)
         {
             throw std::logic_error("retained peer is missing from join configuration");
@@ -414,23 +431,11 @@ ptr<resp_msg> raft_server::handle_join_cluster_req(req_msg& req) {
         clear_snapshot_sync_ctx(*pp);
         pp->shutdown();
 
-        timer_task<int32>::executor exec =
-            std::bind( &raft_server::handle_hb_timeout,
-                       this,
-                       std::placeholders::_1 );
-        ptr<peer> replacement = cs_new< peer,
-                                          ptr<srv_config>&,
-                                          context&,
-                                          timer_task<int32>::executor&,
-                                          ptr<logger>& >
-                                        ( s_config, *ctx_, exec, l_ );
+        ptr<peer> replacement = new_member_peer(s_config);
         replacement->set_next_log_idx(log_store_->next_slot());
         it->second = replacement;
         p_in("replaced peer %d during join", pp->get_id());
     }
-
-    resp->accept( quick_commit_index_.load() + 1 );
-    return resp;
 }
 
 // `handle_ext_resp` passes only a reply from `srv_to_join_`.
@@ -445,6 +450,15 @@ void raft_server::handle_join_cluster_resp(resp_msg& resp) {
              srv_to_join_->get_id());
         end_join();
     }
+}
+
+// `true` if the new server is close enough to the commit index to become a
+// member: see `raft_params::log_sync_stop_gap_`.
+static bool is_log_sync_done(const raft_params& params, ulong gap) {
+    if (gap == 0 || params.use_new_joiner_type_) return true;
+    if (params.log_sync_stop_gap_ == 0) return true;
+    return params.log_sync_stop_gap_ > 0 &&
+           gap < static_cast<ulong>(params.log_sync_stop_gap_);
 }
 
 void raft_server::sync_log_to_new_srv(ulong start_idx) {
@@ -463,11 +477,7 @@ void raft_server::sync_log_to_new_srv(ulong start_idx) {
                 ? ( quick_commit_index_ - start_idx )
                 : 0;
     ptr<raft_params> params = ctx_->get_params();
-    if ( gap == 0 ||
-         ( params->log_sync_stop_gap_ > 0 &&
-           gap < (ulong)params->log_sync_stop_gap_ ) ||
-         params->log_sync_stop_gap_ == 0 ||
-         params->use_new_joiner_type_ ) {
+    if (is_log_sync_done(*params, gap)) {
         p_in( "[SYNC LOG] LogSync is done for server %d "
               "with log gap %" PRIu64 " (%" PRIu64 " - %" PRIu64 ", limit %d), "
               "now put the server into cluster",
@@ -765,66 +775,58 @@ void raft_server::rm_srv_from_cluster(int32 srv_id) {
     request_append_entries();
 }
 
-void raft_server::handle_join_leave_rpc_err(msg_type t_msg, ptr<peer> p) {
-    if (t_msg == msg_type::leave_cluster_request) {
-        // Same as in `handle_leave_cluster_resp`.
-        if (!p->is_leave_flag_set()) {
-            p_wn("no leave request of this leadership to server %d, "
-                 "do not remove it", p->get_id());
-            return;
-        }
+void raft_server::force_remove_leaving_srv(ptr<peer> p) {
+    // Same as in `handle_leave_cluster_resp`.
+    if (!p->is_leave_flag_set()) {
+        p_wn("no leave request of this leadership to server %d, "
+             "do not remove it", p->get_id());
+        return;
+    }
 
-        p_in( "rpc failed for removing server (%d), "
-              "will remove this server directly",
-              p->get_id() );
+    p_in( "rpc failed for removing server (%d), "
+          "will remove this server directly",
+          p->get_id() );
 
-        /**
-         * In case of there are only two servers in the cluster,
-         * it will be safe to remove the server directly from peers
-         * as at most one config change could happen at a time
-         *   prove:
-         *     assume there could be two config changes at a time
-         *     this means there must be a leader after previous leader
-         *     offline, which is impossible (no leader could be elected
-         *     after one server goes offline in case of only two servers
-         *     in a cluster)
-         * so the bug
-         *   https://groups.google.com/forum/#!topic/raft-dev/t4xj6dJTP6E
-         * does not apply to cluster which only has two members
-         */
-        if (peers_.size() == 1) {
-            peer_itor pit = peers_.find(p->get_id());
-            if (pit != peers_.end()) {
-                remove_peer_from_peers(pit->second);
-            } else {
-                p_in("peer %d cannot be found, no action for removing",
-                     p->get_id());
-            }
-
-            reset_srv_to_leave();
-        }
-
-        if (srv_to_leave_) {
-            // WARNING:
-            //   If `srv_to_leave_` is already set, this function is probably
-            //   invoked by `handle_hb_timeout`. In such a case, the server
-            //   to be removed does not respond while the leader already
-            //   generated the log for the configuration change. We should
-            //   abandon the peer entry from `peers_`.
-            p_wn("srv_to_leave_ is already set to %d, will remove it from "
-                 "peer list", srv_to_leave_->get_id());
-            finish_srv_to_leave();
-
+    /**
+     * In case of there are only two servers in the cluster,
+     * it will be safe to remove the server directly from peers
+     * as at most one config change could happen at a time
+     *   prove:
+     *     assume there could be two config changes at a time
+     *     this means there must be a leader after previous leader
+     *     offline, which is impossible (no leader could be elected
+     *     after one server goes offline in case of only two servers
+     *     in a cluster)
+     * so the bug
+     *   https://groups.google.com/forum/#!topic/raft-dev/t4xj6dJTP6E
+     * does not apply to cluster which only has two members
+     */
+    if (peers_.size() == 1) {
+        peer_itor pit = peers_.find(p->get_id());
+        if (pit != peers_.end()) {
+            remove_peer_from_peers(pit->second);
         } else {
-            // Set `srv_to_leave_` and generate a log for configuration change.
-            rm_srv_from_cluster(p->get_id());
+            p_in("peer %d cannot be found, no action for removing",
+                 p->get_id());
         }
+
+        reset_srv_to_leave();
+    }
+
+    if (srv_to_leave_) {
+        // WARNING:
+        //   If `srv_to_leave_` is already set, this function is probably
+        //   invoked by `handle_hb_timeout`. In such a case, the server
+        //   to be removed does not respond while the leader already
+        //   generated the log for the configuration change. We should
+        //   abandon the peer entry from `peers_`.
+        p_wn("srv_to_leave_ is already set to %d, will remove it from "
+             "peer list", srv_to_leave_->get_id());
+        finish_srv_to_leave();
 
     } else {
-        p_in( "rpc failed again for the new coming server (%d), "
-              "will stop retry for this server",
-              p->get_id() );
-        end_join();
+        // Set `srv_to_leave_` and generate a log for configuration change.
+        rm_srv_from_cluster(p->get_id());
     }
 }
 

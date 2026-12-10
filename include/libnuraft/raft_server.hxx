@@ -1194,6 +1194,8 @@ protected:
     ptr<resp_msg> handle_add_srv_req(req_msg& req);
     ptr<resp_msg> handle_log_sync_req(req_msg& req);
     ptr<resp_msg> handle_join_cluster_req(req_msg& req);
+    bool yield_own_join(req_msg& req);
+    void replace_peers_for_join(const cluster_config& c_config);
     ptr<resp_msg> handle_leave_cluster_req(req_msg& req);
     ptr<resp_msg> handle_priority_change_req(req_msg& req);
     ptr<resp_msg> handle_priority_change_req_v2(req_msg& req);
@@ -1275,7 +1277,10 @@ protected:
 
     void handle_ext_resp(ptr<resp_msg>& resp, ptr<rpc_exception>& err);
     void handle_ext_resp_err(rpc_exception& err);
-    void handle_join_leave_rpc_err(msg_type t_msg, ptr<peer> p);
+    // The leaving server `p` does not answer. Removes it from `peers_` if
+    // its removal config exists or it is the only peer, else appends its
+    // removal config.
+    void force_remove_leaving_srv(ptr<peer> p);
     // Both do nothing if there is no server to join or to leave.
     void reset_srv_to_join();
     void reset_srv_to_leave();
@@ -1324,8 +1329,16 @@ protected:
     ulong get_join_sync_timeout();
     // Sends a request of the join to the new server.
     void send_to_srv_to_join(ptr<req_msg>& req);
+    // Replaces the RPC client of the new server: the result of
+    // `peer::recreate_rpc`. Also after `true`, the client can be missing:
+    // check `need_to_reconnect()`.
+    bool reconnect_srv_to_join();
     // Resets `srv_to_join_`, then invokes `ServerJoinFailed`.
     void end_join();
+    // The heartbeat task of a member peer.
+    timer_task<int32>::executor member_hb_exec();
+    // A new peer object for the member `conf`.
+    ptr<peer> new_member_peer(ptr<srv_config>& conf);
     void enable_hb_for_peer(peer& p);
     void stop_election_timer();
     // The leader of the current term is alive: a follower restarts its

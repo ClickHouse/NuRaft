@@ -229,19 +229,8 @@ raft_server::raft_server(context* ctx, const init_options& opt)
     for (auto it = c_conf->get_servers().begin(); it != srvs_end; ++it) {
         ptr<srv_config> cur_srv = *it;
         if (cur_srv->get_id() != id_) {
-            timer_task<int32>::executor exec =
-                (timer_task<int32>::executor)
-                std::bind( &raft_server::handle_hb_timeout,
-                           this,
-                           std::placeholders::_1 );
-            peers_.insert( std::make_pair
-                           ( cur_srv->get_id(),
-                             cs_new< peer,
-                                     ptr<srv_config>&,
-                                     context&,
-                                     timer_task<int32>::executor&,
-                                     ptr<logger>& >
-                                   ( cur_srv, *ctx_, exec, l_ ) ) );
+            peers_.insert( std::make_pair( cur_srv->get_id(),
+                                           new_member_peer(cur_srv) ) );
         } else {
             // Myself.
             im_learner_ = cur_srv->is_learner();
@@ -1180,7 +1169,7 @@ void raft_server::handle_peer_resp(ptr<resp_msg>& resp, ptr<rpc_exception>& err)
         if (pp && pp->is_leave_flag_set()) {
             // If this is to-be-removed server, proceed it without
             // waiting for the response.
-            handle_join_leave_rpc_err(msg_type::leave_cluster_request, pp);
+            force_remove_leaving_srv(pp);
         }
         return;
     }
@@ -2246,7 +2235,14 @@ void raft_server::handle_ext_resp_err(rpc_exception& err) {
     if (!p) return;
 
     if (p->get_current_hb_interval() >= ctx_->get_params()->max_hb_interval()) {
-        handle_join_leave_rpc_err(t_msg, p);
+        if (t_msg == msg_type::leave_cluster_request) {
+            force_remove_leaving_srv(p);
+        } else {
+            p_in( "rpc failed again for the new coming server (%d), "
+                  "will stop retry for this server",
+                  p->get_id() );
+            end_join();
+        }
 
     } else {
         // reuse the heartbeat interval value to indicate
@@ -2276,9 +2272,7 @@ void raft_server::on_retryable_req_err(ptr<peer>& p, ptr<req_msg>& req) {
         if (stopping_) return;
         // The failed client may not be dropped yet, and nothing else
         // reconnects the server being added.
-        ptr<srv_config> s_config =
-            srv_config::deserialize( *p->get_config().serialize() );
-        if ( !p->recreate_rpc(s_config, *ctx_, true) ||
+        if ( !reconnect_srv_to_join() ||
              p->need_to_reconnect() ) {
             // The heartbeat task of the join ends it when it stalls.
             p_wn("cannot connect to the new coming server (%d)", p->get_id());
