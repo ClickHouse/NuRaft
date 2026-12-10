@@ -541,6 +541,7 @@ void raft_server::scan_sm_commit_and_notify() {
 
     std::list< ptr<commit_ret_elem> > async_elems;
 
+    std::lock_guard<std::mutex> notifier_lock(sm_commit_notifier_lock_);
     std::unique_lock<std::mutex> cre_lock(commit_ret_elems_lock_);
 
     // NOTE: If we reach here, we assume the leader already finished its
@@ -576,6 +577,8 @@ void raft_server::scan_sm_commit_and_notify() {
         }
     }
 
+    // Calling handler should be done outside the mutex.
+    cre_lock.unlock();
     for (auto& entry: async_elems) {
         ptr<commit_ret_elem>& elem = entry;
         if (elem->async_result_) {

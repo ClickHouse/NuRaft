@@ -7714,6 +7714,160 @@ int full_consensus_synth_test() {
     return 0;
 }
 
+int tracked_result_handler_writes_test(bool global_worker) {
+    reset_log_files();
+    if (global_worker) {
+        nuraft_global_config g_config;
+        g_config.num_commit_threads_ = 1;
+        nuraft_global_mgr::init(g_config);
+    }
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    std::string s1_addr = "S1";
+    RaftPkg s1(f_base, 1, s1_addr);
+
+    auto append = [&](const std::string& str) {
+        ptr<buffer> msg = buffer::alloc(str.size() + 1);
+        msg->put(str);
+        return s1.raftServer->append_entries( {msg} );
+    };
+    ptr< cmd_result< ptr<buffer> > > ret_other;
+    ptr< cmd_result< ptr<buffer> > > ret_own;
+    std::atomic<bool> other_returned(false);
+    std::atomic<bool> handler_done(false);
+    EventAwaiter ea_other_returned;
+    EventAwaiter ea_handler_done;
+    EventAwaiter ea_own_result;
+    std::thread writer;
+
+    TestSuite::GcFunc teardown([&]() {
+        if (writer.joinable()) writer.join();
+        if (s1.raftServer) s1.raftServer->shutdown();
+        f_base->destroy();
+        if (global_worker) nuraft_global_mgr::shutdown();
+    });
+
+    CHK_Z( launch_servers( {&s1} ) );
+    CHK_Z( wait_for_sm_exec({&s1}, COMMIT_TIMEOUT_SEC) );
+    CHK_TRUE( s1.raftServer->is_leader() );
+    raft_params param = s1.raftServer->get_current_params();
+    param.return_method_ = raft_params::async_handler;
+    param.track_peers_sm_commit_idx_ = true;
+    s1.raftServer->update_params(param);
+
+    // Paused, so that the handler is installed before the result is set.
+    s1.raftServer->pause_state_machine_execution(COMMIT_TIMEOUT_SEC * 1000);
+    CHK_TRUE( s1.raftServer->is_state_machine_execution_paused() );
+    ptr< cmd_result< ptr<buffer> > > ret = append("first");
+    CHK_TRUE( ret->get_accepted() );
+    CHK_FALSE( ret->has_result() );
+
+    ret->when_ready([&](ptr<buffer>& result, ptr<std::exception>& err) {
+        if (err) return;
+        // Another thread writes to S1 while this handler runs.
+        writer = std::thread([&]() {
+            ret_other = append("other");
+            other_returned = true;
+            ea_other_returned.invoke();
+        });
+        ea_other_returned.wait_ms(COMMIT_TIMEOUT_SEC * 1000);
+        if (other_returned) {
+            // The handler itself writes to S1 (would never return if the
+            // other write could not).
+            ret_own = append("own");
+            ret_own->when_ready([&](ptr<buffer>& r, ptr<std::exception>& e) {
+                ea_own_result.invoke();
+            });
+        }
+        handler_done = true;
+        ea_handler_done.invoke();
+    });
+
+    s1.raftServer->resume_state_machine_execution();
+    CHK_Z( wait_for_sm_exec({&s1}, COMMIT_TIMEOUT_SEC) );
+
+    ea_handler_done.wait_ms(2 * COMMIT_TIMEOUT_SEC * 1000);
+    CHK_TRUE( handler_done );
+    CHK_EQ( cmd_result_code::OK, ret->get_result_code() );
+    CHK_TRUE( other_returned );
+    CHK_TRUE( ret_other->get_accepted() );
+    CHK_NONNULL( ret_own.get() );
+    CHK_TRUE( ret_own->get_accepted() );
+
+    // The thread that ran the handler is not stuck: both writes get a result.
+    ea_own_result.wait_ms(COMMIT_TIMEOUT_SEC * 1000);
+    CHK_TRUE( ret_own->has_result() );
+    CHK_EQ( cmd_result_code::OK, ret_own->get_result_code() );
+    CHK_TRUE( ret_other->has_result() );
+    CHK_EQ( cmd_result_code::OK, ret_other->get_result_code() );
+    return 0;
+}
+
+int shutdown_waits_for_tracked_result_handler_test() {
+    reset_log_files();
+    nuraft_global_config g_config;
+    g_config.num_commit_threads_ = 1;
+    nuraft_global_mgr::init(g_config);
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    std::string s1_addr = "S1";
+    RaftPkg s1(f_base, 1, s1_addr);
+
+    std::atomic<bool> handler_started(false);
+    std::atomic<bool> handler_done(false);
+    EventAwaiter ea_handler_started;
+    EventAwaiter ea_shutdown_returned;
+    bool s1_stopped = false;
+
+    TestSuite::GcFunc teardown([&]() {
+        ea_shutdown_returned.invoke();
+        if (s1.raftServer && !s1_stopped) s1.raftServer->shutdown();
+        f_base->destroy();
+        nuraft_global_mgr::shutdown();
+    });
+
+    CHK_Z( launch_servers( {&s1} ) );
+    CHK_Z( wait_for_sm_exec({&s1}, COMMIT_TIMEOUT_SEC) );
+    CHK_TRUE( s1.raftServer->is_leader() );
+    raft_params param = s1.raftServer->get_current_params();
+    param.return_method_ = raft_params::async_handler;
+    param.track_peers_sm_commit_idx_ = true;
+    s1.raftServer->update_params(param);
+
+    // Paused, so that the handler is installed before the result is set.
+    s1.raftServer->pause_state_machine_execution(COMMIT_TIMEOUT_SEC * 1000);
+    CHK_TRUE( s1.raftServer->is_state_machine_execution_paused() );
+    std::string test_msg = "first";
+    ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
+    msg->put(test_msg);
+    ptr< cmd_result< ptr<buffer> > > ret =
+        s1.raftServer->append_entries( {msg} );
+    CHK_TRUE( ret->get_accepted() );
+    CHK_FALSE( ret->has_result() );
+
+    ret->when_ready([&](ptr<buffer>& result, ptr<std::exception>& err) {
+        if (err) return;
+        handler_started = true;
+        ea_handler_started.invoke();
+        // Holds the delivery until `shutdown` returns, at most
+        // COMMIT_TIMEOUT_SEC.
+        ea_shutdown_returned.wait_ms(COMMIT_TIMEOUT_SEC * 1000);
+        handler_done = true;
+    });
+
+    s1.raftServer->resume_state_machine_execution();
+    CHK_Z( wait_for_sm_exec({&s1}, COMMIT_TIMEOUT_SEC) );
+
+    ea_handler_started.wait_ms(COMMIT_TIMEOUT_SEC * 1000);
+    CHK_TRUE( handler_started );
+
+    s1.raftServer->shutdown();
+    s1_stopped = true;
+    bool done_at_return = handler_done;
+    ea_shutdown_returned.invoke();
+    CHK_TRUE( done_at_return );
+    CHK_EQ( cmd_result_code::OK, ret->get_result_code() );
+    return 0;
+}
+
 int extended_append_entries_api_test() {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -8188,6 +8342,13 @@ int main(int argc, char** argv) {
 
     ts.doTest( "full consensus test",
                full_consensus_synth_test );
+
+    ts.doTest( "tracked result handler writes test",
+               tracked_result_handler_writes_test,
+               TestRange<bool>({false, true}) );
+
+    ts.doTest( "shutdown waits for tracked result handler test",
+               shutdown_waits_for_tracked_result_handler_test );
 
     ts.doTest( "extended append_entries API test",
                extended_append_entries_api_test );

@@ -1945,6 +1945,12 @@ protected:
     std::mutex commit_ret_elems_lock_;
 
     /**
+     * Held by `scan_sm_commit_and_notify` until it has delivered the results
+     * it took from `commit_ret_elems_`; `shutdown` waits on it.
+     */
+    std::mutex sm_commit_notifier_lock_;
+
+    /**
      * Map of state machine watchers.
      */
     std::map<uint64_t, sm_watcher_elem> sm_watchers_;
