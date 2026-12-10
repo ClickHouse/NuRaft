@@ -317,19 +317,13 @@ void nuraft_global_mgr::commit_worker_loop(ptr<worker_handle> handle) {
 
         p_tr("execute commit for server %d", target->id_);
 
-        target->scan_sm_commit_up_to_target();
+        target->scan_sm_commit_and_notify();
 
-        if (target->is_sm_commit_paused()) {
-            p_tr("commit of this server has been paused");
-            // Since there can be other Raft server waiting for being served,
-            // need to skip nest sleep.
-            continue;
-        }
-
-        if ( target->quick_commit_index_ <= target->sm_commit_index_ ||
-             target->log_store_->next_slot() - 1 <= target->sm_commit_index_ ) {
-            // State machine's commit index is large enough not to execute commit
-            // (see the comment in `commit_in_bg()`).
+        if (!target->has_sm_commit_work()) {
+            // Paused, or the state machine's commit index is large enough not
+            // to execute commit (see the comment in `commit_in_bg()`).
+            // Other Raft servers can wait for being served, so the next sleep
+            // is skipped.
             continue;
         }
 
@@ -337,7 +331,7 @@ void nuraft_global_mgr::commit_worker_loop(ptr<worker_handle> handle) {
         bool finished_in_time =
             target->commit_in_bg_exec(config_.max_scheduling_unit_ms_, is_initial_commit_exec);
         // The pass can raise the notify target.
-        target->scan_sm_commit_up_to_target();
+        target->scan_sm_commit_and_notify();
         if (!finished_in_time) {
             // Commit took too long time and aborted in the middle.
             // Put this server to queue again.

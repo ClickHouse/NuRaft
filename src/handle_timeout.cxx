@@ -210,6 +210,12 @@ void raft_server::handle_hb_timeout(int32 srv_id) {
     }
 }
 
+void raft_server::mark_leader_alive() {
+    if (role_ != srv_role::follower) return;
+    restart_election_timer();
+    hb_alive_ = true;
+}
+
 void raft_server::restart_election_timer() {
     // don't start the election timer while this server is still catching up the logs
     // or this server is the leader
@@ -341,8 +347,7 @@ void raft_server::handle_election_timeout() {
     ulong voter_change_idx = get_unapplied_voter_change_idx();
     if (voter_change_idx) {
         // Also lost its leader: it must not deny pre-votes.
-        hb_alive_ = false;
-        leader_ = -1;
+        forget_leader();
         p_wn("election timeout while config %" PRIu64 " is committed but not "
              "applied and changes the voters (or cannot be read), grant "
              "pre-votes but do not start an election.", voter_change_idx);
@@ -399,10 +404,8 @@ void raft_server::handle_election_timeout() {
 
     }
 
-    // restart the election timer if this is not yet a leader
-    if (role_ != srv_role::leader) {
-        restart_election_timer();
-    }
+    // Restart the election timer, unless this server is the leader now.
+    restart_election_timer();
 }
 
 void raft_server::cancel_schedulers() {

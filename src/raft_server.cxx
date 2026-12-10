@@ -614,13 +614,7 @@ void raft_server::shutdown() {
     cleanup_auto_fwd_pkgs();
 
     // With `stopping_` set, nothing is queued or sent from the queue again.
-    std::list<auto_fwd_req_resp> reqs;
-    {   auto_lock(auto_fwd_reqs_lock_);
-        reqs.swap(auto_fwd_reqs_);
-    }
-    size_t num_cancelled = fail_auto_fwd_reqs
-        ( reqs, cmd_result_code::CANCELLED,
-          cs_new<std::runtime_error>("Request cancelled.") );
+    size_t num_cancelled = cancel_auto_fwd_reqs(take_auto_fwd_reqs());
     p_in("cancelled %zu requests in the auto-forwarding queue", num_cancelled);
 
     p_in("raft_server shutdown completed.");
@@ -810,6 +804,25 @@ void raft_server::for_each_voting_members(
     }
 }
 
+bool raft_server::auto_adjust_quorum_to_one(const ptr<raft_params>& params,
+                                            int32 peer_id) {
+    cb_func::Param cb_param(id_, leader_, peer_id);
+    CbReturnCode rc =
+        ctx_->cb_func_.call(cb_func::AutoAdjustQuorum, &cb_param);
+    if (rc == CbReturnCode::ReturnNull) {
+        // Callback function rejected the adjustment.
+        p_wn("quorum size adjustment was declined by callback");
+        return false;
+    }
+
+    ptr<raft_params> clone = cs_new<raft_params>(*params);
+    clone->custom_commit_quorum_size_ = 1;
+    clone->custom_election_quorum_size_ = 1;
+    ctx_->set_params(clone);
+    quorum_auto_adjusted_ = true;
+    return true;
+}
+
 void raft_server::restore_auto_adjusted_quorum(const char* reason) {
     if (!quorum_auto_adjusted_) return;
     p_wn("%s, restore quorum with default value", reason);
@@ -920,7 +933,9 @@ ptr<resp_msg> raft_server::process_req(req_msg& req,
         return nullptr;
     }
 
-    // An append from this server goes on to the misbehaving message callback.
+    // Refuse a request addressed to another server, before any term update,
+    // for the types that `get_refusal_type` lists. An append from this server
+    // is not refused: it goes on to the misbehaving message callback.
     msg_type resp_type;
     if ( req.get_dst() != id_ &&
          !( req.get_type() == msg_type::append_entries_request &&
@@ -1439,15 +1454,11 @@ void raft_server::become_leader() {
 
         // Search the entries that the state machine has not applied yet
         // (some of them can be committed already) for a newer config.
-        // The current config can be ahead of the state machine: after a
-        // restart, on a server that has just joined, or after force
-        // recovery. So the scan starts after it, and an entry with the
+        // The scan starts after the current config, and an entry with the
         // same index does not replace it, as in `commit_conf`.
         ptr<cluster_config> last_config = get_config();
 
-        ulong s_idx = std::max( std::max( sm_commit_index_ + 1,
-                                          log_store_->start_index() ),
-                                last_config->get_log_idx() + 1 );
+        ulong s_idx = unapplied_config_scan_start(last_config->get_log_idx());
         ulong e_idx = log_store_->next_slot();
         for (ulong ii = s_idx; ii < e_idx; ++ii) {
             if (!log_store_->is_conf(ii))
@@ -1466,8 +1477,6 @@ void raft_server::become_leader() {
         index_at_becoming_leader_ = store_config_entry(last_config_cloned);
         p_in("[BECOME LEADER] appended new config at %" PRIu64,
              index_at_becoming_leader_.load());
-        config_changing_ = true;
-        uncommitted_config_ = last_config_cloned;
     }
 
     // The slow member backpressure lasts for one leadership, so a server that
@@ -1913,6 +1922,10 @@ void raft_server::become_follower() {
     // stop hb for all peers
     p_in("[BECOME FOLLOWER] term %" PRIu64 "", state_->get_term());
     ptr<raft_params> params = ctx_->get_params();
+    // `update_term` sets the role before it calls this function, so this is
+    // `true` only when a candidacy ends in its own term. In a new term,
+    // `handle_prevote_resp` drops the answers of the pre-vote, as its term
+    // is not the current one.
     const bool was_candidate = role_ == srv_role::candidate;
 
     // Only a leader acts on the slow member backpressure, so a server that is
@@ -2346,10 +2359,8 @@ void raft_server::set_user_ctx(const std::string& ctx) {
     cloned_config->set_user_ctx(ctx);
 
     // Create a log for new configuration, it should be replicated.
-    store_config_entry(cloned_config);
-
     // A user context change does not set `config_changing_`.
-    uncommitted_config_ = cloned_config;
+    store_config_entry(cloned_config, false);
 
     request_append_entries();
 }
@@ -2397,11 +2408,6 @@ void raft_server::get_srv_config_all
 
 bool raft_server::update_srv_config(const srv_config& new_config) {
     recur_lock(lock_);
-    if (role_ != srv_role::leader || write_paused_) {
-        p_er("cannot update server config: this node is not a leader");
-        return false;
-    }
-
     cmd_result_code admission = admit_membership_change();
     if (admission != cmd_result_code::OK) {
         p_wn("cannot update server config: refused with code %d", (int)admission);
@@ -2448,8 +2454,6 @@ bool raft_server::update_srv_config(const srv_config& new_config) {
 
     // Create a log for new configuration, it should be replicated.
     store_config_entry(cloned_config);
-    config_changing_ = true;
-    uncommitted_config_ = cloned_config;
     request_append_entries();
 
     p_in("appended new server config for server %d",
@@ -2570,7 +2574,8 @@ ulong raft_server::store_log_entry(ptr<log_entry>& entry, ulong index) {
     return log_index;
 }
 
-ulong raft_server::store_config_entry(ptr<cluster_config>& conf) {
+ulong raft_server::store_config_entry(ptr<cluster_config>& conf,
+                                      bool blocks_config_changes) {
     assert(role_ == srv_role::leader);
     // A client append must not take the slot between `next_slot()` and the append.
     recur_lock(cli_lock_);
@@ -2589,6 +2594,10 @@ ulong raft_server::store_config_entry(ptr<cluster_config>& conf) {
         _sys_exit(-1);
         // LCOV_EXCL_STOP
     }
+    if (blocks_config_changes) {
+        config_changing_ = true;
+    }
+    uncommitted_config_ = conf;
     return log_idx;
 }
 

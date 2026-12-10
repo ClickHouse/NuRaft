@@ -1135,6 +1135,10 @@ protected:
     std::list<ptr<peer>> get_not_responding_peers(int expiry = 0);
     size_t get_not_responding_peers_count(int expiry = 0, uint64_t required_log_idx = 0);
     size_t get_num_stale_peers();
+    // Installs a copy of `params` with both custom quorums set to 1, unless
+    // the `AutoAdjustQuorum` callback (which gets `peer_id`) declines.
+    // `true` if it installed it.
+    bool auto_adjust_quorum_to_one(const ptr<raft_params>& params, int32 peer_id);
     void restore_auto_adjusted_quorum(const char* reason);
     uint64_t apply_slow_member_backpressure(uint64_t expected_commit_index);
 
@@ -1164,6 +1168,9 @@ protected:
 
     ptr<resp_msg> handle_append_entries(req_msg& req);
     bool is_from_rejected_leader(req_msg& req);
+    // `true`, with a warning that names `what`, if `req` has a term older
+    // than this server's: it cannot come from the current leader.
+    bool is_from_stale_term(req_msg& req, const char* what);
     ptr<resp_msg> handle_prevote_req(req_msg& req);
     ptr<resp_msg> handle_vote_req(req_msg& req);
     ptr<resp_msg> handle_cli_req_prelock(req_msg& req, const req_ext_params& ext_params);
@@ -1208,8 +1215,11 @@ protected:
     bool handle_snapshot_sync_req(snapshot_sync_req& req,
                                   std::unique_lock<std::recursive_mutex>& guard);
 
-    void fail_pending_follower_resps();
-    void rollback_log_entry(ulong idx, const ptr<log_entry>& entry);
+    // Sets `code` as the result of every append that waits for the log store.
+    void fail_pending_follower_resps(cmd_result_code code);
+    // Rolls back the entries from `last_idx` down to `first_idx` in the state
+    // machine. Call it while the entries are still in the log store.
+    void rollback_log_range(ulong first_idx, ulong last_idx);
 
     bool check_cond_for_zp_election();
 
@@ -1220,6 +1230,16 @@ protected:
     // while this server is a candidate (a same-term append, a higher term
     // and a snapshot install end the candidacy first).
     ulong get_unapplied_voter_change_idx();
+
+    // Start of the scan for configs that the state machine has not applied
+    // yet and that are newer than the current config at `config_log_idx`:
+    // after both, and not before the log start. The current config can be
+    // ahead of the state machine: after a restart, on a server that has just
+    // joined, or after force recovery.
+    ulong unapplied_config_scan_start(ulong config_log_idx);
+
+    // This server has no known leader now, so it does not deny pre-votes.
+    void forget_leader();
 
     void request_prevote();
     void initiate_vote(bool force_vote = false);
@@ -1236,6 +1256,14 @@ protected:
     void handle_append_entries_resp(resp_msg& resp);
     void handle_install_snapshot_resp(resp_msg& resp);
     void handle_install_snapshot_resp_new_member(resp_msg& resp);
+    // Credits `p` with the install of snapshot `acked_idx` that `resp`
+    // acknowledges, without moving its progress back. Only an acknowledgement
+    // of the current term for a valid, already-written index counts.
+    // `what` names the acknowledgement in the log.
+    bool credit_snapshot_ack(peer& p, resp_msg& resp, ulong acked_idx,
+                             const char* what);
+    // `p` has installed snapshot `snp_idx`: its log continues after it.
+    void finish_snapshot_install(peer& p, ulong snp_idx);
     void handle_prevote_resp(resp_msg& resp);
     void handle_vote_resp(resp_msg& resp);
     void handle_priority_change_resp(resp_msg& resp);
@@ -1275,8 +1303,11 @@ protected:
     void become_leader();
     void become_follower();
     void check_srv_to_leave_timeout();
-    // `OK` if a membership change can be appended now. Caller holds `lock_`.
+    // `OK` if a membership change can be appended now. Ends a stalled join
+    // first. Caller holds `lock_`.
     cmd_result_code admit_membership_change();
+    // The checks of `admit_membership_change`, without ending a join.
+    cmd_result_code check_membership_change();
     bool is_leave_pending() const;
     // Records the progress of the join, `true` if it advanced.
     bool record_join_progress(ulong start_idx);
@@ -1292,6 +1323,9 @@ protected:
     void end_join();
     void enable_hb_for_peer(peer& p);
     void stop_election_timer();
+    // The leader of the current term is alive: a follower restarts its
+    // election timer and denies pre-votes.
+    void mark_leader_alive();
     void handle_hb_timeout(int32 srv_id);
     void handle_join_hb_timeout(ulong join_seq, int32 srv_id);
     void reset_peer_info();
@@ -1313,6 +1347,10 @@ protected:
     virtual void commit_in_bg();
     bool commit_in_bg_exec(size_t timeout_ms = 0, bool initial_commit_exec = false);
     bool is_sm_commit_paused() const;
+    // `true` if the state machine is not paused and can commit more entries.
+    bool has_sm_commit_work() const;
+    // `true` if the sm commit notifier has results to notify.
+    bool is_sm_commit_notify_pending() const;
     void wake_up_sm_commit();
 
     virtual void append_entries_in_bg();
@@ -1324,16 +1362,13 @@ protected:
                         bool initial_commit_exec);
     void commit_conf(ulong idx_to_commit, ptr<log_entry>& le);
 
-    void scan_sm_commit_and_notify(uint64_t idx_upto);
-
-    // Scans when the notify target is above the notified index.
-    void scan_sm_commit_up_to_target();
+    // Notifies the results up to the notify target, if it is above the
+    // notified index.
+    void scan_sm_commit_and_notify();
 
     uint64_t find_sm_commit_idx_to_notify();
 
     uint64_t update_sm_commit_notifier_target_idx(uint64_t to);
-
-    bool reset_sm_commit_notifier_target_idx(uint64_t expected);
 
     // nullptr after `shutdown`, if the leader is not in the committed config,
     // or if the client cannot be created.
@@ -1360,6 +1395,12 @@ protected:
                               cmd_result_code code,
                               const ptr<std::exception>& err);
 
+    // Takes all requests out of the auto-forwarding queue.
+    std::list<auto_fwd_req_resp> take_auto_fwd_reqs();
+
+    // `fail_auto_fwd_reqs` with `CANCELLED`. Hold no lock.
+    size_t cancel_auto_fwd_reqs(const std::list<auto_fwd_req_resp>& reqs);
+
     void set_config(const ptr<cluster_config>& new_config);
     ptr<snapshot> get_last_snapshot() const;
     void set_last_snapshot(const ptr<snapshot>& new_snapshot);
@@ -1375,10 +1416,14 @@ protected:
 
     ulong store_log_entry(ptr<log_entry>& entry, ulong index = 0);
     // Stores `conf` at the next slot; its old log index becomes its previous one.
+    // Then `conf` is the latest config (`uncommitted_config_`). If
+    // `blocks_config_changes`, `config_changing_` is set too:
+    // `admit_membership_change` refuses membership changes while it is set.
     // The caller holds `lock_` and is the leader. `cli_lock_` is held across the
     // append and the flush, and a stored index that differs from the one in
     // `conf` exits with `N24_config_log_idx_mismatch`.
-    ulong store_config_entry(ptr<cluster_config>& conf);
+    ulong store_config_entry(ptr<cluster_config>& conf,
+                             bool blocks_config_changes = true);
     bool should_reject_client_request_by_uncommitted_log_entries(const std::vector<ptr<log_entry>>& entries,
                                                                  uint64_t configured_max_entries,
                                                                  uint64_t& current_entries,

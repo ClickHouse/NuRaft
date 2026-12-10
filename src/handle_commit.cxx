@@ -75,17 +75,7 @@ void raft_server::commit(ulong target_idx) {
 
     if ( log_store_->next_slot() - 1 > sm_commit_index_ &&
          quick_commit_index_ > sm_commit_index_ ) {
-
-        global_mgr* mgr = get_global_mgr();
-        if (mgr) {
-            // Global thread pool exists, request it.
-            p_tr("request commit to global thread pool");
-            mgr->request_commit( this->shared_from_this() );
-        } else {
-            p_ts("commit_cv_ notify (local thread)");
-            std::unique_lock<std::mutex> lock(commit_cv_lock_);
-            commit_cv_.notify_one();
-        }
+        wake_up_sm_commit();
 
     } else {
         /*
@@ -125,10 +115,7 @@ void raft_server::commit_in_bg() {
         // WARNING:
         //   If commit is paused, we shouldn't enter
         //   `commit_in_bg_exec()`, as it will cause an infinite loop.
-        while ( ( quick_commit_index_ <= sm_commit_index_ ||
-                  sm_commit_index_ >= log_store_->next_slot() - 1 ||
-                  is_sm_commit_paused() ) &&
-                sm_commit_notifier_target_idx_ == sm_commit_notifier_notified_idx_ ) {
+        while (!has_sm_commit_work() && !is_sm_commit_notify_pending()) {
             std::unique_lock<std::mutex> lock(commit_cv_lock_);
 
             auto wait_check = [this]() {
@@ -138,14 +125,7 @@ void raft_server::commit_in_bg() {
                     // WARNING: `stopping_` flag should have the highest priority.
                     return true;
                 }
-                if (sm_commit_notifier_target_idx_ > sm_commit_notifier_notified_idx_) {
-                    return true;
-                }
-                if (is_sm_commit_paused()) {
-                    return false;
-                }
-                return ( log_store_->next_slot() - 1 > sm_commit_index_ &&
-                         quick_commit_index_ > sm_commit_index_ );
+                return is_sm_commit_notify_pending() || has_sm_commit_work();
             };
             p_ts("commit_cv_ sleep\n");
             commit_cv_.wait(lock, wait_check);
@@ -177,7 +157,7 @@ void raft_server::commit_in_bg() {
 
         commit_in_bg_exec(0, is_log_store_commit_exec);
 
-        scan_sm_commit_up_to_target();
+        scan_sm_commit_and_notify();
 
      } catch (std::exception& err) {
         // LCOV_EXCL_START
@@ -546,7 +526,12 @@ void raft_server::commit_conf(ulong idx_to_commit,
     // }
 }
 
-void raft_server::scan_sm_commit_and_notify(uint64_t idx_upto) {
+void raft_server::scan_sm_commit_and_notify() {
+    uint64_t idx_upto = sm_commit_notifier_target_idx_;
+    if (idx_upto <= sm_commit_notifier_notified_idx_) {
+        return;
+    }
+
     auto params = ctx_->get_params();
     if (params->track_peers_sm_commit_idx_ == false) {
         return;
@@ -606,13 +591,6 @@ void raft_server::scan_sm_commit_and_notify(uint64_t idx_upto) {
          sm_commit_notifier_notified_idx_.load());
 }
 
-void raft_server::scan_sm_commit_up_to_target() {
-    uint64_t target_idx = sm_commit_notifier_target_idx_;
-    if (target_idx > sm_commit_notifier_notified_idx_) {
-        scan_sm_commit_and_notify(target_idx);
-    }
-}
-
 uint64_t raft_server::find_sm_commit_idx_to_notify() {
     ptr<raft_params> params = ctx_->get_params();
 
@@ -662,12 +640,6 @@ uint64_t raft_server::update_sm_commit_notifier_target_idx(uint64_t to) {
     }
     sm_commit_notifier_target_idx_ = to;
     return sm_commit_notifier_target_idx_;
-}
-
-bool raft_server::reset_sm_commit_notifier_target_idx(uint64_t expected) {
-    recur_lock(lock_);
-    sm_commit_notifier_notified_idx_ = expected;
-    return true;
 }
 
 bool raft_server::apply_config_log_entry(ptr<log_entry>& le,
@@ -1232,15 +1204,6 @@ void raft_server::reconfigure(const ptr<cluster_config>& new_config) {
         }
     }
 
-    if ( uncommitted_config_ &&
-         uncommitted_config_->get_log_idx() == new_config->get_log_idx() ) {
-        // All configs are committed.
-        p_in("clearing uncommitted config at log %" PRIu64 ", prev %" PRIu64,
-             uncommitted_config_->get_log_idx(),
-             uncommitted_config_->get_prev_log_idx());
-        uncommitted_config_.reset();
-    }
-
     if (invoke_join_cb) {
         cb_func::Param param(id_, leader_);
         ptr<cluster_config> c_conf = get_config();
@@ -1329,6 +1292,16 @@ void raft_server::wake_up_sm_commit() {
 
 bool raft_server::is_sm_commit_paused() const {
     return sm_commit_paused_ || snp_install_pauses_;
+}
+
+bool raft_server::has_sm_commit_work() const {
+    return !is_sm_commit_paused() &&
+           quick_commit_index_ > sm_commit_index_ &&
+           log_store_->next_slot() - 1 > sm_commit_index_;
+}
+
+bool raft_server::is_sm_commit_notify_pending() const {
+    return sm_commit_notifier_target_idx_ > sm_commit_notifier_notified_idx_;
 }
 
 bool raft_server::is_state_machine_execution_paused() const {

@@ -141,6 +141,9 @@ limitations under the License.
 // If set, RPC message (response) includes result code
 #define INCLUDE_RESULT_CODE (0x20)
 
+// Any of these makes the context of a response composite data.
+#define INCLUDE_COMPOSITE_CTX (INCLUDE_META | INCLUDE_HINT | INCLUDE_RESULT_CODE)
+
 // If set, and
 //   - If it is used in a request (leader -> follower),
 //     the follower has been excluded from the quorum,
@@ -2139,12 +2142,9 @@ private:
         byte accepted_val = bs.get_u8();
         int32 carried_data_size = bs.get_i32();
         if ( carried_data_size < 0 ) {
-            receive_timer_.cancel();
-            std::string err_msg = sstrfmt( "bad data size %d in response from "
-                                           "peer %d, %s:%s" )
-                                           .fmt( carried_data_size, req->get_dst(),
-                                                 host_.c_str(), port_.c_str() );
-            handle_error(req, err_msg, when_done);
+            fail_response( req, when_done,
+                           sstrfmt("bad data size %d in response")
+                               .fmt(carried_data_size) );
             return;
         }
         ptr<resp_msg> rsp
@@ -2171,16 +2171,11 @@ private:
         }
 
         if (carried_data_size) {
-            ptr<buffer> ctx_buf;
-            try {
-                ctx_buf = buffer::alloc(carried_data_size);
-            } catch (const std::bad_alloc&) {
-                receive_timer_.cancel();
-                std::string err_msg = sstrfmt( "cannot allocate %d bytes for response "
-                                               "from peer %d, %s:%s" )
-                                               .fmt( carried_data_size, req->get_dst(),
-                                                     host_.c_str(), port_.c_str() );
-                handle_error(req, err_msg, when_done);
+            ptr<buffer> ctx_buf = alloc_or_null(carried_data_size);
+            if (!ctx_buf) {
+                fail_response( req, when_done,
+                               sstrfmt("cannot allocate %d bytes for response")
+                                   .fmt(carried_data_size) );
                 return;
             }
             aa::read( ssl_enabled_, ssl_socket_, socket_,
@@ -2195,7 +2190,7 @@ private:
                                  std::placeholders::_1,
                                  std::placeholders::_2 ),
                       use_strand_ ? &ssl_strand_ : nullptr );
-        } else if ( flags & (INCLUDE_META | INCLUDE_HINT | INCLUDE_RESULT_CODE) ) {
+        } else if (flags & INCLUDE_COMPOSITE_CTX) {
             ptr<buffer> ctx_buf = buffer::alloc(0);
             ctx_read(req, rsp, when_done, ctx_buf, flags, std::error_code(), 0);
         } else {
@@ -2222,9 +2217,7 @@ private:
             return;
         }
 
-        if ( !(flags & INCLUDE_META) &&
-             !(flags & INCLUDE_HINT) &&
-	     !(flags & INCLUDE_RESULT_CODE)) {
+        if (!(flags & INCLUDE_COMPOSITE_CTX)) {
             // Neither meta nor hint nor result code exists,
             // just use the buffer as it is for ctx.
             ctx_buf->pos(0);
@@ -2238,12 +2231,8 @@ private:
         buffer_serializer bs(ctx_buf);
         auto fits = [&bs](size_t len) { return len <= bs.size() - bs.pos(); };
         auto reject = [&](const char* what) {
-            receive_timer_.cancel();
-            std::string err_msg = sstrfmt( "malformed %s in response from "
-                                           "peer %d, %s:%s" )
-                                           .fmt( what, req->get_dst(),
-                                                 host_.c_str(), port_.c_str() );
-            handle_error(req, err_msg, when_done);
+            fail_response( req, when_done,
+                           sstrfmt("malformed %s in response").fmt(what) );
         };
 
         // 1) Custom meta.
@@ -2305,16 +2294,11 @@ private:
         size_t ctx_len = bs.size() - bs.pos() - result_code_len;
         if (ctx_len) {
             // It has context, read it.
-            ptr<buffer> actual_ctx;
-            try {
-                actual_ctx = buffer::alloc(ctx_len);
-            } catch (const std::bad_alloc&) {
-                receive_timer_.cancel();
-                std::string err_msg = sstrfmt( "cannot allocate %zu bytes for response "
-                                               "context from peer %d, %s:%s" )
-                                               .fmt( ctx_len, req->get_dst(),
-                                                     host_.c_str(), port_.c_str() );
-                handle_error(req, err_msg, when_done);
+            ptr<buffer> actual_ctx = alloc_or_null(ctx_len);
+            if (!actual_ctx) {
+                fail_response( req, when_done,
+                               sstrfmt("cannot allocate %zu bytes for response context")
+                                   .fmt(ctx_len) );
                 return;
             }
             bs.get_buffer(actual_ctx);
@@ -2328,6 +2312,28 @@ private:
         }
 
         post_read(req, rsp, when_done);
+    }
+
+    // Ends the read of the response to `req` with the error
+    // "<what> from peer N, host:port".
+    void fail_response(ptr<req_msg>& req,
+                       rpc_handler& when_done,
+                       const std::string& what)
+    {
+        receive_timer_.cancel();
+        std::string err_msg = what +
+                              sstrfmt(" from peer %d, %s:%s")
+                                  .fmt( req->get_dst(), host_.c_str(),
+                                        port_.c_str() );
+        handle_error(req, err_msg, when_done);
+    }
+
+    static ptr<buffer> alloc_or_null(size_t size) {
+        try {
+            return buffer::alloc(size);
+        } catch (const std::bad_alloc&) {
+            return nullptr;
+        }
     }
 
     bool handle_custom_resp_meta(ptr<req_msg>& req,

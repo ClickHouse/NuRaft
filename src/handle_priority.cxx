@@ -154,8 +154,6 @@ bool raft_server::append_priority_change(const int srv_id,
 
     // Create a log for new configuration, it should be replicated.
     store_config_entry(cloned_config);
-    config_changing_ = true;
-    uncommitted_config_ = cloned_config;
     request_append_entries();
     return true;
 }
