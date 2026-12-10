@@ -199,15 +199,18 @@ public:
         }
         int32 leader_id = leader_id_;
         ptr<std::atomic<bool>> abandoned = abandoned_;
+        wptr<rpc_client> rpc = rpc_;
         ptr<logger> l_ = logger_;
         rpc_handler handler =
-            [req, when_done, leader_id, abandoned, l_]
+            [req, when_done, leader_id, abandoned, rpc, l_]
             (ptr<resp_msg>& resp, ptr<rpc_exception>& err) {
                 if (err || !resp || resp->get_src() == leader_id) {
                     when_done(resp, err);
                     return;
                 }
                 abandoned->store(true);
+                ptr<rpc_client> rpc_cli = rpc.lock();
+                if (rpc_cli) rpc_cli->abandon();
                 std::string msg = "reply from server " +
                                   std::to_string(resp->get_src()) +
                                   " at the endpoint of leader " +
@@ -230,6 +233,11 @@ public:
 
     bool supports_pipelining() const __override__ {
         return rpc_->supports_pipelining();
+    }
+
+    void abandon() __override__ {
+        abandoned_->store(true);
+        rpc_->abandon();
     }
 
 private:

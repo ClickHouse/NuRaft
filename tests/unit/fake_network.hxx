@@ -604,6 +604,8 @@ public:
 
     bool is_abandoned() const;
 
+    void abandon();
+
     void setAbandoned(bool to) { abandoned = to; }
 
 private:

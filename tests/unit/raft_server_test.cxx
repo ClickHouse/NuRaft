@@ -5188,11 +5188,15 @@ int forwarded_reply_from_other_server_test() {
     CHK_FALSE( ret2->get_accepted() );
     CHK_EQ( cmd_result_code::FAILED, ret2->get_result_code() );
 
-    // A stream opened now is abandoned by S3's acceptance.
+    // A stream opened now is abandoned by S3's acceptance, and the appends
+    // queued behind it, as on a pipelined client, are not sent.
     s3_last = s3.raftServer->get_last_log_idx();
     stream = s2.raftServer->open_client_req_stream(1000);
     CHK_NONNULL( stream.get() );
     stream->append( {make_buffer(8)} );
+    stream->append( {make_buffer(8)} );
+    stream->append( {make_buffer(8)} );
+    CHK_EQ( 3, s2.fNet->getNumPendingReqs("S1") );
     CHK_TRUE( s2.fNet->delieverReqTo("S1") );
     CHK_EQ( s3_last + 1, s3.raftServer->get_last_log_idx() );
     resp = s2.fNet->getFirstPendingResp("S1");
@@ -5201,6 +5205,9 @@ int forwarded_reply_from_other_server_test() {
     CHK_EQ( cmd_result_code::OK, resp->get_result_code() );
     CHK_TRUE( s2.fNet->handleRespFrom("S1") );
     CHK_TRUE( stream->is_abandoned() );
+    CHK_TRUE( stream->is_idle() );
+    CHK_EQ( 0, s2.fNet->getNumPendingReqs("S1") );
+    CHK_EQ( s3_last + 1, s3.raftServer->get_last_log_idx() );
     CHK_EQ( term, s2.raftServer->get_term() );
 
     // A client that S3's reply abandoned fails the next request at once,

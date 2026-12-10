@@ -1487,6 +1487,11 @@ public:
         return abandoned_;
     }
 
+    void abandon() override {
+        abandoned_ = true;
+        close_socket(lstrfmt("abandoned client to %s").fmt(host_.c_str()));
+    }
+
     bool supports_pipelining() const override {
         return streaming_mode_;
     }
@@ -1886,18 +1891,14 @@ private:
 
         // Clear write queue and read queue here
         // from oldest to latest, read queue first.
-        // The two queues may have an overlap of one element,
-        // if post_send added the request to pending_read_reqs_
-        // but didn't remove it from pending_write_reqs_ yet.
-        // Detect that with last_cancelled_read_req.
-        ptr<req_msg> last_cancelled_read_req = cancel_pending_requests(pending_read_reqs_, pending_read_reqs_lock_, err_msg, nullptr);
-        cancel_pending_requests(pending_write_reqs_, pending_write_reqs_lock_, err_msg, last_cancelled_read_req);
+        // A request is in at most one of them (see post_send).
+        cancel_pending_requests(pending_read_reqs_, pending_read_reqs_lock_, err_msg);
+        cancel_pending_requests(pending_write_reqs_, pending_write_reqs_lock_, err_msg);
     }
 
-    ptr<req_msg> cancel_pending_requests(std::list<ptr<pending_req_pkg>>& reqs_list,
+    void cancel_pending_requests(std::list<ptr<pending_req_pkg>>& reqs_list,
                                  std::mutex& lock,
-                                 std::string& err_msg,
-                                 ptr<req_msg> skip_first_req) {
+                                 std::string& err_msg) {
         std::list<ptr<pending_req_pkg>> reqs_to_cancel;
         {
             auto_lock(lock);
@@ -1906,8 +1907,6 @@ private:
 
         for (auto it = reqs_to_cancel.begin(); it != reqs_to_cancel.end(); ++it) {
             auto& pkg = *it;
-            if (it == reqs_to_cancel.begin() && pkg->req_ == skip_first_req)
-                continue;
             ptr<resp_msg> rsp;
             if (err_msg.empty()) {
                 err_msg = lstrfmt("socket to host %s is closed").fmt( host_.c_str() );
@@ -1916,13 +1915,7 @@ private:
             pkg->when_done_(rsp, except);
         }
 
-        ptr<req_msg> last_req;
-        if (!reqs_to_cancel.empty())
-            last_req = reqs_to_cancel.back()->req_;
-
         reqs_to_cancel.clear();
-
-        return last_req;
     }
 
     void cancel_socket(const ERROR_CODE& err) {
@@ -2039,31 +2032,22 @@ private:
     }
 
     void post_send(ptr<req_msg>& req, rpc_handler& when_done, uint64_t receive_timeout_ms) {
-        // first process read
+        // Moves the request from the write queue to the read queue under both
+        // locks, so that `close_socket` finds it in exactly one of them.
         bool immediate_action_needed = false;
+        ptr<pending_req_pkg> next_req_pkg{nullptr};
         {
-            auto_lock(pending_read_reqs_lock_);
+            std::lock_guard<std::mutex> write_guard(pending_write_reqs_lock_);
+            std::lock_guard<std::mutex> read_guard(pending_read_reqs_lock_);
             if (abandoned_)
-                return; // close_socket already drained pending_read_reqs_, don't add to it
+                return; // close_socket fails it from pending_write_reqs_
             pending_read_reqs_.push_back(cs_new<pending_req_pkg>(req, when_done, receive_timeout_ms));
             immediate_action_needed = (pending_read_reqs_.size() == 1);
             p_tr("msg to peer %d has been write down, start_log_idx: %" PRIu64 ", "
                  "size: %" PRIu64 ", pending read reqs: %" PRIu64 "", req->get_dst(),
                  req->get_last_log_idx(),
                  req->log_entries().size(), pending_read_reqs_.size());
-        }
 
-        if (immediate_action_needed) {
-            register_response_read(req, when_done, receive_timeout_ms);
-        }
-
-        // next process write
-        ptr<pending_req_pkg> next_req_pkg{nullptr};
-        {
-            auto_lock(pending_write_reqs_lock_);
-            // NOTE:
-            //   The queue can be empty even though there was no `pop_front`,
-            //   due to `close_socket()` when connection is suddenly closed.
             if (!pending_write_reqs_.empty()) {
                 pending_write_reqs_.pop_front();
             }
@@ -2074,6 +2058,10 @@ private:
                      next_req_pkg->req_->get_last_log_idx(),
                      pending_write_reqs_.size());
             }
+        }
+
+        if (immediate_action_needed) {
+            register_response_read(req, when_done, receive_timeout_ms);
         }
 
         if (next_req_pkg) {
@@ -2413,7 +2401,7 @@ private:
             when_done(rsp, except);
         }
 
-        if (next_req_pkg) {
+        if (next_req_pkg && !abandoned_) {
             register_response_read(next_req_pkg->req_,
                                    next_req_pkg->when_done_,
                                    next_req_pkg->timeout_ms_);

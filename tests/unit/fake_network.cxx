@@ -443,6 +443,18 @@ void FakeClient::dropPackets() {
     pendingResps.clear();
 }
 
+void FakeClient::abandon() {
+    // Like `asio_rpc_client`: the requests not sent yet fail.
+    abandoned = true;
+    std::list<FakeNetwork::ReqPkg> reqs;
+    reqs.swap(pendingReqs);
+    for (auto& pkg: reqs) {
+        ptr<resp_msg> rsp;
+        ptr<rpc_exception> exp( cs_new<rpc_exception>("abandoned client", pkg.req) );
+        pkg.whenDone(rsp, exp);
+    }
+}
+
 bool FakeClient::isDstOnline() {
     if (!dstNet) return false;
     return dstNet->isOnline();
