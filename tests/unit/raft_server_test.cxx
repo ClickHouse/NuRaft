@@ -3768,6 +3768,119 @@ int log_sync_pack_past_commit_test()
     return 0;
 }
 
+// mode 0: a batch size of 0, mode 1: a negative batch size,
+// mode 2: a negative stop gap.
+int log_sync_never_sends_empty_pack_test(int mode)
+{
+    bool negative_stop_gap = (mode == 2);
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    raft_params params;
+    uint64_t idx_before_div = 0;
+    uint64_t idx_after_div = 0;
+    const size_t MORE1 = 3;
+    CHK_Z( rejoiner_with_replaced_tail( s1, s2, s3,
+                                        negative_stop_gap ? 1000 : 0, MORE1,
+                                        params, idx_before_div, idx_after_div ) );
+    uint64_t start = idx_before_div + 1;
+    uint64_t commit2 = s2.raftServer->get_committed_log_idx();
+    CHK_GT( commit2, start );
+
+    if (mode)
+    {
+        raft_params p2 = s2.raftServer->get_current_params();
+        if (negative_stop_gap)
+        {
+            p2.log_sync_stop_gap_ = -1;
+        }
+        else
+        {
+            p2.log_sync_batch_size_ = -1;
+        }
+        s2.raftServer->update_params(p2);
+    }
+
+    // S2 adds S1 back; the log sync starts at S1's commit index + 1.
+    s2.raftServer->add_srv( *s1.getTestMgr()->get_srv_config() );
+    CHK_TRUE( s2.fNet->delieverReqTo( s1_addr ) );
+    CHK_TRUE( s2.fNet->handleRespFrom( s1_addr ) );
+    CHK_TRUE( s1.raftServer->is_catching_up() );
+    ptr<req_msg> sync_req = s2.fNet->getFirstPendingReq( s1_addr );
+    CHK_NONNULL( sync_req.get() );
+    CHK_EQ( msg_type::sync_log_request, sync_req->get_type() );
+    CHK_EQ( start, sync_req->get_last_log_idx() + 1 );
+
+    // Every pack S2 sends to S1 carries at least one log.
+    size_t num_packs = 0;
+    for (size_t ii = 0; ii < 50; ++ii)
+    {
+        ptr<req_msg> req = s2.fNet->getFirstPendingReq( s1_addr );
+        if ( req && req->get_type() == msg_type::sync_log_request )
+        {
+            buffer& pack = req->log_entries()[0]->get_buf();
+            pack.pos(0);
+            int32 pack_len = pack.get_int();
+            pack.pos(0);
+            CHK_GT( pack_len, 0 );
+            if (!negative_stop_gap)
+            {
+                // A batch size that is not positive sends one log per pack.
+                CHK_EQ( 1, pack_len );
+            }
+            ++num_packs;
+        }
+        s2.fNet->execReqResp();
+        CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+        if ( !s2.fNet->getNumPendingReqs(s1_addr) &&
+             !s2.fNet->getNumPendingResps(s1_addr) ) break;
+    }
+    for (size_t ii = 0; ii < 2; ++ii)
+    {
+        s2.fTimer->invoke(timer_task_type::heartbeat_timer);
+        s2.fNet->execReqResp();
+        CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    }
+
+    // A batch size that is not positive sends one pack per log, from `start`
+    // to `commit2 - 1`; a negative stop gap sends one pack, then the gap of 0
+    // ends the sync.
+    CHK_EQ( negative_stop_gap ? 1 : commit2 - start, num_packs );
+    CHK_NONNULL( s2.raftServer->get_config()->get_server(s1.myId).get() );
+    CHK_FALSE( s1.raftServer->is_catching_up() );
+
+    // S1 rolled back its replaced tail, backwards, and pre-committed and
+    // committed what the cluster did.
+    const std::list<uint64_t>& r_idxs = s1.getTestSm()->getRollbackIdxs();
+    CHK_EQ( MORE1, r_idxs.size() );
+    uint64_t r_expected = idx_after_div;
+    for (uint64_t idx: r_idxs)
+    {
+        CHK_EQ( r_expected--, idx );
+    }
+    CHK_EQ( idx_before_div, r_expected );
+    CHK_Z( s1.getTestSm()->getNumCommitsWithoutPreCommit() );
+    CHK_Z( s1.getTestSm()->getNumRollbacksWithoutPreCommit() );
+    CHK_Z( s1.getTestSm()->getNumRepeatedPreCommits() );
+    CHK_TRUE( s1.getTestSm()->isSame(*s2.getTestSm(), true) );
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+    f_base->destroy();
+
+    return 0;
+}
+
 int completed_join_response_cannot_affect_later_join_test()
 {
     reset_log_files();
@@ -7644,6 +7757,11 @@ int main(int argc, char** argv) {
 
     ts.doTest( "log sync pack past the commit index is not applied test",
                log_sync_pack_past_commit_test );
+
+    // A batch size of 0 or negative, or a negative stop gap at a gap of 0.
+    ts.doTest( "log sync never sends an empty pack test",
+               log_sync_never_sends_empty_pack_test,
+               TestRange<int>( {0, 1, 2} ) );
 
     ts.doTest( "completed join response cannot affect later join test",
                completed_join_response_cannot_affect_later_join_test );
