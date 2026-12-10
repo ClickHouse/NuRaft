@@ -6953,6 +6953,163 @@ int async_append_handler_test() {
     return 0;
 }
 
+int tracked_write_committed_during_append_test(bool use_global_mgr) {
+    reset_log_files();
+    if (use_global_mgr) {
+        nuraft_global_mgr::init();
+    }
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    // Runs once, inside S1's `AppendLogs` callback of write B.
+    std::function<int()> in_append_logs;
+    int in_append_logs_rc = -1;
+    cb_func::func_type cb = [&](cb_func::Type type, cb_func::Param* param) {
+        if (type == cb_func::Type::AppendLogs && in_append_logs) {
+            std::function<int()> func = std::move(in_append_logs);
+            in_append_logs = nullptr;
+            in_append_logs_rc = func();
+        }
+        return cb_default(type, param);
+    };
+
+    std::atomic<bool> got_a(false);
+    EventAwaiter ea_a;
+    std::atomic<bool> got_b(false);
+    EventAwaiter ea_b;
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    TestSuite::GcFunc teardown([&]() {
+        for (RaftPkg* pp: {&s2, &s3}) {
+            if (pp->raftServer && pp->raftServer->is_state_machine_execution_paused()) {
+                pp->raftServer->resume_state_machine_execution();
+            }
+        }
+        for (RaftPkg* pp: pkgs) {
+            if (pp->raftServer) pp->raftServer->shutdown();
+        }
+        f_base->destroy();
+        if (use_global_mgr) {
+            nuraft_global_mgr::shutdown();
+        }
+    });
+
+    CHK_Z( launch_servers( pkgs, nullptr, false, cb ) );
+    CHK_Z( make_group( pkgs ) );
+
+    for (auto& entry: pkgs) {
+        RaftPkg* pp = entry;
+        raft_params param = pp->raftServer->get_current_params();
+        param.locking_method_type_ = raft_params::dual_mutex;
+        param.return_method_ = raft_params::async_handler;
+        param.track_peers_sm_commit_idx_ = true;
+        pp->raftServer->update_params(param);
+    }
+
+    // S2 and S3 report their state machine commit index.
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    CHK_TRUE( s1.fNet->execReqResp() );
+    ptr<peer> s2_peer = s1.fNet->getPeer(s1.raftServer.get(), s2.myId);
+    ptr<peer> s3_peer = s1.fNet->getPeer(s1.raftServer.get(), s3.myId);
+    CHK_NONNULL( s2_peer.get() );
+    CHK_NONNULL( s3_peer.get() );
+    CHK_GT( s2_peer->get_sm_committed_idx(), (uint64_t)0 );
+    CHK_GT( s3_peer->get_sm_committed_idx(), (uint64_t)0 );
+
+    // S2 and S3 apply nothing until both writes are committed, so their
+    // reports move the notify target from below A straight to B.
+    s2.raftServer->pause_state_machine_execution(COMMIT_TIMEOUT_SEC * 1000);
+    s3.raftServer->pause_state_machine_execution(COMMIT_TIMEOUT_SEC * 1000);
+    CHK_TRUE( s2.raftServer->is_state_machine_execution_paused() );
+    CHK_TRUE( s3.raftServer->is_state_machine_execution_paused() );
+
+    std::string test_msg = "test";
+    ptr<buffer> msg_a = buffer::alloc(test_msg.size() + 1);
+    msg_a->put(test_msg);
+    ptr< cmd_result< ptr<buffer> > > ret_a =
+        s1.raftServer->append_entries( {msg_a} );
+    CHK_TRUE( ret_a->get_accepted() );
+    ulong idx_a = s1.raftServer->get_last_log_idx();
+    ulong idx_b = idx_a + 1;
+    cmd_result< ptr<buffer> >::handler_type handler_a =
+        [&](ptr<buffer>& result, ptr<std::exception>& err) {
+            got_a = true;
+            ea_a.invoke();
+        };
+    ret_a->when_ready( handler_a );
+
+    in_append_logs = [&]() -> int {
+        CHK_EQ( idx_b, s1.raftServer->get_last_log_idx() );
+
+        // S2 and S3 store A and B and learn that B is committed.
+        for (size_t ii = 0; ii < 5; ++ii) {
+            if (s2.raftServer->get_target_committed_log_idx() == idx_b &&
+                s3.raftServer->get_target_committed_log_idx() == idx_b) {
+                break;
+            }
+            s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+            CHK_TRUE( s1.fNet->execReqResp() );
+        }
+        CHK_EQ( idx_b, s2.raftServer->get_target_committed_log_idx() );
+        CHK_EQ( idx_b, s3.raftServer->get_target_committed_log_idx() );
+        CHK_Z( wait_for_sm_exec({&s1}, COMMIT_TIMEOUT_SEC) );
+        CHK_EQ( idx_b, s1.raftServer->get_committed_log_idx() );
+        CHK_FALSE( ret_a->has_result() );
+
+        // S2 and S3 apply A and B, then report B.
+        s2.raftServer->resume_state_machine_execution();
+        s3.raftServer->resume_state_machine_execution();
+        CHK_Z( wait_for_sm_exec({&s2, &s3}, COMMIT_TIMEOUT_SEC) );
+        for (size_t ii = 0; ii < 3; ++ii) {
+            if (s2_peer->get_sm_committed_idx() == idx_b &&
+                s3_peer->get_sm_committed_idx() == idx_b) {
+                break;
+            }
+            s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+            CHK_TRUE( s1.fNet->execReqResp() );
+        }
+        CHK_EQ( idx_b, s2_peer->get_sm_committed_idx() );
+        CHK_EQ( idx_b, s3_peer->get_sm_committed_idx() );
+
+        // The scan that returns A's result has passed B.
+        ea_a.wait_ms(COMMIT_TIMEOUT_SEC * 1000);
+        CHK_TRUE( got_a );
+        return 0;
+    };
+
+    ptr<buffer> msg_b = buffer::alloc(test_msg.size() + 1);
+    msg_b->put(test_msg);
+    ptr< cmd_result< ptr<buffer> > > ret_b =
+        s1.raftServer->append_entries( {msg_b} );
+    CHK_Z( in_append_logs_rc );
+    CHK_TRUE( ret_b->get_accepted() );
+    cmd_result< ptr<buffer> >::handler_type handler_b =
+        [&](ptr<buffer>& result, ptr<std::exception>& err) {
+            got_b = true;
+            ea_b.invoke();
+        };
+    ret_b->when_ready( handler_b );
+
+    // Nothing is delivered from here on.
+    ea_b.wait_ms(COMMIT_TIMEOUT_SEC * 1000);
+    CHK_TRUE( got_b );
+    CHK_EQ( cmd_result_code::OK, ret_b->get_result_code() );
+    ptr<buffer> result_b = ret_b->get();
+    CHK_NONNULL( result_b.get() );
+    result_b->pos(0);
+    buffer_serializer bs(result_b);
+    CHK_EQ( idx_b, bs.get_u64() );
+
+    return 0;
+}
+
 int async_append_handler_cancel_test() {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -8169,6 +8326,10 @@ int main(int argc, char** argv) {
 
     ts.doTest( "async append handler test",
                async_append_handler_test );
+
+    ts.doTest( "tracked write committed during append test",
+               tracked_write_committed_during_append_test,
+               TestRange<bool>({false, true}) );
 
     ts.doTest( "async append handler cancel test",
                async_append_handler_cancel_test );

@@ -223,21 +223,6 @@ ptr<resp_msg> raft_server::handle_cli_req(req_msg& req,
     if (num_entries) {
         log_store_->end_of_append_batch(last_idx - num_entries + 1, num_entries);
     }
-    try_update_precommit_index(last_idx);
-    resp_idx = log_store_->next_slot();
-
-    // Finished appending logs and pre_commit of itself.
-    cb_func::Param param(id_, leader_);
-    param.ctx = &last_idx;
-    CbReturnCode rc = ctx_->cb_func_.call(cb_func::AppendLogs, &param);
-    if (rc == CbReturnCode::ReturnNull) return nullptr;
-
-    size_t sleep_us = debugging_options::get_instance()
-                      .handle_cli_req_sleep_us_.load(std::memory_order_relaxed);
-    if (sleep_us) {
-        // Sleep if the debugging option is given.
-        timer_helper::sleep_us(sleep_us);
-    }
 
     if (!get_config()->is_async_replication()) {
         // Sync replication:
@@ -285,6 +270,24 @@ ptr<resp_msg> raft_server::handle_cli_req(req_msg& req,
         p_dv( "asynchronously replicated %" PRIu64 ", return value %s",
               last_idx, ret_value ? "set" : "null" );
         resp->set_ctx(ret_value);
+    }
+
+    // Nothing above `precommit_index_` is replicated or counted for the
+    // commit, so `last_idx` cannot be committed before this.
+    try_update_precommit_index(last_idx);
+    resp_idx = log_store_->next_slot();
+
+    // Finished appending logs and pre_commit of itself.
+    cb_func::Param param(id_, leader_);
+    param.ctx = &last_idx;
+    CbReturnCode rc = ctx_->cb_func_.call(cb_func::AppendLogs, &param);
+    if (rc == CbReturnCode::ReturnNull) return nullptr;
+
+    size_t sleep_us = debugging_options::get_instance()
+                      .handle_cli_req_sleep_us_.load(std::memory_order_relaxed);
+    if (sleep_us) {
+        // Sleep if the debugging option is given.
+        timer_helper::sleep_us(sleep_us);
     }
 
     resp->accept(resp_idx);
