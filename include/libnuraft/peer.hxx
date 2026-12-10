@@ -71,6 +71,7 @@ public:
         , long_pause_suppressed_(false)
         , rpc_errs_(0)
         , stale_rpc_responses_(0)
+        , other_server_responses_(0)
         , last_sent_idx_(0)
         , cnt_not_applied_(0)
         , cnt_backward_log_probe_(0)
@@ -310,6 +311,10 @@ public:
         rpc_.reset();
     }
 
+    // Closes the RPC client `rpc_client_id` if it is still the current one,
+    // as an RPC error does, so the next request connects again.
+    void close_rpc(uint64_t rpc_client_id);
+
     void reset_rpc_errs()   { rpc_errs_ = 0; }
     void inc_rpc_errs()     { rpc_errs_.fetch_add(1); }
     int32 get_rpc_errs()    { return rpc_errs_; }
@@ -317,6 +322,9 @@ public:
     void reset_stale_rpc_responses()    { stale_rpc_responses_ = 0; }
     int32_t inc_stale_rpc_responses()   { return stale_rpc_responses_.fetch_add(1); }
     int32_t get_stale_rpc_responses()   { return stale_rpc_responses_; }
+
+    void reset_other_server_responses()     { other_server_responses_ = 0; }
+    int32_t inc_other_server_responses()    { return other_server_responses_.fetch_add(1); }
 
     void set_last_sent_idx(ulong to)    { last_sent_idx_ = to; }
     ulong get_last_sent_idx() const     { return last_sent_idx_.load(); }
@@ -514,6 +522,9 @@ private:
                            ptr<resp_msg>& resp,
                            ptr<rpc_exception>& err);
 
+    // Requires `rpc_protector_`.
+    void close_rpc_locked();
+
     /**
      * Information (config) of this server.
      */
@@ -680,6 +691,11 @@ private:
      * For tracking stale RPC responses from the old client.
      */
     std::atomic<int32> stale_rpc_responses_;
+
+    /**
+     * For tracking responses from a server of another ID at this endpoint.
+     */
+    std::atomic<int32> other_server_responses_;
 
     /**
      * Start log index of the last sent append entries request.

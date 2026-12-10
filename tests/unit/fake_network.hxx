@@ -214,6 +214,12 @@ public:
         request_prevote(srv);
     }
 
+    void handlePeerResp(raft_server* srv, ptr<resp_msg> resp)
+    {
+        ptr<rpc_exception> err;
+        handle_peer_resp(srv, resp, err);
+    }
+
     bool isOnline() const { return online; }
 
     // Clients of this network fail every `send` inline and become abandoned.

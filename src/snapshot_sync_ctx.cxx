@@ -524,6 +524,12 @@ void snapshot_io_mgr::async_io_loop() {
                 request_guard.clear_context_if_current();
                 continue;
             }
+            if (!elem->sync_ctx_->is_async_snapshot_request_in_progress()) {
+                p_tr("drop snapshot request for peer %d, ended before it was "
+                     "sent, object %" PRIu64, dst_id, obj_idx);
+                request_guard.disarm();
+                continue;
+            }
 
             ulong term = elem->raft_->state_->get_term();
             ulong commit_idx = elem->raft_->quick_commit_index_;
