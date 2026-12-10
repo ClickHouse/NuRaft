@@ -60,6 +60,12 @@ public:
     // handler has fired. In the main asio implementation, this
     // corresponds to asio_service_options::streaming_mode_.
     virtual bool supports_pipelining() const { return false; }
+
+    // Abandons the client as an RPC error does: later requests fail at once.
+    // A pipelined client also fails the requests not answered yet, queued or
+    // waiting for a reply, but a request whose write has started can still
+    // reach the server. No-op by default.
+    virtual void abandon() {}
 };
 
 }

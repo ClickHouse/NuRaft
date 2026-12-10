@@ -471,6 +471,10 @@ public:
         become_leader(srv);
     }
 
+    ptr<rpc_client> createLeaderClient(raft_server* srv, int32 leader_id) {
+        return create_leader_client(srv, leader_id);
+    }
+
     void handleInstallSnapshotRespNewMember(raft_server* srv, resp_msg& resp) {
         handle_install_snapshot_resp_new_member(srv, resp);
     }
@@ -632,6 +636,8 @@ public:
     uint64_t get_id() const;
 
     bool is_abandoned() const;
+
+    void abandon();
 
     void setAbandoned(bool to) { abandoned = to; }
 

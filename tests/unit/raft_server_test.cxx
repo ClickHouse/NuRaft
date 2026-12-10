@@ -5597,6 +5597,149 @@ int auto_forwarding_queue_after_stop_test() {
     return 0;
 }
 
+int forwarded_reply_from_other_server_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    // Started later at S1's endpoint, in a configuration of its own.
+    RaftPkg s3(f_base, 3, "S1");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    auto set_params = [](RaftPkg& pp) {
+        raft_params param = pp.raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        param.auto_forwarding_ = true;
+        // One request in flight, the next ones are queued.
+        param.auto_forwarding_max_connections_ = 1;
+        pp.raftServer->update_params(param);
+    };
+    set_params(s1);
+    set_params(s2);
+
+    // A stream to S1 stays usable after S1's reply.
+    ulong s1_last = s1.raftServer->get_last_log_idx();
+    ptr<client_req_stream> stream = s2.raftServer->open_client_req_stream(1000);
+    CHK_NONNULL( stream.get() );
+    stream->append( {make_buffer(8)} );
+    CHK_TRUE( s2.fNet->execReqResp("S1") );
+    CHK_EQ( s1_last + 1, s1.raftServer->get_last_log_idx() );
+    CHK_FALSE( stream->is_abandoned() );
+    CHK_TRUE( stream->is_idle() );
+
+    // S3 answers at S1's endpoint now, as the leader of its own configuration
+    // in S2's term.
+    f_base->removeNetwork("S1");
+    CHK_Z( launch_servers( {&s3} ) );
+    set_params(s3);
+    CHK_TRUE( s3.raftServer->is_leader() );
+    ulong term = s2.raftServer->get_term();
+    CHK_EQ( term, s3.raftServer->get_term() );
+    CHK_EQ( s1.myId, s2.raftServer->get_leader() );
+
+    // S3 accepts a request that S2 forwards, and S2 fails it.
+    ulong s3_last = s3.raftServer->get_last_log_idx();
+    ptr<raft_result> ret = append_one(s2, 8);
+    ptr<FakeClient> client = s2.fNet->findClient("S1");
+    CHK_NONNULL( client.get() );
+    CHK_TRUE( s2.fNet->delieverReqTo("S1") );
+    CHK_EQ( s3_last + 1, s3.raftServer->get_last_log_idx() );
+    ptr<resp_msg> resp = s2.fNet->getFirstPendingResp("S1");
+    CHK_NONNULL( resp.get() );
+    CHK_TRUE( resp->get_accepted() );
+    CHK_EQ( s3.myId, resp->get_src() );
+    CHK_TRUE( s2.fNet->handleRespFrom("S1") );
+    CHK_TRUE( ret->has_result() );
+    CHK_FALSE( ret->get_accepted() );
+    CHK_EQ( cmd_result_code::FAILED, ret->get_result_code() );
+
+    // S2 does not use that client again: the next request goes on a new
+    // client, and the request queued behind it on another one.
+    ptr<raft_result> ret1 = append_one(s2, 8);
+    ptr<raft_result> ret2 = append_one(s2, 8);
+    ptr<FakeClient> client1 = s2.fNet->findClient("S1");
+    CHK_TRUE( client1 != client );
+    CHK_EQ( 1, s2.fNet->getNumPendingReqs("S1") );
+    CHK_FALSE( ret2->has_result() );
+    CHK_TRUE( s2.fNet->execReqResp("S1") );
+    CHK_FALSE( ret1->get_accepted() );
+    CHK_EQ( cmd_result_code::FAILED, ret1->get_result_code() );
+    CHK_FALSE( ret2->has_result() );
+    CHK_TRUE( s2.fNet->findClient("S1") != client1 );
+    CHK_EQ( 1, s2.fNet->getNumPendingReqs("S1") );
+    CHK_TRUE( s2.fNet->execReqResp("S1") );
+    CHK_FALSE( ret2->get_accepted() );
+    CHK_EQ( cmd_result_code::FAILED, ret2->get_result_code() );
+
+    // A stream opened now is abandoned by S3's acceptance, and the appends
+    // queued behind it, as on a pipelined client, are not sent.
+    s3_last = s3.raftServer->get_last_log_idx();
+    stream = s2.raftServer->open_client_req_stream(1000);
+    CHK_NONNULL( stream.get() );
+    stream->append( {make_buffer(8)} );
+    stream->append( {make_buffer(8)} );
+    stream->append( {make_buffer(8)} );
+    CHK_EQ( 3, s2.fNet->getNumPendingReqs("S1") );
+    CHK_TRUE( s2.fNet->delieverReqTo("S1") );
+    CHK_EQ( s3_last + 1, s3.raftServer->get_last_log_idx() );
+    resp = s2.fNet->getFirstPendingResp("S1");
+    CHK_NONNULL( resp.get() );
+    CHK_TRUE( resp->get_accepted() );
+    CHK_EQ( cmd_result_code::OK, resp->get_result_code() );
+    CHK_TRUE( s2.fNet->handleRespFrom("S1") );
+    CHK_TRUE( stream->is_abandoned() );
+    CHK_TRUE( stream->is_idle() );
+    CHK_EQ( 0, s2.fNet->getNumPendingReqs("S1") );
+    CHK_EQ( s3_last + 1, s3.raftServer->get_last_log_idx() );
+    CHK_EQ( term, s2.raftServer->get_term() );
+
+    // A client that S3's reply abandoned fails the next request at once,
+    // without sending it.
+    ptr<rpc_client> cli =
+        s2.fNet->createLeaderClient(s2.raftServer.get(), s1.myId);
+    CHK_NONNULL( cli.get() );
+    ptr<FakeClient> inner = s2.fNet->findClient("S1");
+    CHK_NONNULL( inner.get() );
+    size_t num_done = 0;
+    size_t num_failed = 0;
+    rpc_handler handler = [&num_done, &num_failed]
+                          (ptr<resp_msg>& resp, ptr<rpc_exception>& err) {
+        ++num_done;
+        if (err && !resp) ++num_failed;
+    };
+    ptr<req_msg> req = cs_new<req_msg>
+                       ( term, msg_type::client_request, 0, 0,
+                         (ulong)0, (ulong)0, (ulong)0 );
+    req->log_entries().push_back
+        ( cs_new<log_entry>(0, make_buffer(8), log_val_type::app_log) );
+    cli->send(req, handler);
+    CHK_EQ( 1, s2.fNet->getNumPendingReqs("S1") );
+    CHK_TRUE( s2.fNet->execReqResp("S1") );
+    CHK_EQ( 1, num_done );
+    CHK_EQ( 1, num_failed );
+    CHK_TRUE( inner->is_abandoned() );
+    // As over a transport whose `abandon` does nothing.
+    inner->setAbandoned(false);
+    CHK_TRUE( cli->is_abandoned() );
+    cli->send(req, handler);
+    CHK_EQ( 2, num_done );
+    CHK_EQ( 2, num_failed );
+    CHK_TRUE( s2.fNet->findClient("S1") == inner );
+    CHK_EQ( 0, s2.fNet->getNumPendingReqs("S1") );
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
 int follower_with_zero_commit_quorum_test(bool use_bg_thread) {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -8038,6 +8181,9 @@ int main(int argc, char** argv) {
 
     ts.doTest( "auto forwarding queue after stop test",
                auto_forwarding_queue_after_stop_test );
+
+    ts.doTest( "forwarded reply from other server test",
+               forwarded_reply_from_other_server_test );
 
     ts.doTest( "follower with zero commit quorum test",
                follower_with_zero_commit_quorum_test,
