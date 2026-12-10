@@ -605,12 +605,22 @@ public:
      * leader cannot make any progress.
      *
      * The option applies only with two voters that both have to vote in an
-     * election. Both servers must use the same `custom_election_quorum_size_`
-     * and `auto_adjust_quorum_for_small_cluster_`: the leader checks only its
-     * own election quorum. A membership change to or from two voters is not
-     * covered until every server has applied it, as a server that has not
-     * can still elect with the configuration before it. With more voters,
-     * the commit quorum stays the one without the option.
+     * election. Every server must set it, with the same
+     * `custom_election_quorum_size_` and
+     * `auto_adjust_quorum_for_small_cluster_`: the leader checks only its own
+     * election quorum. A server with the option reports to the leader what
+     * its state machine has applied, and while the newest configuration in
+     * its log has two voters, it votes only for one of them. The leader
+     * leaves out the receiver only once the other voter has reported, with
+     * the option set, over the current connection to it, applying the
+     * leader's configuration, and while no configuration change is pending,
+     * so a server still on an older configuration cannot be elected without
+     * the leader. A server reports only in the append responses it accepts,
+     * so a voter that needs a snapshot after its connection to the leader was
+     * replaced, for example after a restart, is not left out during it. A
+     * server must keep the option, on a version that has it, until it has
+     * caught up after any snapshot transfer to it. With more voters, the
+     * commit quorum stays the one without the option.
      */
     bool exclude_snp_receiver_from_quorum_;
 
