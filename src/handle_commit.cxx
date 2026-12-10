@@ -601,10 +601,11 @@ uint64_t raft_server::find_sm_commit_idx_to_notify() {
         quick_commit_index_ > (uint64_t)params->max_append_size_
         ? quick_commit_index_ - params->max_append_size_ : 0;
 
-    uint64_t min_commit_idx = sm_commit_index_;
+    uint64_t my_sm_commit_idx = sm_commit_index_;
+    uint64_t min_commit_idx = my_sm_commit_idx;
     std::vector<uint64_t> commit_idx_list;
     commit_idx_list.reserve(16);
-    commit_idx_list.push_back(sm_commit_index_);
+    commit_idx_list.push_back(my_sm_commit_idx);
 
     for_each_voting_members([&](const ptr<peer>& pp, int32_t resp_elapsed_ms) {
         if (is_excluded_from_quorum(*pp, resp_elapsed_ms,
@@ -629,7 +630,9 @@ uint64_t raft_server::find_sm_commit_idx_to_notify() {
     }
     min_commit_idx = commit_idx_list[idx_to_pick];
 
-    return min_commit_idx;
+    // A result carries the leader's return value, so never notify
+    // past what the leader's own state machine has applied.
+    return std::min(min_commit_idx, my_sm_commit_idx);
 }
 
 uint64_t raft_server::update_sm_commit_notifier_target_idx(uint64_t to) {

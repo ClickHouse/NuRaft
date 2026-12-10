@@ -7063,7 +7063,12 @@ int async_append_handler_cancel_test() {
     return 0;
 }
 
-int global_commit_worker_result_test(bool leader_applies_last) {
+// `mode` 0: the voters report last; 1: the leader applies last;
+// 2: the leader applies last and two state machines are the quorum;
+// 3: as 2, but S3 does not apply the entry, so S1 and S2 return it.
+int global_commit_worker_result_test(size_t mode) {
+    bool leader_applies_last = mode != 0;
+    bool s3_lags = mode == 3;
     reset_log_files();
     nuraft_global_config g_config;
     g_config.num_commit_threads_ = 1;
@@ -7087,6 +7092,9 @@ int global_commit_worker_result_test(bool leader_applies_last) {
     TestSuite::GcFunc teardown([&]() {
         if (s1.raftServer && s1.raftServer->is_state_machine_execution_paused()) {
             s1.raftServer->resume_state_machine_execution();
+        }
+        if (s3.raftServer && s3.raftServer->is_state_machine_execution_paused()) {
+            s3.raftServer->resume_state_machine_execution();
         }
         for (RaftPkg* pp: pkgs) {
             if (pp->raftServer) pp->raftServer->shutdown();
@@ -7112,6 +7120,9 @@ int global_commit_worker_result_test(bool leader_applies_last) {
         raft_params param = pp->raftServer->get_current_params();
         param.return_method_ = raft_params::async_handler;
         param.track_peers_sm_commit_idx_ = true;
+        if (mode >= 2) {
+            param.custom_commit_quorum_size_ = 2;
+        }
         pp->raftServer->update_params(param);
     }
 
@@ -7129,6 +7140,11 @@ int global_commit_worker_result_test(bool leader_applies_last) {
     if (leader_applies_last) {
         s1.raftServer->pause_state_machine_execution(COMMIT_TIMEOUT_SEC * 1000);
         CHK_TRUE( s1.raftServer->is_state_machine_execution_paused() );
+    }
+    if (s3_lags) {
+        // S3 keeps answering, but its state machine does not apply the entry.
+        s3.raftServer->pause_state_machine_execution(COMMIT_TIMEOUT_SEC * 1000);
+        CHK_TRUE( s3.raftServer->is_state_machine_execution_paused() );
     }
 
     std::string test_msg = "test";
@@ -7158,17 +7174,27 @@ int global_commit_worker_result_test(bool leader_applies_last) {
 
     // S2 and S3 apply the entry and report it.
     CHK_TRUE( s1.fNet->execReqResp() );
-    CHK_Z( wait_for_sm_exec({&s2, &s3}, COMMIT_TIMEOUT_SEC) );
+    if (s3_lags) {
+        CHK_Z( wait_for_sm_exec({&s2}, COMMIT_TIMEOUT_SEC) );
+    } else {
+        CHK_Z( wait_for_sm_exec({&s2, &s3}, COMMIT_TIMEOUT_SEC) );
+    }
     for (size_t ii = 0; ii < 3; ++ii) {
         if (s2_peer->get_sm_committed_idx() == idx &&
-            s3_peer->get_sm_committed_idx() == idx) {
+            (s3_lags || s3_peer->get_sm_committed_idx() == idx)) {
             break;
         }
         s1.fTimer->invoke( timer_task_type::heartbeat_timer );
         CHK_TRUE( s1.fNet->execReqResp() );
     }
     CHK_EQ( idx, s2_peer->get_sm_committed_idx() );
-    CHK_EQ( idx, s3_peer->get_sm_committed_idx() );
+    if (s3_lags) {
+        // S3 is in the list, behind the entry.
+        CHK_GT( s3_peer->get_sm_committed_idx(), (uint64_t)0 );
+        CHK_GT( idx, s3_peer->get_sm_committed_idx() );
+    } else {
+        CHK_EQ( idx, s3_peer->get_sm_committed_idx() );
+    }
 
     if (leader_applies_last) {
         // With one commit worker, S4's commit runs after the requests S1
@@ -7193,6 +7219,15 @@ int global_commit_worker_result_test(bool leader_applies_last) {
     ea_result.wait_ms(COMMIT_TIMEOUT_SEC * 1000);
     CHK_TRUE( got_result );
     CHK_EQ( cmd_result_code::OK, ret->get_result_code() );
+    // The leader's state machine returns the log index.
+    ptr<buffer> result = ret->get();
+    CHK_NONNULL( result.get() );
+    buffer_serializer bs(result);
+    CHK_EQ( idx, bs.get_u64() );
+    if (s3_lags) {
+        // Returned by S1 and S2 alone.
+        CHK_GT( idx, s3.raftServer->get_committed_log_idx() );
+    }
 
     return 0;
 }
@@ -8175,7 +8210,7 @@ int main(int argc, char** argv) {
 
     ts.doTest( "global commit worker result test",
                global_commit_worker_result_test,
-               TestRange<bool>({false, true}) );
+               TestRange<size_t>({0, 1, 2, 3}) );
 
     ts.doTest( "apply config log entry test",
                apply_config_test );
