@@ -177,10 +177,7 @@ void raft_server::commit_in_bg() {
 
         commit_in_bg_exec(0, is_log_store_commit_exec);
 
-        if (sm_commit_notifier_target_idx_ > sm_commit_notifier_notified_idx_) {
-            uint64_t target_idx = sm_commit_notifier_target_idx_;
-            scan_sm_commit_and_notify(target_idx);
-        }
+        scan_sm_commit_up_to_target();
 
      } catch (std::exception& err) {
         // LCOV_EXCL_START
@@ -428,7 +425,8 @@ void raft_server::commit_app_log(ulong idx_to_commit,
 
                 if (params->track_peers_sm_commit_idx_) {
                     // Respond upon all peers' SM commit.
-                    // It will be handled later in `commit_in_bg_exec`.
+                    // `commit_in_bg_exec` raises the notify target, and its
+                    // caller scans up to it.
 
                 } else {
                     // Respond upon the leader's SM commit.
@@ -606,6 +604,13 @@ void raft_server::scan_sm_commit_and_notify(uint64_t idx_upto) {
     sm_commit_notifier_notified_idx_ = idx_upto;
     p_tr("sm commit notifier scan done, notified index %" PRIu64,
          sm_commit_notifier_notified_idx_.load());
+}
+
+void raft_server::scan_sm_commit_up_to_target() {
+    uint64_t target_idx = sm_commit_notifier_target_idx_;
+    if (target_idx > sm_commit_notifier_notified_idx_) {
+        scan_sm_commit_and_notify(target_idx);
+    }
 }
 
 uint64_t raft_server::find_sm_commit_idx_to_notify() {

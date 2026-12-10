@@ -6874,6 +6874,140 @@ int async_append_handler_cancel_test() {
     return 0;
 }
 
+int global_commit_worker_result_test(bool leader_applies_last) {
+    reset_log_files();
+    nuraft_global_config g_config;
+    g_config.num_commit_threads_ = 1;
+    nuraft_global_mgr::init(g_config);
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+    std::string s4_addr = "S4";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    RaftPkg s4(f_base, 4, s4_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    std::atomic<bool> got_result(false);
+    EventAwaiter ea_result;
+
+    TestSuite::GcFunc teardown([&]() {
+        if (s1.raftServer && s1.raftServer->is_state_machine_execution_paused()) {
+            s1.raftServer->resume_state_machine_execution();
+        }
+        for (RaftPkg* pp: pkgs) {
+            if (pp->raftServer) pp->raftServer->shutdown();
+        }
+        if (s4.raftServer) s4.raftServer->shutdown();
+        f_base->destroy();
+        nuraft_global_mgr::shutdown();
+    });
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    // S4: a single-node cluster served by the same commit worker.
+    CHK_Z( launch_servers( {&s4} ) );
+    CHK_Z( wait_for_sm_exec({&s4}, COMMIT_TIMEOUT_SEC) );
+    CHK_TRUE( s4.raftServer->is_leader() );
+    raft_params s4_param = s4.raftServer->get_current_params();
+    s4_param.return_method_ = raft_params::async_handler;
+    s4.raftServer->update_params(s4_param);
+
+    for (auto& entry: pkgs) {
+        RaftPkg* pp = entry;
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        param.track_peers_sm_commit_idx_ = true;
+        pp->raftServer->update_params(param);
+    }
+
+    // S2 and S3 report their state machine commit index.
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    CHK_TRUE( s1.fNet->execReqResp() );
+    ptr<peer> s2_peer = s1.fNet->getPeer(s1.raftServer.get(), s2.myId);
+    ptr<peer> s3_peer = s1.fNet->getPeer(s1.raftServer.get(), s3.myId);
+    CHK_NONNULL( s2_peer.get() );
+    CHK_NONNULL( s3_peer.get() );
+    CHK_GT( s2_peer->get_sm_committed_idx(), (uint64_t)0 );
+    CHK_GT( s3_peer->get_sm_committed_idx(), (uint64_t)0 );
+    ulong committed_idx = s1.raftServer->get_committed_log_idx();
+
+    if (leader_applies_last) {
+        s1.raftServer->pause_state_machine_execution(COMMIT_TIMEOUT_SEC * 1000);
+        CHK_TRUE( s1.raftServer->is_state_machine_execution_paused() );
+    }
+
+    std::string test_msg = "test";
+    ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
+    msg->put(test_msg);
+    ptr< cmd_result< ptr<buffer> > > ret =
+        s1.raftServer->append_entries( {msg} );
+    CHK_TRUE( ret->get_accepted() );
+    ulong idx = s1.raftServer->get_last_log_idx();
+    CHK_EQ( committed_idx + 1, idx );
+    cmd_result< ptr<buffer> >::handler_type handler =
+        [&](ptr<buffer>& result, ptr<std::exception>& err) {
+            got_result = true;
+            ea_result.invoke();
+        };
+    ret->when_ready( handler );
+
+    // S2 and S3 store the entry, and S1 commits it.
+    CHK_TRUE( s1.fNet->execReqResp() );
+    CHK_EQ( idx, s1.raftServer->get_target_committed_log_idx() );
+
+    if (!leader_applies_last) {
+        CHK_Z( wait_for_sm_exec({&s1}, COMMIT_TIMEOUT_SEC) );
+        CHK_EQ( idx, s1.raftServer->get_committed_log_idx() );
+        CHK_FALSE( ret->has_result() );
+    }
+
+    // S2 and S3 apply the entry and report it.
+    CHK_TRUE( s1.fNet->execReqResp() );
+    CHK_Z( wait_for_sm_exec({&s2, &s3}, COMMIT_TIMEOUT_SEC) );
+    for (size_t ii = 0; ii < 3; ++ii) {
+        if (s2_peer->get_sm_committed_idx() == idx &&
+            s3_peer->get_sm_committed_idx() == idx) {
+            break;
+        }
+        s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+        CHK_TRUE( s1.fNet->execReqResp() );
+    }
+    CHK_EQ( idx, s2_peer->get_sm_committed_idx() );
+    CHK_EQ( idx, s3_peer->get_sm_committed_idx() );
+
+    if (leader_applies_last) {
+        // With one commit worker, S4's commit runs after the requests S1
+        // queued while paused, so none of them can start S1's pass.
+        ptr<buffer> s4_msg = buffer::alloc(test_msg.size() + 1);
+        s4_msg->put(test_msg);
+        ptr< cmd_result< ptr<buffer> > > s4_ret =
+            s4.raftServer->append_entries( {s4_msg} );
+        CHK_TRUE( s4_ret->get_accepted() );
+        CHK_EQ( s4.raftServer->get_last_log_idx(),
+                s4.raftServer->get_target_committed_log_idx() );
+        CHK_Z( wait_for_sm_exec({&s4}, COMMIT_TIMEOUT_SEC) );
+
+        CHK_EQ( idx - 1, s1.raftServer->get_committed_log_idx() );
+        CHK_FALSE( ret->has_result() );
+        s1.raftServer->resume_state_machine_execution();
+        CHK_Z( wait_for_sm_exec({&s1}, COMMIT_TIMEOUT_SEC) );
+    }
+
+    // Nothing is delivered from here on: the commit worker alone must
+    // return the result.
+    ea_result.wait_ms(COMMIT_TIMEOUT_SEC * 1000);
+    CHK_TRUE( got_result );
+    CHK_EQ( cmd_result_code::OK, ret->get_result_code() );
+
+    return 0;
+}
+
 int apply_config_test() {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -7846,6 +7980,10 @@ int main(int argc, char** argv) {
 
     ts.doTest( "async append handler cancel test",
                async_append_handler_cancel_test );
+
+    ts.doTest( "global commit worker result test",
+               global_commit_worker_result_test,
+               TestRange<bool>({false, true}) );
 
     ts.doTest( "apply config log entry test",
                apply_config_test );

@@ -1326,6 +1326,9 @@ protected:
 
     void scan_sm_commit_and_notify(uint64_t idx_upto);
 
+    // Scans when the notify target is above the notified index.
+    void scan_sm_commit_up_to_target();
+
     uint64_t find_sm_commit_idx_to_notify();
 
     uint64_t update_sm_commit_notifier_target_idx(uint64_t to);
