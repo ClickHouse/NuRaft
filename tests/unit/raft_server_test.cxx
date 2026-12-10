@@ -3763,8 +3763,11 @@ int log_sync_pack_past_commit_test()
     return 0;
 }
 
-int log_sync_never_sends_empty_pack_test(bool negative_stop_gap)
+// mode 0: a batch size of 0, mode 1: a negative batch size,
+// mode 2: a negative stop gap.
+int log_sync_never_sends_empty_pack_test(int mode)
 {
+    bool negative_stop_gap = (mode == 2);
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
 
@@ -3788,10 +3791,17 @@ int log_sync_never_sends_empty_pack_test(bool negative_stop_gap)
     uint64_t commit2 = s2.raftServer->get_committed_log_idx();
     CHK_GT( commit2, start );
 
-    if (negative_stop_gap)
+    if (mode)
     {
         raft_params p2 = s2.raftServer->get_current_params();
-        p2.log_sync_stop_gap_ = -1;
+        if (negative_stop_gap)
+        {
+            p2.log_sync_stop_gap_ = -1;
+        }
+        else
+        {
+            p2.log_sync_batch_size_ = -1;
+        }
         s2.raftServer->update_params(p2);
     }
 
@@ -3819,7 +3829,7 @@ int log_sync_never_sends_empty_pack_test(bool negative_stop_gap)
             CHK_GT( pack_len, 0 );
             if (!negative_stop_gap)
             {
-                // A batch size of 0 sends one log per pack.
+                // A batch size that is not positive sends one log per pack.
                 CHK_EQ( 1, pack_len );
             }
             ++num_packs;
@@ -3836,8 +3846,8 @@ int log_sync_never_sends_empty_pack_test(bool negative_stop_gap)
         CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
     }
 
-    // A batch size of 0 sends one pack per log, from `start` to
-    // `commit2 - 1`; a negative stop gap sends one pack, then the gap of 0
+    // A batch size that is not positive sends one pack per log, from `start`
+    // to `commit2 - 1`; a negative stop gap sends one pack, then the gap of 0
     // ends the sync.
     CHK_EQ( negative_stop_gap ? 1 : commit2 - start, num_packs );
     CHK_NONNULL( s2.raftServer->get_config()->get_server(s1.myId).get() );
@@ -7374,10 +7384,10 @@ int main(int argc, char** argv) {
     ts.doTest( "log sync pack past the commit index is not applied test",
                log_sync_pack_past_commit_test );
 
-    // A batch size of 0, or a negative stop gap at a gap of 0.
+    // A batch size of 0 or negative, or a negative stop gap at a gap of 0.
     ts.doTest( "log sync never sends an empty pack test",
                log_sync_never_sends_empty_pack_test,
-               TestRange<bool>( {false, true} ) );
+               TestRange<int>( {0, 1, 2} ) );
 
     ts.doTest( "completed join response cannot affect later join test",
                completed_join_response_cannot_affect_later_join_test );

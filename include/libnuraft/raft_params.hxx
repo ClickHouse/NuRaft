@@ -436,7 +436,7 @@ public:
     /**
      * Max number of logs that can be packed in a RPC
      * for catch-up of joining an empty node.
-     * A value of 0 is taken as 1.
+     * A value that is not positive is taken as 1.
      */
     int32 log_sync_batch_size_;
 
