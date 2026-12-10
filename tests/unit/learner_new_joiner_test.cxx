@@ -935,6 +935,19 @@ int non_voter_snapshot_keeps_commit_quorum_test(size_t kind) {
     CHK_EQ( new_idx, s1.raftServer->get_target_committed_log_idx() );
     CHK_Z( wait_for_sm_exec({&s1, &s2}, COMMIT_TIMEOUT_SEC) );
 
+    // S3, a removed voter, counts as a voter until it has left.
+    if (kind == LEAVING) {
+        for (size_t ii = 0; ii < 100; ++ii) {
+            if (!s1.fNet->getPeer(s1.raftServer.get(), 3)) break;
+            if (!s1.fNet->getNumPendingReqs(s3.myEndpoint)) {
+                s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+            }
+            CHK_TRUE( s1.fNet->execReqResp(s3.myEndpoint) );
+        }
+        CHK_NULL( s1.fNet->getPeer(s1.raftServer.get(), 3).get() );
+        deliver_to(s1, "S2", 10);
+    }
+
     // S2 is a voter: while it receives a snapshot, S1 commits alone.
     s1.fNet->setPeerSnapshotSyncNeeded(s1.raftServer.get(), 2, true);
     s1.fNet->setPeerNextLogIdx(s1.raftServer.get(), 2, 1);
@@ -944,6 +957,88 @@ int non_voter_snapshot_keeps_commit_quorum_test(size_t kind) {
     ulong voter_snp_idx = s1.raftServer->get_last_log_idx();
     CHK_EQ( kind == NEW_JOINER, is_s3_new_joiner(s1) );
     CHK_EQ( voter_snp_idx, s1.raftServer->get_target_committed_log_idx() );
+
+    fail_pending_requests(pkgs);
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+// S1 removes S3, a learner or a new joiner. S3 does not vote, so while S2
+// receives a snapshot, S1 commits alone before S3 has left.
+int non_voter_removal_keeps_snapshot_exclusion_test(size_t kind) {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    if (kind == NEW_JOINER) {
+        CHK_Z( make_group( {&s1, &s2} ) );
+    } else {
+        CHK_Z( make_group( pkgs ) );
+    }
+
+    for (RaftPkg* pp: pkgs) {
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        if (kind == NEW_JOINER) {
+            param.use_new_joiner_type_ = true;
+        }
+        if (pp == &s1) {
+            param.exclude_snp_receiver_from_quorum_ = true;
+        }
+        pp->raftServer->update_params(param);
+    }
+
+    if (kind == LEARNER) {
+        CHK_Z( make_s3_learner(s1, pkgs) );
+    } else {
+        CHK_Z( add_s3_new_joiner(s1, s2, s3) );
+    }
+
+    CHK_TRUE( s1.raftServer->remove_srv(3)->get_accepted() );
+    // The leave request, after a request S3 may still have pending.
+    for (size_t ii = 0; ii < 5; ++ii) {
+        if (s1.fNet->getSrvToLeave(s1.raftServer.get())) break;
+        CHK_TRUE( s1.fNet->execReqResp("S3") );
+    }
+    ptr<peer> to_leave = s1.fNet->getSrvToLeave(s1.raftServer.get());
+    CHK_NONNULL( to_leave.get() );
+    CHK_EQ( 3, to_leave->get_id() );
+    CHK_EQ( kind == LEARNER, to_leave->is_learner() );
+    CHK_EQ( kind == NEW_JOINER, to_leave->is_new_joiner() );
+    ptr<cluster_config> removal =
+        s1.fNet->getUncommittedConfig(s1.raftServer.get());
+    CHK_NONNULL( removal.get() );
+    CHK_NULL( removal->get_server(3).get() );
+
+    // S1 commits the removal with S2, and has a snapshot for S2.
+    for (size_t ii = 0; ii < 10; ++ii) {
+        CHK_TRUE( append_one(s1)->get_accepted() );
+        deliver_to(s1, "S2", 10);
+    }
+    CHK_GTEQ( s1.raftServer->get_target_committed_log_idx(),
+              removal->get_log_idx() );
+    CHK_Z( wait_for_sm_exec({&s1, &s2}, COMMIT_TIMEOUT_SEC) );
+    CHK_NONNULL( s1.fNet->getLastSnapshot(s1.raftServer.get()).get() );
+    CHK_EQ( 2, s1.fNet->getNumVotingMembers(s1.raftServer.get()) );
+
+    s1.fNet->setPeerSnapshotSyncNeeded(s1.raftServer.get(), 2, true);
+    s1.fNet->setPeerNextLogIdx(s1.raftServer.get(), 2, 1);
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    CHK_TRUE( s1.fNet->hasPeerSnapshotSyncCtx(s1.raftServer.get(), 2) );
+    CHK_TRUE( append_one(s1)->get_accepted() );
+    CHK_EQ( s1.raftServer->get_last_log_idx(),
+            s1.raftServer->get_target_committed_log_idx() );
+    CHK_TRUE( to_leave == s1.fNet->getSrvToLeave(s1.raftServer.get()) );
 
     fail_pending_requests(pkgs);
     s1.raftServer->shutdown();
@@ -1431,6 +1526,10 @@ int main(int argc, char** argv) {
     ts.doTest( "non voter snapshot keeps commit quorum test",
                non_voter_snapshot_keeps_commit_quorum_test,
                TestRange<size_t>({LEARNER, LEAVING, NEW_JOINER}) );
+
+    ts.doTest( "non voter removal keeps snapshot exclusion test",
+               non_voter_removal_keeps_snapshot_exclusion_test,
+               TestRange<size_t>({LEARNER, NEW_JOINER}) );
 
     ts.doTest( "non voter is not a stale peer test",
                non_voter_is_not_a_stale_peer_test,

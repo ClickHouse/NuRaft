@@ -485,7 +485,7 @@ int snapshot_receivers_keep_commit_quorum_on_removal_test(size_t variant) {
 }
 
 // S2 receives a snapshot after S1 commits the removal of S3: S1 commits
-// alone only once S3 has left.
+// alone only once S3 has left, also an entry it held back.
 int snapshot_receiver_waits_for_removed_server_test() {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -551,6 +551,10 @@ int snapshot_receiver_waits_for_removed_server_test() {
     CHK_NULL( s1.fNet->getSrvToLeave(s1.raftServer.get()).get() );
     CHK_NULL( s1.fNet->getPeer(s1.raftServer.get(), 3).get() );
     CHK_TRUE( s1.fNet->hasPeerSnapshotSyncCtx(s1.raftServer.get(), s2.myId) );
+
+    // With no new write, the next heartbeat commits the held-back entry.
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    CHK_GTEQ( s1.raftServer->get_target_committed_log_idx(), x_idx );
 
     CHK_TRUE( append_one(s1)->get_accepted() );
     CHK_GTEQ( s1.raftServer->get_target_committed_log_idx(),
