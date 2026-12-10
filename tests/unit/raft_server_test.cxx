@@ -3836,8 +3836,9 @@ int log_sync_never_sends_empty_pack_test(bool negative_stop_gap)
         CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
     }
 
-    // A batch size of 0 sends one pack per log up to S2's commit index; a
-    // negative stop gap sends one pack, then the gap of 0 ends the sync.
+    // A batch size of 0 sends one pack per log, from `start` to
+    // `commit2 - 1`; a negative stop gap sends one pack, then the gap of 0
+    // ends the sync.
     CHK_EQ( negative_stop_gap ? 1 : commit2 - start, num_packs );
     CHK_NONNULL( s2.raftServer->get_config()->get_server(s1.myId).get() );
     CHK_FALSE( s1.raftServer->is_catching_up() );

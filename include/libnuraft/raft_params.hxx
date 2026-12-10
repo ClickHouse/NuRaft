@@ -206,6 +206,7 @@ struct raft_params {
      * For new member that just joined the cluster, we will use
      * log sync to ask it to catch up, and this parameter is to
      * specify how many log entries to pack for each sync request.
+     * See `log_sync_batch_size_`.
      *
      * @param batch_size
      * @return self
@@ -219,9 +220,7 @@ struct raft_params {
      * For new member that just joined the cluster, we will use
      * log sync to ask it to catch up, and this parameter is to
      * tell when to stop using log sync but appendEntries for the
-     * new server.
-     * When `leaderCommitIndex - indexCaughtUp < logSyncStopGap`,
-     * then appendEntries will be used.
+     * new server. See `log_sync_stop_gap_`.
      *
      * @param gap
      * @return self
@@ -446,7 +445,11 @@ public:
      * joining a new node. Once this condition meets,
      * that newly joined node is added to peer list
      * and starts to receive heartbeat from leader.
+     * The gap is the leader's commit index minus the next
+     * log index the new node asks for.
      *
+     * If positive and `use_new_joiner_type_` is off, the new
+     * node is added once the gap is less than this value.
      * If zero, the new node will be added to the peer list
      * immediately.
      * If negative and `use_new_joiner_type_` is off,
