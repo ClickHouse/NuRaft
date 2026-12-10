@@ -456,7 +456,6 @@ void raft_server::sync_log_to_new_srv(ulong start_idx) {
                 ? ( quick_commit_index_ - start_idx )
                 : 0;
     ptr<raft_params> params = ctx_->get_params();
-    // A gap of 0 leaves nothing to sync, whatever the stop gap.
     if ( gap == 0 ||
          ( params->log_sync_stop_gap_ > 0 &&
            gap < (ulong)params->log_sync_stop_gap_ ) ||
@@ -519,7 +518,6 @@ void raft_server::sync_log_to_new_srv(ulong start_idx) {
         }
 
     } else {
-        // A batch size of 0 would send an empty pack.
         ulong batch_size = params->log_sync_batch_size_
                            ? (ulong)params->log_sync_batch_size_ : 1;
         int32 size_to_sync = std::min(gap, batch_size);
