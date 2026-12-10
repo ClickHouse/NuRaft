@@ -6389,16 +6389,20 @@ int async_append_handler_cancel_test() {
 
 int global_commit_worker_result_test(bool leader_applies_last) {
     reset_log_files();
-    nuraft_global_mgr::init();
+    nuraft_global_config g_config;
+    g_config.num_commit_threads_ = 1;
+    nuraft_global_mgr::init(g_config);
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
+    std::string s4_addr = "S4";
 
     RaftPkg s1(f_base, 1, s1_addr);
     RaftPkg s2(f_base, 2, s2_addr);
     RaftPkg s3(f_base, 3, s3_addr);
+    RaftPkg s4(f_base, 4, s4_addr);
     std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     std::atomic<bool> got_result(false);
@@ -6411,12 +6415,21 @@ int global_commit_worker_result_test(bool leader_applies_last) {
         for (RaftPkg* pp: pkgs) {
             if (pp->raftServer) pp->raftServer->shutdown();
         }
+        if (s4.raftServer) s4.raftServer->shutdown();
         f_base->destroy();
         nuraft_global_mgr::shutdown();
     });
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
+
+    // S4: a single-node cluster served by the same commit worker.
+    CHK_Z( launch_servers( {&s4} ) );
+    CHK_Z( wait_for_sm_exec({&s4}, COMMIT_TIMEOUT_SEC) );
+    CHK_TRUE( s4.raftServer->is_leader() );
+    raft_params s4_param = s4.raftServer->get_current_params();
+    s4_param.return_method_ = raft_params::async_handler;
+    s4.raftServer->update_params(s4_param);
 
     for (auto& entry: pkgs) {
         RaftPkg* pp = entry;
@@ -6482,6 +6495,17 @@ int global_commit_worker_result_test(bool leader_applies_last) {
     CHK_EQ( idx, s3_peer->get_sm_committed_idx() );
 
     if (leader_applies_last) {
+        // With one commit worker, S4's commit runs after the requests S1
+        // queued while paused, so none of them can start S1's pass.
+        ptr<buffer> s4_msg = buffer::alloc(test_msg.size() + 1);
+        s4_msg->put(test_msg);
+        ptr< cmd_result< ptr<buffer> > > s4_ret =
+            s4.raftServer->append_entries( {s4_msg} );
+        CHK_TRUE( s4_ret->get_accepted() );
+        CHK_EQ( s4.raftServer->get_last_log_idx(),
+                s4.raftServer->get_target_committed_log_idx() );
+        CHK_Z( wait_for_sm_exec({&s4}, COMMIT_TIMEOUT_SEC) );
+
         CHK_EQ( idx - 1, s1.raftServer->get_committed_log_idx() );
         CHK_FALSE( ret->has_result() );
         s1.raftServer->resume_state_machine_execution();
