@@ -51,6 +51,7 @@ public:
         , next_log_idx_(0)
         , last_accepted_log_idx_(0)
         , sm_committed_idx_(0)
+        , vote_rule_rpc_id_(0)
         , next_batch_size_hint_in_bytes_(0)
         , matched_idx_(0)
         , next_log_idx_floor_(0)
@@ -198,6 +199,18 @@ public:
 
     void set_sm_committed_idx(uint64_t to) {
         sm_committed_idx_ = to;
+    }
+
+    // A report holds only for the RPC client that delivered it: a peer
+    // that reconnects may have restarted without the vote rule.
+    bool get_vote_rule_reported() {
+        std::lock_guard<std::mutex> l(rpc_protector_);
+        uint64_t rpc_client_id = vote_rule_rpc_id_;
+        return rpc_client_id && rpc_ && rpc_->get_id() == rpc_client_id;
+    }
+
+    void set_vote_rule_rpc_id(uint64_t rpc_client_id) {
+        vote_rule_rpc_id_ = rpc_client_id;
     }
 
     int64 get_next_batch_size_hint_in_bytes() const {
@@ -584,6 +597,13 @@ private:
      * The committed log index of the state machine of this peer.
      */
     std::atomic<uint64_t> sm_committed_idx_;
+
+    /**
+     * ID of the RPC client that delivered the last state machine index
+     * report of this peer, if that report said that it applies the
+     * snapshot receiver exclusion's vote rule, or zero.
+     */
+    std::atomic<uint64_t> vote_rule_rpc_id_;
 
     /**
      * Hint of the next log batch size in bytes.

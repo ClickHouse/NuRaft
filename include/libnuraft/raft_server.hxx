@@ -1131,6 +1131,7 @@ protected:
     int32 get_num_voting_members();
     int32 get_quorum_for_election();
     int32 get_quorum_for_commit();
+    bool is_config_applied_by_voters();
     int32 get_leadership_expiry();
     std::list<ptr<peer>> get_not_responding_peers(int expiry = 0);
     size_t get_not_responding_peers_count(int expiry = 0, uint64_t required_log_idx = 0);
@@ -1408,6 +1409,7 @@ protected:
     // A copy of `uncommitted_config_` if set, else of the committed config.
     // Caller must hold `lock_`.
     ptr<cluster_config> clone_latest_config() const;
+    ptr<cluster_config> get_newest_log_config();
 
     // Appends a config entry with the new priority of `srv_id`. Returns false
     // and appends nothing if `srv_id` is not in the latest config.

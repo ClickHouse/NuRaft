@@ -671,11 +671,14 @@ int32 raft_server::get_quorum_for_commit() {
         num_voters++;
     }
     // Receivers are left out only with two voters that both have to vote,
-    // where the leader alone meets every election.
+    // where the leader alone meets every election, once the other voter has
+    // applied this config: it then refuses the vote to any other server.
     bool exclude_receivers =
         params->exclude_snp_receiver_from_quorum_ &&
         num_voters == 2 &&
-        get_quorum_for_election() == 1;
+        get_quorum_for_election() == 1 &&
+        !config_changing_ &&
+        is_config_applied_by_voters();
 
     if (exclude_receivers) {
         // If the option is on, exclude any voting member who is
@@ -692,6 +695,16 @@ int32 raft_server::get_quorum_for_commit() {
         return num_voting_members / 2;
     }
     return params->custom_commit_quorum_size_ - 1;
+}
+
+bool raft_server::is_config_applied_by_voters() {
+    ulong config_idx = get_config()->get_log_idx();
+    bool applied = true;
+    for_each_voting_members([&](const ptr<peer>& p, int32_t) {
+        if ( !p->get_vote_rule_reported() ||
+             p->get_sm_committed_idx() < config_idx ) applied = false;
+    });
+    return applied;
 }
 
 int32 raft_server::get_leadership_expiry() {
@@ -946,6 +959,27 @@ ptr<resp_msg> raft_server::process_req(req_msg& req,
               req.get_src(), req.get_dst(), id_ );
         return cs_new<resp_msg>( state_->get_term(), resp_type, id_,
                                  req.get_src(), log_store_->next_slot() );
+    }
+
+    if ( req.get_type() == msg_type::request_vote_request &&
+         ctx_->get_params()->exclude_snp_receiver_from_quorum_ ) {
+        // With two voters, a leader may have committed an entry alone, which
+        // a server that is not a voter of the newest config in this log may
+        // lack. Its term is not taken, so it does not depose a leader either.
+        ptr<cluster_config> newest = get_newest_log_config();
+        int32 num_voters = 0;
+        for (const ptr<srv_config>& s: newest->get_servers()) {
+            if (!s->is_learner() && !s->is_new_joiner()) num_voters++;
+        }
+        ptr<srv_config> s_conf = newest->get_server(req.get_src());
+        if ( num_voters == 2 &&
+             ( !s_conf || s_conf->is_learner() || s_conf->is_new_joiner() ) ) {
+            p_in("refuse vote request from %d, not a voter of my config",
+                 req.get_src());
+            return cs_new<resp_msg>( state_->get_term(),
+                                     msg_type::request_vote_response,
+                                     id_, req.get_src() );
+        }
     }
 
     if ( req.get_type() == msg_type::append_entries_request ||
@@ -1456,20 +1490,7 @@ void raft_server::become_leader() {
         // (some of them can be committed already) for a newer config.
         // The scan starts after the current config, and an entry with the
         // same index does not replace it, as in `commit_conf`.
-        ptr<cluster_config> last_config = get_config();
-
-        ulong s_idx = unapplied_config_scan_start(last_config->get_log_idx());
-        ulong e_idx = log_store_->next_slot();
-        for (ulong ii = s_idx; ii < e_idx; ++ii) {
-            if (!log_store_->is_conf(ii))
-                continue;
-
-            assert(last_config->get_log_idx() < ii);
-            ptr<log_entry> le = log_store_->entry_at(ii);
-            p_in("found unapplied config at %" PRIu64 ", size %zu",
-                 ii, le->get_buf().size());
-            last_config = cluster_config::deserialize(le->get_buf());
-        }
+        ptr<cluster_config> last_config = get_newest_log_config();
 
         // WARNING: WE SHOULD NOT CHANGE THE ORIGINAL CONTENTS DIRECTLY!
         ptr<cluster_config> last_config_cloned =
@@ -2346,6 +2367,26 @@ ptr<cluster_config> raft_server::clone_latest_config() const {
     }
     ptr<buffer> enc_conf = c_conf->serialize();
     return cluster_config::deserialize(*enc_conf);
+}
+
+// The newest config in the log: the current config, or a later entry that
+// the state machine has not applied yet.
+ptr<cluster_config> raft_server::get_newest_log_config() {
+    ptr<cluster_config> last_config = get_config();
+
+    ulong s_idx = unapplied_config_scan_start(last_config->get_log_idx());
+    ulong e_idx = log_store_->next_slot();
+    for (ulong ii = s_idx; ii < e_idx; ++ii) {
+        if (!log_store_->is_conf(ii))
+            continue;
+
+        assert(last_config->get_log_idx() < ii);
+        ptr<log_entry> le = log_store_->entry_at(ii);
+        p_in("found unapplied config at %" PRIu64 ", size %zu",
+             ii, le->get_buf().size());
+        last_config = cluster_config::deserialize(le->get_buf());
+    }
+    return last_config;
 }
 
 void raft_server::set_user_ctx(const std::string& ctx) {
