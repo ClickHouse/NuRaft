@@ -804,6 +804,25 @@ void raft_server::for_each_voting_members(
     }
 }
 
+bool raft_server::auto_adjust_quorum_to_one(const ptr<raft_params>& params,
+                                            int32 peer_id) {
+    cb_func::Param cb_param(id_, leader_, peer_id);
+    CbReturnCode rc =
+        ctx_->cb_func_.call(cb_func::AutoAdjustQuorum, &cb_param);
+    if (rc == CbReturnCode::ReturnNull) {
+        // Callback function rejected the adjustment.
+        p_wn("quorum size adjustment was declined by callback");
+        return false;
+    }
+
+    ptr<raft_params> clone = cs_new<raft_params>(*params);
+    clone->custom_commit_quorum_size_ = 1;
+    clone->custom_election_quorum_size_ = 1;
+    ctx_->set_params(clone);
+    quorum_auto_adjusted_ = true;
+    return true;
+}
+
 void raft_server::restore_auto_adjusted_quorum(const char* reason) {
     if (!quorum_auto_adjusted_) return;
     p_wn("%s, restore quorum with default value", reason);
@@ -1435,15 +1454,11 @@ void raft_server::become_leader() {
 
         // Search the entries that the state machine has not applied yet
         // (some of them can be committed already) for a newer config.
-        // The current config can be ahead of the state machine: after a
-        // restart, on a server that has just joined, or after force
-        // recovery. So the scan starts after it, and an entry with the
+        // The scan starts after the current config, and an entry with the
         // same index does not replace it, as in `commit_conf`.
         ptr<cluster_config> last_config = get_config();
 
-        ulong s_idx = std::max( std::max( sm_commit_index_ + 1,
-                                          log_store_->start_index() ),
-                                last_config->get_log_idx() + 1 );
+        ulong s_idx = unapplied_config_scan_start(last_config->get_log_idx());
         ulong e_idx = log_store_->next_slot();
         for (ulong ii = s_idx; ii < e_idx; ++ii) {
             if (!log_store_->is_conf(ii))

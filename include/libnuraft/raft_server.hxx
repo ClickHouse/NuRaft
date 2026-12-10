@@ -1135,6 +1135,10 @@ protected:
     std::list<ptr<peer>> get_not_responding_peers(int expiry = 0);
     size_t get_not_responding_peers_count(int expiry = 0, uint64_t required_log_idx = 0);
     size_t get_num_stale_peers();
+    // Installs a copy of `params` with both custom quorums set to 1, unless
+    // the `AutoAdjustQuorum` callback (which gets `peer_id`) declines.
+    // `true` if it installed it.
+    bool auto_adjust_quorum_to_one(const ptr<raft_params>& params, int32 peer_id);
     void restore_auto_adjusted_quorum(const char* reason);
     uint64_t apply_slow_member_backpressure(uint64_t expected_commit_index);
 
@@ -1226,6 +1230,16 @@ protected:
     // while this server is a candidate (a same-term append, a higher term
     // and a snapshot install end the candidacy first).
     ulong get_unapplied_voter_change_idx();
+
+    // Start of the scan for configs that the state machine has not applied
+    // yet and that are newer than the current config at `config_log_idx`:
+    // after both, and not before the log start. The current config can be
+    // ahead of the state machine: after a restart, on a server that has just
+    // joined, or after force recovery.
+    ulong unapplied_config_scan_start(ulong config_log_idx);
+
+    // This server has no known leader now, so it does not deny pre-votes.
+    void forget_leader();
 
     void request_prevote();
     void initiate_vote(bool force_vote = false);

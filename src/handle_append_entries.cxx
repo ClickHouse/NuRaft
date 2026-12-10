@@ -224,24 +224,12 @@ bool raft_server::request_append_entries(ptr<peer> p) {
                      "adjust quorum to 1");
                 do_adjustment = true;
             }
-            if (do_adjustment) {
-                cb_func::Param cb_param(id_, leader_, p->get_id());
-                CbReturnCode rc =
-                    ctx_->cb_func_.call(cb_func::AutoAdjustQuorum, &cb_param);
-                if (rc == CbReturnCode::ReturnNull) {
-                    // Callback function rejected the adjustment.
-                    p_wn("quorum size adjustment was declined by callback");
-                } else {
-                    ptr<raft_params> clone = cs_new<raft_params>(*params);
-                    clone->custom_commit_quorum_size_ = 1;
-                    clone->custom_election_quorum_size_ = 1;
-                    ctx_->set_params(clone);
-                    quorum_auto_adjusted_ = true;
-                    // When the quorum size is 1 and the server is idle, there is no
-                    // opportunity to commit pending logs
-                    uint64_t leader_index = get_current_leader_index();
-                    commit(leader_index);
-                }
+            if ( do_adjustment &&
+                 auto_adjust_quorum_to_one(params, p->get_id()) ) {
+                // When the quorum size is 1 and the server is idle, there is no
+                // opportunity to commit pending logs
+                uint64_t leader_index = get_current_leader_index();
+                commit(leader_index);
             }
 
         } else if ( num_not_responding_peers == 0 &&

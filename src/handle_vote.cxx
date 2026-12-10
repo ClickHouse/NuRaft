@@ -46,6 +46,17 @@ bool raft_server::check_cond_for_zp_election() {
     return false;
 }
 
+ulong raft_server::unapplied_config_scan_start(ulong config_log_idx) {
+    return std::max( std::max( sm_commit_index_ + 1,
+                               log_store_->start_index() ),
+                     config_log_idx + 1 );
+}
+
+void raft_server::forget_leader() {
+    hb_alive_ = false;
+    leader_ = -1;
+}
+
 ulong raft_server::get_unapplied_voter_change_idx() {
     std::set<int32> counted;
     for (auto& entry: peers_) {
@@ -55,11 +66,7 @@ ulong raft_server::get_unapplied_voter_change_idx() {
     }
     if (!im_learner_) counted.insert(id_);
 
-    // As in `become_leader`, the current config can be ahead of the state machine.
-    ptr<cluster_config> cur_config = get_config();
-    ulong s_idx = std::max( std::max( sm_commit_index_ + 1,
-                                      log_store_->start_index() ),
-                            cur_config->get_log_idx() + 1 );
+    ulong s_idx = unapplied_config_scan_start(get_config()->get_log_idx());
     ulong e_idx = std::min( quick_commit_index_.load(),
                             log_store_->next_slot() - 1 );
     for (ulong ii = s_idx; ii <= e_idx; ++ii) {
@@ -145,23 +152,10 @@ void raft_server::request_prevote() {
         p_wn("2-node cluster's pre-vote is failing long time, "
              "adjust quorum to 1");
 
-        cb_func::Param cb_param(id_, leader_, -1);
-        CbReturnCode rc =
-            ctx_->cb_func_.call(cb_func::AutoAdjustQuorum, &cb_param);
-        if (rc == CbReturnCode::ReturnNull) {
-            // Callback function rejected the adjustment.
-            p_wn("quorum size adjustment was declined by callback");
-        } else {
-            ptr<raft_params> clone = cs_new<raft_params>(*params);
-            clone->custom_commit_quorum_size_ = 1;
-            clone->custom_election_quorum_size_ = 1;
-            ctx_->set_params(clone);
-            quorum_auto_adjusted_ = true;
-        }
+        auto_adjust_quorum_to_one(params, -1);
     }
 
-    hb_alive_ = false;
-    leader_ = -1;
+    forget_leader();
     role_ = srv_role::candidate;
     index_at_becoming_leader_ = 0;
     pre_vote_.reset(state_->get_term());
@@ -245,8 +239,7 @@ void raft_server::initiate_vote(bool force_vote) {
              "the voters (or cannot be read), will not initiate vote",
              voter_change_idx);
         // It has no leader now: it must not deny pre-votes.
-        hb_alive_ = false;
-        leader_ = -1;
+        forget_leader();
         if (force_vote) refused_takeover_term_ = state_->get_term();
         return;
     }
@@ -306,8 +299,7 @@ void raft_server::initiate_vote(bool force_vote) {
     }
 
     if (role_ != srv_role::leader) {
-        hb_alive_ = false;
-        leader_ = -1;
+        forget_leader();
     }
 }
 
@@ -597,10 +589,8 @@ void raft_server::handle_prevote_resp(resp_msg& resp) {
             // Immediately initiate actual vote.
             initiate_vote();
 
-            // restart the election timer if this is not yet a leader
-            if (role_ != srv_role::leader) {
-                restart_election_timer();
-            }
+            // Restart the election timer, unless this server is the leader now.
+            restart_election_timer();
 
         } else {
             p_in("[PRE-VOTE DONE] actual vote is already initiated, do nothing");
