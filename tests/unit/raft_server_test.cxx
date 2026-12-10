@@ -3989,6 +3989,53 @@ int completed_join_response_cannot_affect_later_join_test()
     return 0;
 }
 
+// Only the server being added gets join, log sync and its snapshot requests,
+// so a log sync reply from a member is not a reply of the join: it must not
+// move the joiner's indexes.
+int join_reply_from_member_is_ignored_test()
+{
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2};
+
+    CHK_Z( launch_servers({&s1, &s2, &s3}) );
+    CHK_Z( make_group(pkgs) );
+
+    CHK_TRUE( s1.raftServer->add_srv(*s3.getTestMgr()->get_srv_config())
+                  ->get_accepted() );
+    ptr<peer> joiner = s1.fNet->getServerToJoin(s1.raftServer.get());
+    CHK_NONNULL( joiner.get() );
+    ulong next_idx = joiner->get_next_log_idx();
+    ulong matched_idx = joiner->get_matched_idx();
+
+    // A log sync reply from S2, on S2's current peer object.
+    ulong forged_next_idx = s1.raftServer->get_last_log_idx() + 1;
+    ptr<resp_msg> sync_resp = cs_new<resp_msg>( s1.raftServer->get_term(),
+                                                msg_type::sync_log_response,
+                                                s2.myId,
+                                                s1.myId,
+                                                forged_next_idx );
+    sync_resp->accept( forged_next_idx );
+    sync_resp->set_peer( s1.fNet->getPeer(s1.raftServer.get(), s2.myId) );
+    s1.fNet->handleExtendedResp(s1.raftServer.get(), sync_resp);
+
+    CHK_EQ( joiner, s1.fNet->getServerToJoin(s1.raftServer.get()) );
+    CHK_EQ( next_idx, joiner->get_next_log_idx() );
+    CHK_EQ( matched_idx, joiner->get_matched_idx() );
+    CHK_NULL( s1.raftServer->get_config()->get_server(s3.myId).get() );
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+    f_base->destroy();
+
+    return 0;
+}
+
 int join_at_other_server_endpoint_test()
 {
     reset_log_files();
@@ -8158,6 +8205,9 @@ int main(int argc, char** argv) {
 
     ts.doTest( "completed join response cannot affect later join test",
                completed_join_response_cannot_affect_later_join_test );
+
+    ts.doTest( "join reply from member is ignored test",
+               join_reply_from_member_is_ignored_test );
 
     ts.doTest( "join at other server endpoint test",
                join_at_other_server_endpoint_test );

@@ -651,6 +651,8 @@ void raft_server::handle_install_snapshot_resp(resp_msg& resp) {
     }
 }
 
+// `handle_ext_resp` passes only a reply from `srv_to_join_`. Tests call this
+// handler directly, so it checks that a join exists.
 void raft_server::handle_install_snapshot_resp_new_member(resp_msg& resp) {
     if (!srv_to_join_) {
         p_in("no server to join, the response must be very old.");

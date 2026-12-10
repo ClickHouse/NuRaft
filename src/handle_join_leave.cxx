@@ -433,19 +433,17 @@ ptr<resp_msg> raft_server::handle_join_cluster_req(req_msg& req) {
     return resp;
 }
 
+// `handle_ext_resp` passes only a reply from `srv_to_join_`.
 void raft_server::handle_join_cluster_resp(resp_msg& resp) {
-    if (srv_to_join_ && srv_to_join_ == resp.get_peer()) {
-        if (resp.get_accepted()) {
-            p_in("new server (%d) confirms it will join, "
-                 "start syncing logs to it", srv_to_join_->get_id());
-            sync_log_to_new_srv(resp.get_next_idx());
-        } else {
-            p_wn("new server (%d) cannot accept the invitation, give up",
-                 srv_to_join_->get_id());
-            end_join();
-        }
+    if (!srv_to_join_) return;
+    if (resp.get_accepted()) {
+        p_in("new server (%d) confirms it will join, "
+             "start syncing logs to it", srv_to_join_->get_id());
+        sync_log_to_new_srv(resp.get_next_idx());
     } else {
-        p_wn("no server to join, drop the message");
+        p_wn("new server (%d) cannot accept the invitation, give up",
+             srv_to_join_->get_id());
+        end_join();
     }
 }
 
@@ -604,25 +602,23 @@ ptr<resp_msg> raft_server::handle_log_sync_req(req_msg& req) {
     return resp;
 }
 
+// `handle_ext_resp` passes only a reply from `srv_to_join_`.
 void raft_server::handle_log_sync_resp(resp_msg& resp) {
-    if (srv_to_join_) {
-        p_db("srv_to_join: %d\n", srv_to_join_->get_id());
-        // A refusal carries the joiner's own log end, not what it received.
-        if (!resp.get_accepted()) {
-            p_wn("new server (%d) refused the log sync, next log idx %" PRIu64
-                 ", give up",
-                 srv_to_join_->get_id(), resp.get_next_idx());
-            end_join();
-            return;
-        }
-        // we are reusing heartbeat interval value to indicate when to stop retry
-        srv_to_join_->resume_hb_speed();
-        srv_to_join_->set_next_log_idx(resp.get_next_idx());
-        srv_to_join_->set_matched_idx(resp.get_next_idx() - 1);
-        sync_log_to_new_srv(resp.get_next_idx());
-    } else {
-        p_wn("got log sync resp while srv_to_join is null");
+    if (!srv_to_join_) return;
+    p_db("srv_to_join: %d\n", srv_to_join_->get_id());
+    // A refusal carries the joiner's own log end, not what it received.
+    if (!resp.get_accepted()) {
+        p_wn("new server (%d) refused the log sync, next log idx %" PRIu64
+             ", give up",
+             srv_to_join_->get_id(), resp.get_next_idx());
+        end_join();
+        return;
     }
+    // we are reusing heartbeat interval value to indicate when to stop retry
+    srv_to_join_->resume_hb_speed();
+    srv_to_join_->set_next_log_idx(resp.get_next_idx());
+    srv_to_join_->set_matched_idx(resp.get_next_idx() - 1);
+    sync_log_to_new_srv(resp.get_next_idx());
 }
 
 ptr<resp_msg> raft_server::handle_rm_srv_req(req_msg& req) {

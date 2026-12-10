@@ -2124,6 +2124,19 @@ void raft_server::handle_ext_resp(ptr<resp_msg>& resp, ptr<rpc_exception>& err) 
         return;
     }
 
+    // Only the server being added gets join, log sync and its snapshot
+    // requests: a reply of these types from any other peer object is not a
+    // reply of the current join.
+    bool join_reply = resp->get_type() == msg_type::join_cluster_response ||
+                      resp->get_type() == msg_type::sync_log_response ||
+                      resp->get_type() == msg_type::install_snapshot_response;
+    if (join_reply && (!srv_to_join_ || source_peer != srv_to_join_)) {
+        p_wn( "ignore %s from peer %d, it is not a reply of the current join",
+              msg_type_to_string(resp->get_type()).c_str(),
+              resp->get_src() );
+        return;
+    }
+
     // The server being added is not a member yet, but an operator asked
     // for the add, so its newer term counts as a member's would.
     if ( !resp->get_accepted() &&
