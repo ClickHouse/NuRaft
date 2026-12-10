@@ -685,10 +685,9 @@ ptr<resp_msg> raft_server::handle_rm_srv_req(req_msg& req) {
                               id_, srv_id, 0,
                               log_store_->next_slot() - 1,
                               quick_commit_index_.load() ) );
-    // WARNING:
-    //   DO NOT reset HB counter to 0 as removing server
-    //   may be requested multiple times, and anyway we should
-    //   remove that server.
+    // No leave is pending (`admit_membership_change`), so the heartbeat
+    // counters of `p` are 0: they count only while its leave flag is set,
+    // and `become_follower` resets them with the flag.
     p->set_leave_flag();
 
     if (p->make_busy()) {

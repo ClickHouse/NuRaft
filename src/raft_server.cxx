@@ -1922,6 +1922,10 @@ void raft_server::become_follower() {
     // stop hb for all peers
     p_in("[BECOME FOLLOWER] term %" PRIu64 "", state_->get_term());
     ptr<raft_params> params = ctx_->get_params();
+    // `update_term` sets the role before it calls this function, so this is
+    // `true` only when a candidacy ends in its own term. In a new term,
+    // `handle_prevote_resp` drops the answers of the pre-vote, as its term
+    // is not the current one.
     const bool was_candidate = role_ == srv_role::candidate;
 
     // Only a leader acts on the slow member backpressure, so a server that is
