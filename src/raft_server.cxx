@@ -1466,8 +1466,6 @@ void raft_server::become_leader() {
         index_at_becoming_leader_ = store_config_entry(last_config_cloned);
         p_in("[BECOME LEADER] appended new config at %" PRIu64,
              index_at_becoming_leader_.load());
-        config_changing_ = true;
-        uncommitted_config_ = last_config_cloned;
     }
 
     // The slow member backpressure lasts for one leadership, so a server that
@@ -2346,10 +2344,8 @@ void raft_server::set_user_ctx(const std::string& ctx) {
     cloned_config->set_user_ctx(ctx);
 
     // Create a log for new configuration, it should be replicated.
-    store_config_entry(cloned_config);
-
     // A user context change does not set `config_changing_`.
-    uncommitted_config_ = cloned_config;
+    store_config_entry(cloned_config, false);
 
     request_append_entries();
 }
@@ -2397,11 +2393,6 @@ void raft_server::get_srv_config_all
 
 bool raft_server::update_srv_config(const srv_config& new_config) {
     recur_lock(lock_);
-    if (role_ != srv_role::leader || write_paused_) {
-        p_er("cannot update server config: this node is not a leader");
-        return false;
-    }
-
     cmd_result_code admission = admit_membership_change();
     if (admission != cmd_result_code::OK) {
         p_wn("cannot update server config: refused with code %d", (int)admission);
@@ -2448,8 +2439,6 @@ bool raft_server::update_srv_config(const srv_config& new_config) {
 
     // Create a log for new configuration, it should be replicated.
     store_config_entry(cloned_config);
-    config_changing_ = true;
-    uncommitted_config_ = cloned_config;
     request_append_entries();
 
     p_in("appended new server config for server %d",
@@ -2570,7 +2559,8 @@ ulong raft_server::store_log_entry(ptr<log_entry>& entry, ulong index) {
     return log_index;
 }
 
-ulong raft_server::store_config_entry(ptr<cluster_config>& conf) {
+ulong raft_server::store_config_entry(ptr<cluster_config>& conf,
+                                      bool blocks_config_changes) {
     assert(role_ == srv_role::leader);
     // A client append must not take the slot between `next_slot()` and the append.
     recur_lock(cli_lock_);
@@ -2589,6 +2579,10 @@ ulong raft_server::store_config_entry(ptr<cluster_config>& conf) {
         _sys_exit(-1);
         // LCOV_EXCL_STOP
     }
+    if (blocks_config_changes) {
+        config_changing_ = true;
+    }
+    uncommitted_config_ = conf;
     return log_idx;
 }
 

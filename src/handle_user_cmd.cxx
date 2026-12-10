@@ -125,11 +125,6 @@ ptr< cmd_result< ptr<buffer> > > raft_server::flip_learner_flag(int32 srv_id, bo
 {
     recur_lock(lock_);
     ptr<cmd_result<ptr<buffer>>> ret = cs_new<cmd_result<ptr<buffer>>>(nullptr);
-    if (role_ != srv_role::leader || write_paused_) {
-        p_er("this is not a leader, cannot handle flip_learner_flag");
-        ret->set_result_code(cmd_result_code::NOT_LEADER);
-        return ret;
-    }
     cmd_result_code admission = admit_membership_change();
     if (admission != cmd_result_code::OK) {
         ret->set_result_code(admission);
@@ -164,8 +159,6 @@ ptr< cmd_result< ptr<buffer> > > raft_server::flip_learner_flag(int32 srv_id, bo
     }
     p_in("copy new conf buf");
     store_config_entry(new_conf);
-    config_changing_ = true;
-    uncommitted_config_ = new_conf;
     p_in("request append entries");
     request_append_entries();
     ret->accept();

@@ -110,40 +110,42 @@ ptr<resp_msg> raft_server::handle_add_srv_req(req_msg& req) {
 // One change of the voting set at a time: a change is admitted only when
 // no config change is uncommitted, no server is leaving and no server is joining.
 cmd_result_code raft_server::admit_membership_change() {
+    cmd_result_code rc = check_membership_change();
+    if (rc != cmd_result_code::SERVER_IS_JOINING || !is_join_stalled()) {
+        return rc;
+    }
+
     // The `ServerJoinFailed` callback runs user code, so the checks run
     // again after it. A join that the callback starts is not abandoned.
-    bool callback_ran = false;
-    while (true) {
-        if (role_ != srv_role::leader || write_paused_) {
-            p_wn("this is not a leader, cannot change the membership");
-            return cmd_result_code::NOT_LEADER;
-        }
+    end_join();
+    return check_membership_change();
+}
 
-        if (config_changing_) {
-            // the previous config has not committed yet
-            p_wn("previous config has not committed yet");
-            return cmd_result_code::CONFIG_CHANGING;
-        }
-
-        check_srv_to_leave_timeout();
-        if (is_leave_pending()) {
-            p_wn("a server has not left yet");
-            return cmd_result_code::SERVER_IS_LEAVING;
-        }
-
-        if (!srv_to_join_) return cmd_result_code::OK;
-
-        p_wn("previous adding server (%d) is in progress, "
-             "last advance: %" PRIu64 " ms ago",
-             srv_to_join_->get_id(),
-             srv_to_join_progress_timer_.get_us() / 1000);
-        if (callback_ran || !is_join_stalled()) {
-            return cmd_result_code::SERVER_IS_JOINING;
-        }
-
-        end_join();
-        callback_ran = true;
+cmd_result_code raft_server::check_membership_change() {
+    if (role_ != srv_role::leader || write_paused_) {
+        p_wn("this is not a leader, cannot change the membership");
+        return cmd_result_code::NOT_LEADER;
     }
+
+    if (config_changing_) {
+        // the previous config has not committed yet
+        p_wn("previous config has not committed yet");
+        return cmd_result_code::CONFIG_CHANGING;
+    }
+
+    check_srv_to_leave_timeout();
+    if (is_leave_pending()) {
+        p_wn("a server has not left yet");
+        return cmd_result_code::SERVER_IS_LEAVING;
+    }
+
+    if (!srv_to_join_) return cmd_result_code::OK;
+
+    p_wn("previous adding server (%d) is in progress, "
+         "last advance: %" PRIu64 " ms ago",
+         srv_to_join_->get_id(),
+         srv_to_join_progress_timer_.get_us() / 1000);
+    return cmd_result_code::SERVER_IS_JOINING;
 }
 
 bool raft_server::record_join_progress(ulong start_idx) {
@@ -502,8 +504,6 @@ void raft_server::sync_log_to_new_srv(ulong start_idx) {
         // Stops the heartbeat task of the join.
         srv_to_join_->enable_hb(false);
         store_config_entry(new_conf);
-        config_changing_ = true;
-        uncommitted_config_ = new_conf;
         request_append_entries();
         return;
     }
@@ -609,26 +609,7 @@ ptr<resp_msg> raft_server::handle_log_sync_req(req_msg& req) {
 
     // The pack replaces or removes every pre-committed entry from its
     // start, so roll those back first, from the last one down.
-    ulong rollback_to = log_store_->next_slot() - 1;
-    for (ulong idx = rollback_to; idx >= first_idx; --idx) {
-        ptr<log_entry> old_entry = log_store_->entry_at(idx);
-        ptr<buffer> buf = old_entry->get_buf_ptr();
-        if (old_entry->get_val_type() == log_val_type::app_log) {
-            buf->pos(0);
-            state_machine_->rollback_ext
-                ( state_machine::ext_op_params( idx, buf, old_entry ) );
-            p_in( "rollback log %" PRIu64 ", term %" PRIu64,
-                  idx, old_entry->get_term() );
-
-        } else if (old_entry->get_val_type() == log_val_type::conf) {
-            ptr<cluster_config> conf_to_rollback =
-                cluster_config::deserialize(*buf);
-            state_machine_->rollback_config(idx, conf_to_rollback);
-            p_in( "revert from a prev config change to config at %" PRIu64,
-                  get_config()->get_log_idx() );
-            config_changing_ = false;
-        }
-    }
+    rollback_log_range(first_idx, log_store_->next_slot() - 1);
 
     log_store_->apply_pack(first_idx, entries[0]->get_buf());
     ulong last_idx = log_store_->next_slot() - 1;
@@ -680,12 +661,6 @@ ptr<resp_msg> raft_server::handle_rm_srv_req(req_msg& req) {
         p_wn("bad remove server request as we are expecting "
              "one log entry with value type of int");
         resp->set_result_code(cmd_result_code::BAD_REQUEST);
-        return resp;
-    }
-
-    if (role_ != srv_role::leader || write_paused_) {
-        p_wn("this is not a leader, cannot handle RemoveServerRequest");
-        resp->set_result_code(cmd_result_code::NOT_LEADER);
         return resp;
     }
 
@@ -825,8 +800,6 @@ void raft_server::rm_srv_from_cluster(int32 srv_id) {
               ( cur_conf->is_async_replication() );
 
     store_config_entry(new_conf);
-    config_changing_ = true;
-    uncommitted_config_ = new_conf;
 
     p_in( "removed server %d from configuration and "
           "save the configuration to log store at %" PRIu64,

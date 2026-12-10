@@ -789,36 +789,42 @@ static void deny_not_rewind(resp_msg& resp) {
     resp.set_next_batch_size_hint_in_bytes(-1);
 }
 
-void raft_server::fail_pending_follower_resps() {
+void raft_server::fail_pending_follower_resps(cmd_result_code code) {
     auto_lock(pending_follower_resps_lock_);
     if (!pending_follower_resps_.empty()) {
-        p_in( "rollback: discarding %zu pending pipelined responses",
-            pending_follower_resps_.size() );
+        p_in( "discarding %zu pending pipelined responses, result code %d",
+              pending_follower_resps_.size(), static_cast<int>(code) );
         for (pending_follower_resp& resp: pending_follower_resps_) {
             ptr<buffer> empty_buf;
             ptr<std::exception> no_err;
-            resp.promise->set_result(empty_buf, no_err, cmd_result_code::TERM_MISMATCH);
+            resp.promise->set_result(empty_buf, no_err, code);
         }
         pending_follower_resps_.clear();
     }
 }
 
-void raft_server::rollback_log_entry(ulong idx, const ptr<log_entry>& entry) {
-    ptr<buffer> buf = entry->get_buf_ptr();
-    if (entry->get_val_type() == log_val_type::app_log) {
-        buf->pos(0);
-        state_machine_->rollback_ext
-            ( state_machine::ext_op_params( idx, buf, entry ) );
-        p_in( "rollback log %" PRIu64 ", term %" PRIu64,
-              idx, entry->get_term() );
+void raft_server::rollback_log_range(ulong first_idx, ulong last_idx) {
+    for (ulong idx = last_idx; idx >= first_idx; --idx) {
+        ptr<log_entry> entry = log_store_->entry_at(idx);
+        ptr<buffer> buf = entry->get_buf_ptr();
+        if (entry->get_val_type() == log_val_type::app_log) {
+            buf->pos(0);
+            state_machine_->rollback_ext
+                ( state_machine::ext_op_params( idx, buf, entry ) );
+            p_in( "rollback log %" PRIu64 ", term %" PRIu64,
+                  idx, entry->get_term() );
 
-    } else if (entry->get_val_type() == log_val_type::conf) {
-        ptr<cluster_config> conf_to_rollback =
-            cluster_config::deserialize(*buf);
-        state_machine_->rollback_config(idx, conf_to_rollback);
-        p_in( "revert from a prev config change to config at %" PRIu64,
-              get_config()->get_log_idx() );
-        config_changing_ = false;
+        } else if (entry->get_val_type() == log_val_type::conf) {
+            ptr<cluster_config> conf_to_rollback =
+                cluster_config::deserialize(*buf);
+            state_machine_->rollback_config(idx, conf_to_rollback);
+            p_in( "revert from a prev config change to config at %" PRIu64,
+                  get_config()->get_log_idx() );
+            config_changing_ = false;
+        }
+
+        // `ulong` cannot go below `first_idx` == 0.
+        if (idx == first_idx) break;
     }
 }
 
@@ -1250,13 +1256,8 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
 
             // Fail any pending async append_entries requests: any entries they refer to
             // are likely being rolled back, and leader term has changed.
-            fail_pending_follower_resps();
-
-            for ( uint64_t ii = 0; ii < my_last_log_idx - log_idx + 1; ++ii ) {
-                uint64_t idx = my_last_log_idx - ii;
-                ptr<log_entry> old_entry = log_store_->entry_at(idx);
-                rollback_log_entry(idx, old_entry);
-            }
+            fail_pending_follower_resps(cmd_result_code::TERM_MISMATCH);
+            rollback_log_range(log_idx, my_last_log_idx);
         }
 
         // Dealing with overwrites (logs with different term).
@@ -1647,14 +1648,7 @@ void raft_server::handle_append_entries_resp(resp_msg& resp) {
                          ", notified idx: %" PRIu64,
                           new_sm_committed_idx, target_idx,
                           sm_commit_notifier_notified_idx_.load());
-                    global_mgr* mgr = get_global_mgr();
-                    if (mgr) {
-                        // Global thread pool exists, request it.
-                        mgr->request_commit( this->shared_from_this() );
-                    } else {
-                        std::unique_lock<std::mutex> lock(commit_cv_lock_);
-                        commit_cv_.notify_one();
-                    }
+                    wake_up_sm_commit();
                 }
             }
         }
@@ -1898,8 +1892,6 @@ void raft_server::handle_append_entries_resp(resp_msg& resp) {
             joiner->set_new_joiner(false);
 
             store_config_entry(new_conf);
-            config_changing_ = true;
-            uncommitted_config_ = new_conf;
             request_append_entries();
             return;
         }
@@ -2213,17 +2205,7 @@ uint64_t raft_server::apply_slow_member_backpressure(uint64_t expected_commit_in
 void raft_server::notify_log_append_completion(bool ok) {
     if (stopping_) {
         // Send errors for pending async append_entries requests.
-        auto_lock(pending_follower_resps_lock_);
-        if (!pending_follower_resps_.empty()) {
-            p_in( "discarding %zu pending pipelined responses",
-                  pending_follower_resps_.size() );
-            for (pending_follower_resp& resp: pending_follower_resps_) {
-                ptr<buffer> empty_buf;
-                ptr<std::exception> no_err;
-                resp.promise->set_result(empty_buf, no_err, cmd_result_code::CANCELLED);
-            }
-            pending_follower_resps_.clear();
-        }
+        fail_pending_follower_resps(cmd_result_code::CANCELLED);
         return;
     }
 
