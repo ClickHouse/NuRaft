@@ -1143,11 +1143,7 @@ void raft_server::reconfigure(const ptr<cluster_config>& new_config) {
                 // The newest membership change before this leadership removed
                 // the server: take it over, so that the server gets this commit.
                 pp->set_leave_flag();
-                pp->reset_hb_cnt_since_leave();
-                pp->reset_hb_cnt_since_removal();
-                pp->reset_resp_timer();
-                srv_to_leave_ = pp;
-                srv_to_leave_target_idx_ = new_config->get_log_idx();
+                set_srv_to_leave(pp, new_config->get_log_idx());
                 p_in("server %d is removed by config %" PRIu64 " of an earlier "
                      "leader, set srv_to_leave_",
                      srv_removed, srv_to_leave_target_idx_);

@@ -1562,8 +1562,7 @@ void raft_server::handle_append_entries_resp(resp_msg& resp) {
              "that removes it, config log %" PRIu64,
              srv_to_leave_->get_id(),
              srv_to_leave_target_idx_);
-        remove_peer_from_peers(srv_to_leave_);
-        reset_srv_to_leave();
+        finish_srv_to_leave();
         return;
     }
 

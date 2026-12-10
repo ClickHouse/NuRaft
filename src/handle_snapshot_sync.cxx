@@ -677,7 +677,7 @@ void raft_server::handle_install_snapshot_resp_new_member(resp_msg& resp) {
         if (sync_ctx) {
             sync_ctx->finish_async_snapshot_request();
         }
-        srv_to_join_snp_retry_required_ = true;
+        join_.snp_retry_required_ = true;
         return;
     }
 
@@ -719,7 +719,7 @@ void raft_server::handle_install_snapshot_resp_new_member(resp_msg& resp) {
             return;
         }
         // As after a failed snapshot read, send it again at the next heartbeat.
-        srv_to_join_snp_retry_required_ = true;
+        join_.snp_retry_required_ = true;
         return;
     }
 

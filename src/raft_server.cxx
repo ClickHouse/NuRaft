@@ -98,17 +98,8 @@ raft_server::raft_server(context* ctx, const init_options& opt)
     , config_(ctx->state_mgr_->load_config())
     , uncommitted_config_(nullptr)
     , srv_to_join_(nullptr)
-    , srv_to_join_log_idx_(0)
-    , srv_to_join_snp_offset_(0)
-    , srv_to_join_snp_acked_num_(0)
-    , srv_to_join_snp_best_(0)
-    , srv_to_join_snp_past_best_(false)
-    , srv_to_join_snp_attempts_(0)
-    , srv_to_join_snp_retry_required_(false)
-    , srv_to_join_seq_(0)
     , srv_to_leave_(nullptr)
     , srv_to_leave_target_idx_(0)
-    , conf_to_add_(nullptr)
     , resp_handler_( (rpc_handler)std::bind( &raft_server::handle_peer_resp,
                                              this,
                                              std::placeholders::_1,
@@ -359,9 +350,7 @@ raft_server::~raft_server() {
                                 [this](){ return commit_bg_stopped_.load(); } );
     cancel_schedulers();
     // The heartbeat task of a join is bound to this server.
-    if (srv_to_join_) {
-        reset_srv_to_join();
-    }
+    reset_srv_to_join();
     delete bg_append_ea_;
     delete ea_sm_commit_exec_in_progress_;
     delete ea_follower_log_append_;
@@ -564,12 +553,8 @@ void raft_server::shutdown() {
     // `stopping_`.
     {   recur_lock(lock_);
         cancel_schedulers();
-        if (srv_to_join_) {
-            reset_srv_to_join();
-        }
-        if (srv_to_leave_) {
-            reset_srv_to_leave();
-        }
+        reset_srv_to_join();
+        reset_srv_to_leave();
     }
 
     p_in("cancelled all schedulers.");
@@ -1408,10 +1393,7 @@ void raft_server::become_leader() {
         role_ = srv_role::leader;
         leader_ = id_;
         self_mark_down_ = excluded_from_the_quorum_ = false;
-        if (srv_to_join_)
-        {
-            reset_srv_to_join();
-        }
+        reset_srv_to_join();
         leadership_transfer_timer_.set_duration_ms
             (params->leadership_transfer_min_wait_time_);
         leadership_transfer_timer_.reset();
@@ -1970,15 +1952,11 @@ void raft_server::become_follower() {
                 srv_to_leave_.reset();
                 srv_to_leave_target_idx_ = 0;
             } else {
-                remove_peer_from_peers(srv_to_leave_);
-                reset_srv_to_leave();
+                finish_srv_to_leave();
             }
         }
 
-        if (srv_to_join_)
-        {
-            reset_srv_to_join();
-        }
+        reset_srv_to_join();
         role_ = srv_role::follower;
         index_at_becoming_leader_ = 0;
 
@@ -2225,7 +2203,7 @@ void raft_server::handle_ext_resp_err(rpc_exception& err) {
                 p_wn("sending snapshot to joining server %d failed, "
                      "retry with the heartbeat task of the join",
                      srv_to_join_->get_id());
-                srv_to_join_snp_retry_required_ = true;
+                join_.snp_retry_required_ = true;
             } else {
                 p_wn("sending snapshot to joining server %d failed after "
                      "its transfer timed out, abandon the join",

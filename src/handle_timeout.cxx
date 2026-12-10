@@ -57,8 +57,7 @@ void raft_server::check_srv_to_leave_timeout() {
              "force remove now",
              srv_to_leave_->get_id(),
              last_resp_ms);
-        remove_peer_from_peers(srv_to_leave_);
-        reset_srv_to_leave();
+        finish_srv_to_leave();
     }
 }
 
@@ -73,7 +72,7 @@ void raft_server::handle_join_hb_timeout(ulong join_seq, int32 srv_id) {
         return;
     }
 
-    if (!srv_to_join_ || join_seq != srv_to_join_seq_) {
+    if (!srv_to_join_ || join_seq != join_.seq_) {
         p_in("heartbeat task of an ended join of server %d, ignore it", srv_id);
         return;
     }
@@ -84,13 +83,13 @@ void raft_server::handle_join_hb_timeout(ulong join_seq, int32 srv_id) {
     // is not timed then: a new server that stops answering inside an object
     // keeps the join until the next membership change.
     bool object_in_flight = srv_to_join_->get_snapshot_sync_ctx() &&
-                            !srv_to_join_snp_retry_required_;
+                            !join_.snp_retry_required_;
     if (!object_in_flight && is_join_stalled()) {
         end_join();
         return;
     }
 
-    if (srv_to_join_snp_retry_required_) {
+    if (join_.snp_retry_required_) {
         p_in("retrying snapshot sync for server %d", srv_id);
         // A failed send may not have dropped its client yet.
         ptr<srv_config> s_config =
@@ -100,7 +99,7 @@ void raft_server::handle_join_hb_timeout(ulong join_seq, int32 srv_id) {
             p_in("no rpc client for server %d yet, retry later", srv_id);
         } else {
             sync_log_to_new_srv(0);
-            if ( !srv_to_join_ || join_seq != srv_to_join_seq_ ||
+            if ( !srv_to_join_ || join_seq != join_.seq_ ||
                  !srv_to_join_->is_hb_enabled() ) {
                 return;
             }

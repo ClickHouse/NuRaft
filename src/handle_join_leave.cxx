@@ -81,26 +81,19 @@ ptr<resp_msg> raft_server::handle_add_srv_req(req_msg& req) {
         return resp;
     }
 
-    conf_to_add_ = std::move(srv_conf);
+    ulong join_seq = join_.start(std::move(srv_conf));
     timer_task<int32>::executor exec =
         (timer_task<int32>::executor)
         std::bind( &raft_server::handle_join_hb_timeout,
                    this,
-                   ++srv_to_join_seq_,
+                   join_seq,
                    std::placeholders::_1 );
     srv_to_join_ = cs_new< peer,
                            ptr<srv_config>&,
                            context&,
                            timer_task<int32>::executor&,
                            ptr<logger>& >
-                         ( conf_to_add_, *ctx_, exec, l_ );
-    srv_to_join_log_idx_ = 0;
-    srv_to_join_snp_ctx_.reset();
-    srv_to_join_snp_acked_.clear();
-    srv_to_join_snp_acked_num_ = 0;
-    srv_to_join_snp_best_ = 0;
-    srv_to_join_snp_attempts_ = 0;
-    srv_to_join_progress_timer_.reset();
+                         ( join_.conf_, *ctx_, exec, l_ );
     enable_hb_for_peer(*srv_to_join_);
     invite_srv_to_join_cluster();
     resp->accept(log_store_->next_slot());
@@ -144,79 +137,90 @@ cmd_result_code raft_server::check_membership_change() {
     p_wn("previous adding server (%d) is in progress, "
          "last advance: %" PRIu64 " ms ago",
          srv_to_join_->get_id(),
-         srv_to_join_progress_timer_.get_us() / 1000);
+         join_.progress_timer_.get_us() / 1000);
     return cmd_result_code::SERVER_IS_JOINING;
 }
 
 bool raft_server::record_join_progress(ulong start_idx) {
     bool advanced = false;
-    if (start_idx > srv_to_join_log_idx_) {
-        srv_to_join_log_idx_ = start_idx;
+    if (start_idx > join_.log_idx_) {
+        join_.log_idx_ = start_idx;
         // A later snapshot transfer is counted from scratch.
-        srv_to_join_snp_ctx_.reset();
-        srv_to_join_snp_acked_.clear();
-        srv_to_join_snp_acked_num_ = 0;
-        srv_to_join_snp_best_ = 0;
-        srv_to_join_snp_attempts_ = 0;
+        join_.snp_.reset();
         advanced = true;
     }
 
     ptr<snapshot_sync_ctx> sync_ctx = srv_to_join_->get_snapshot_sync_ctx();
     if (!sync_ctx) return advanced;
+    return join_.snp_.record(sync_ctx) || advanced;
+}
 
+void raft_server::join_snapshot_attempts::reset() {
+    ctx_.reset();
+    offset_ = 0;
+    acked_.clear();
+    acked_num_ = 0;
+    best_ = 0;
+    past_best_ = false;
+    failed_ = 0;
+}
+
+bool raft_server::join_snapshot_attempts::record
+     ( const ptr<snapshot_sync_ctx>& sync_ctx )
+{
     // A new transfer starts at offset 0.
-    if (srv_to_join_snp_ctx_.lock() != sync_ctx) {
-        srv_to_join_snp_ctx_ = sync_ctx;
-        start_join_snapshot_attempt(0);
+    if (ctx_.lock() != sync_ctx) {
+        ctx_ = sync_ctx;
+        start(0);
     }
 
     ulong offset = sync_ctx->get_offset();
-    if (offset == srv_to_join_snp_offset_) return advanced;
-    ulong prev_offset = srv_to_join_snp_offset_;
-    srv_to_join_snp_offset_ = offset;
+    if (offset == offset_) return false;
+    ulong prev_offset = offset_;
+    offset_ = offset;
 
     // An offset that this attempt already acknowledged starts a new attempt.
     // Raw snapshot offsets grow within an attempt, object IDs need not.
     bool acked_before =
         ( sync_ctx->get_snapshot()->get_type() == snapshot::raw_binary )
         ? offset < prev_offset
-        : !srv_to_join_snp_acked_.insert(offset).second;
+        : !acked_.insert(offset).second;
     if (acked_before) {
-        start_join_snapshot_attempt(offset);
-        return advanced;
+        start(offset);
+        return false;
     }
 
-    if (++srv_to_join_snp_acked_num_ > srv_to_join_snp_best_) {
-        srv_to_join_snp_best_ = srv_to_join_snp_acked_num_;
-        srv_to_join_snp_past_best_ = true;
+    if (++acked_num_ > best_) {
+        best_ = acked_num_;
+        past_best_ = true;
     }
     return true;
 }
 
 // An attempt that acknowledged no object, such as one that a restart at
 // offset 0 started before its new context, is not counted.
-void raft_server::start_join_snapshot_attempt(ulong offset) {
-    if (srv_to_join_snp_acked_num_ > 0 && !srv_to_join_snp_past_best_) {
-        ++srv_to_join_snp_attempts_;
+void raft_server::join_snapshot_attempts::start(ulong offset) {
+    if (acked_num_ > 0 && !past_best_) {
+        ++failed_;
     }
-    srv_to_join_snp_acked_.clear();
-    srv_to_join_snp_acked_.insert(offset);
-    srv_to_join_snp_acked_num_ = 0;
-    srv_to_join_snp_offset_ = offset;
-    srv_to_join_snp_past_best_ = false;
+    acked_.clear();
+    acked_.insert(offset);
+    acked_num_ = 0;
+    offset_ = offset;
+    past_best_ = false;
 }
 
 bool raft_server::is_join_stalled() {
     int32 attempt_limit = raft_limits_.join_snapshot_attempt_limit_;
-    if (srv_to_join_snp_attempts_ > attempt_limit) {
+    if (join_.snp_.failed() > attempt_limit) {
         p_wn("snapshot transfer to adding server (%d) started over %d times "
              "without getting past %" PRIu64 " objects, abandon the join",
-             srv_to_join_->get_id(), srv_to_join_snp_attempts_,
-             srv_to_join_snp_best_);
+             srv_to_join_->get_id(), join_.snp_.failed(),
+             join_.snp_.best());
         return true;
     }
 
-    ulong stalled_ms = srv_to_join_progress_timer_.get_us() / 1000;
+    ulong stalled_ms = join_.progress_timer_.get_us() / 1000;
     ulong sync_timeout = get_join_sync_timeout();
     if (stalled_ms <= sync_timeout) return false;
     p_wn("adding server (%d) has not advanced for %" PRIu64 " ms, "
@@ -228,8 +232,8 @@ bool raft_server::is_join_stalled() {
 ulong raft_server::get_join_sync_timeout() {
     // The new server needs a snapshot while the largest log index that it
     // reported is below the log start.
-    if ( srv_to_join_log_idx_ &&
-         srv_to_join_log_idx_ < log_store_->start_index() ) {
+    if ( join_.log_idx_ &&
+         join_.log_idx_ < log_store_->start_index() ) {
         return (ulong)get_snapshot_sync_ctx_timeout();
     }
     return (ulong)raft_limits_.response_limit_ *
@@ -241,7 +245,7 @@ ulong raft_server::get_join_sync_timeout() {
 void raft_server::send_to_srv_to_join(ptr<req_msg>& req) {
     uint64_t timeout_ms = 0;
     if (req->get_type() != msg_type::install_snapshot_request) {
-        ulong stalled_ms = srv_to_join_progress_timer_.get_us() / 1000;
+        ulong stalled_ms = join_.progress_timer_.get_us() / 1000;
         ulong sync_timeout = get_join_sync_timeout();
         timeout_ms = (sync_timeout > stalled_ms) ? sync_timeout - stalled_ms : 1;
     }
@@ -387,10 +391,7 @@ ptr<resp_msg> raft_server::handle_join_cluster_req(req_msg& req) {
     // `reset_srv_to_leave` shuts down its retained peer, so the replacement
     // pass below creates a new peer object if the incoming configuration
     // still contains it.
-    if (srv_to_leave_)
-    {
-        reset_srv_to_leave();
-    }
+    reset_srv_to_leave();
     config_changing_ = false;
     uncommitted_config_.reset();
     reconfigure(c_config);
@@ -453,7 +454,7 @@ void raft_server::sync_log_to_new_srv(ulong start_idx) {
          srv_to_join_->get_id(), start_idx, log_store_->start_index());
 
     if (record_join_progress(start_idx)) {
-        srv_to_join_progress_timer_.reset();
+        join_.progress_timer_.reset();
     }
     if (is_join_stalled()) {
         end_join();
@@ -477,7 +478,7 @@ void raft_server::sync_log_to_new_srv(ulong start_idx) {
               params->log_sync_stop_gap_ );
 
         ptr<cluster_config> new_conf = clone_latest_config();
-        new_conf->get_servers().push_back(conf_to_add_);
+        new_conf->get_servers().push_back(join_.conf_);
 
         // Stops the heartbeat task of the join.
         srv_to_join_->enable_hb(false);
@@ -492,7 +493,7 @@ void raft_server::sync_log_to_new_srv(ulong start_idx) {
     // When snapshot transmission is still in progress, start_idx can be 0.
     // We should tolerate this.
     if (/* start_idx > 0 && */ start_idx < log_store_->start_index()) {
-        srv_to_join_snp_retry_required_ = false;
+        join_.snp_retry_required_ = false;
         bool succeeded_out = false;
         req = create_sync_snapshot_req( srv_to_join_,
                                         start_idx,
@@ -501,7 +502,7 @@ void raft_server::sync_log_to_new_srv(ulong start_idx) {
                                         succeeded_out );
         if (!succeeded_out) {
             // The heartbeat task of the join retries the read.
-            srv_to_join_snp_retry_required_ = true;
+            join_.snp_retry_required_ = true;
             return;
         }
 
@@ -759,14 +760,7 @@ void raft_server::rm_srv_from_cluster(int32 srv_id) {
 
     auto p_entry = peers_.find(srv_id);
     if (p_entry != peers_.end()) {
-        ptr<peer> pp = p_entry->second;
-        srv_to_leave_ = pp;
-        // The wait for this server to get the config starts now: the
-        // response window restarts, and the counts run from the commit.
-        pp->reset_hb_cnt_since_leave();
-        pp->reset_hb_cnt_since_removal();
-        pp->reset_resp_timer();
-        srv_to_leave_target_idx_ = new_conf->get_log_idx();
+        set_srv_to_leave(p_entry->second, new_conf->get_log_idx());
         p_in("set srv_to_leave_, "
              "server %d will be removed from cluster, config %" PRIu64,
              srv_id, srv_to_leave_target_idx_);
@@ -811,9 +805,7 @@ void raft_server::handle_join_leave_rpc_err(msg_type t_msg, ptr<peer> p) {
                      p->get_id());
             }
 
-            if (srv_to_leave_) {
-                reset_srv_to_leave();
-            }
+            reset_srv_to_leave();
         }
 
         if (srv_to_leave_) {
@@ -825,8 +817,7 @@ void raft_server::handle_join_leave_rpc_err(msg_type t_msg, ptr<peer> p) {
             //   abandon the peer entry from `peers_`.
             p_wn("srv_to_leave_ is already set to %d, will remove it from "
                  "peer list", srv_to_leave_->get_id());
-            remove_peer_from_peers(srv_to_leave_);
-            reset_srv_to_leave();
+            finish_srv_to_leave();
 
         } else {
             // Set `srv_to_leave_` and generate a log for configuration change.
@@ -842,18 +833,35 @@ void raft_server::handle_join_leave_rpc_err(msg_type t_msg, ptr<peer> p) {
 }
 
 void raft_server::reset_srv_to_join() {
+    if (!srv_to_join_) return;
     clear_snapshot_sync_ctx(*srv_to_join_);
     srv_to_join_->shutdown();
     srv_to_join_.reset();
-    srv_to_join_snp_retry_required_ = false;
+    join_.snp_retry_required_ = false;
 }
 
 void raft_server::reset_srv_to_leave() {
+    if (!srv_to_leave_) return;
     clear_snapshot_sync_ctx(*srv_to_leave_);
     srv_to_leave_->shutdown();
     srv_to_leave_.reset();
     srv_to_leave_target_idx_ = 0;
     p_in("clearing srv_to_leave_");
+}
+
+void raft_server::set_srv_to_leave(const ptr<peer>& pp, ulong config_idx) {
+    // The wait for this server to get the config starts now: the response
+    // window restarts, and the heartbeat counts run from the commit.
+    pp->reset_hb_cnt_since_leave();
+    pp->reset_hb_cnt_since_removal();
+    pp->reset_resp_timer();
+    srv_to_leave_ = pp;
+    srv_to_leave_target_idx_ = config_idx;
+}
+
+void raft_server::finish_srv_to_leave() {
+    remove_peer_from_peers(srv_to_leave_);
+    reset_srv_to_leave();
 }
 
 } // namespace nuraft;
