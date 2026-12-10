@@ -6225,6 +6225,73 @@ int config_change_builds_on_pending_user_ctx_test() {
     return 0;
 }
 
+// A removal config is a copy, as the configs of the other config writers.
+// An in-place priority change (from a v1 priority change request) to the
+// committed config does not go into the pending removal config, so not
+// into a config built on it either.
+int pending_removal_config_is_a_copy_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+    int32 old_priority = s1.raftServer->get_config()->get_server(2)->get_priority();
+
+    // S3 accepts the leave request, and S1 appends the removal config.
+    CHK_TRUE( s1.raftServer->remove_srv(3)->get_accepted() );
+    CHK_TRUE( s1.fNet->delieverReqTo(s3.myEndpoint) );
+    CHK_TRUE( s1.fNet->handleRespFrom(s3.myEndpoint) );
+    ulong removal_idx = s1.raftServer->get_last_log_idx();
+    CHK_TRUE( s1.getTestMgr()->get_inmem_log_store()->is_conf(removal_idx) );
+
+    // A v1 priority change of S2 changes S1's committed config in place.
+    ptr<buffer> buf = buffer::alloc(sz_int * 2);
+    buffer_serializer bs(buf);
+    bs.put_i32(s2.myId);
+    bs.put_i32(old_priority + 10);
+    ptr<req_msg> req = cs_new<req_msg>( s1.raftServer->get_term(),
+                                        msg_type::priority_change_request,
+                                        s2.myId,
+                                        s1.myId,
+                                        0,
+                                        s2.raftServer->get_last_log_idx(),
+                                        s2.raftServer->get_committed_log_idx() );
+    req->log_entries().push_back(
+        cs_new<log_entry>( s1.raftServer->get_term(), buf,
+                           log_val_type::custom ) );
+    bool accepted = false;
+    CHK_Z( deliver_by_hand(s2, s1, req, accepted) );
+    CHK_TRUE( accepted );
+    CHK_EQ( old_priority + 10,
+            s1.raftServer->get_config()->get_server(2)->get_priority() );
+
+    // A config built on the pending removal config keeps S2's old priority.
+    s1.raftServer->set_user_ctx("c1");
+    ulong user_ctx_idx = s1.raftServer->get_last_log_idx();
+    CHK_EQ( removal_idx + 1, user_ctx_idx );
+    ptr<log_entry> le =
+        s1.getTestMgr()->get_inmem_log_store()->entry_at(user_ctx_idx);
+    ptr<cluster_config> conf = cluster_config::deserialize(le->get_buf());
+    CHK_EQ( std::string("c1"), conf->get_user_ctx() );
+    CHK_NULL( conf->get_server(3).get() );
+    CHK_EQ( old_priority, conf->get_server(2)->get_priority() );
+
+    print_stats(pkgs);
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
 int user_ctx_on_follower_test() {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -8136,6 +8203,9 @@ int main(int argc, char** argv) {
 
     ts.doTest( "config change builds on pending user ctx test",
                config_change_builds_on_pending_user_ctx_test );
+
+    ts.doTest( "pending removal config is a copy test",
+               pending_removal_config_is_a_copy_test );
 
     ts.doTest( "user ctx on follower test",
                user_ctx_on_follower_test );

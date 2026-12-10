@@ -476,27 +476,8 @@ void raft_server::sync_log_to_new_srv(ulong start_idx) {
               gap, quick_commit_index_.load(), start_idx,
               params->log_sync_stop_gap_ );
 
-        ptr<cluster_config> cur_conf = get_config();
-
-        // WARNING:
-        //   If there is any uncommitted changed config,
-        //   new config should be generated on top of it.
-        if (uncommitted_config_) {
-            p_in("uncommitted config exists at log %" PRIu64 ", prev log %" PRIu64,
-                 uncommitted_config_->get_log_idx(),
-                 uncommitted_config_->get_prev_log_idx());
-            cur_conf = uncommitted_config_;
-        }
-
-        ptr<cluster_config> new_conf = cs_new<cluster_config>
-                                       ( cur_conf->get_log_idx() );
-        new_conf->get_servers().insert( new_conf->get_servers().end(),
-                                        cur_conf->get_servers().begin(),
-                                        cur_conf->get_servers().end() );
+        ptr<cluster_config> new_conf = clone_latest_config();
         new_conf->get_servers().push_back(conf_to_add_);
-        new_conf->set_user_ctx( cur_conf->get_user_ctx() );
-        new_conf->set_async_replication
-                  ( cur_conf->is_async_replication() );
 
         // Stops the heartbeat task of the join.
         srv_to_join_->enable_hb(false);
@@ -765,29 +746,9 @@ void raft_server::rm_srv_from_cluster(int32 srv_id) {
         return;
     }
 
-    ptr<cluster_config> cur_conf = get_config();
-
-    // NOTE: Need to honor uncommitted config,
-    //       refer to comment in `sync_log_to_new_srv()`
-    if (uncommitted_config_) {
-        p_in("uncommitted config exists at log %" PRIu64 ", prev log %" PRIu64,
-             uncommitted_config_->get_log_idx(),
-             uncommitted_config_->get_prev_log_idx());
-        cur_conf = uncommitted_config_;
-    }
-
-    ptr<cluster_config> new_conf = cs_new<cluster_config>
-                                   ( cur_conf->get_log_idx() );
-    for (auto it = cur_conf->get_servers().cbegin();
-          it != cur_conf->get_servers().cend();
-          ++it ) {
-        if ((*it)->get_id() != srv_id) {
-            new_conf->get_servers().push_back(*it);
-        }
-    }
-    new_conf->set_user_ctx( cur_conf->get_user_ctx() );
-    new_conf->set_async_replication
-              ( cur_conf->is_async_replication() );
+    ptr<cluster_config> new_conf = clone_latest_config();
+    new_conf->get_servers().remove_if(
+        [srv_id](const ptr<srv_config>& s) { return s->get_id() == srv_id; } );
 
     store_config_entry(new_conf);
 
