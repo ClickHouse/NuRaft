@@ -179,9 +179,13 @@ namespace {
 // the request as an RPC error does, and the client then fails every request.
 class leader_rpc_client : public rpc_client {
 public:
-    leader_rpc_client(ptr<rpc_client> rpc, int32 leader_id, ptr<logger> l)
+    leader_rpc_client(ptr<rpc_client> rpc,
+                      int32 leader_id,
+                      const std::string& endpoint,
+                      ptr<logger> l)
         : rpc_(rpc)
         , leader_id_(leader_id)
+        , endpoint_(endpoint)
         , abandoned_(cs_new<std::atomic<bool>>(false))
         , logger_(l)
         {}
@@ -198,11 +202,12 @@ public:
             return;
         }
         int32 leader_id = leader_id_;
+        std::string endpoint = endpoint_;
         ptr<std::atomic<bool>> abandoned = abandoned_;
         wptr<rpc_client> rpc = rpc_;
         ptr<logger> l_ = logger_;
         rpc_handler handler =
-            [req, when_done, leader_id, abandoned, rpc, l_]
+            [req, when_done, leader_id, endpoint, abandoned, rpc, l_]
             (ptr<resp_msg>& resp, ptr<rpc_exception>& err) {
                 if (err || !resp || resp->get_src() == leader_id) {
                     when_done(resp, err);
@@ -213,8 +218,8 @@ public:
                 if (rpc_cli) rpc_cli->abandon();
                 std::string msg = "reply from server " +
                                   std::to_string(resp->get_src()) +
-                                  " at the endpoint of leader " +
-                                  std::to_string(leader_id);
+                                  " at endpoint " + endpoint +
+                                  " of leader " + std::to_string(leader_id);
                 static timer_helper log_timer(1000 * 1000, true);
                 int log_lv = log_timer.timeout_and_reset() ? L_WARN : L_TRACE;
                 p_lv(log_lv, "%s, fail the request", msg.c_str());
@@ -243,6 +248,7 @@ public:
 private:
     ptr<rpc_client> rpc_;
     const int32 leader_id_;
+    const std::string endpoint_;
     ptr<std::atomic<bool>> abandoned_;
     ptr<logger> logger_;
 };
@@ -276,7 +282,8 @@ ptr<rpc_client> raft_server::create_leader_client(int32 leader_id) {
              srv_conf->get_endpoint().c_str());
         return nullptr;
     }
-    return cs_new<leader_rpc_client>(rpc_cli, leader_id, l_);
+    return cs_new<leader_rpc_client>
+           (rpc_cli, leader_id, srv_conf->get_endpoint(), l_);
 }
 
 // No handler is set yet, so `set_result` runs none, even under a lock.

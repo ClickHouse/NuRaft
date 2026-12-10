@@ -5215,6 +5215,8 @@ int forwarded_reply_from_other_server_test() {
     ptr<rpc_client> cli =
         s2.fNet->createLeaderClient(s2.raftServer.get(), s1.myId);
     CHK_NONNULL( cli.get() );
+    ptr<FakeClient> inner = s2.fNet->findClient("S1");
+    CHK_NONNULL( inner.get() );
     size_t num_done = 0;
     size_t num_failed = 0;
     rpc_handler handler = [&num_done, &num_failed]
@@ -5232,10 +5234,14 @@ int forwarded_reply_from_other_server_test() {
     CHK_TRUE( s2.fNet->execReqResp("S1") );
     CHK_EQ( 1, num_done );
     CHK_EQ( 1, num_failed );
+    CHK_TRUE( inner->is_abandoned() );
+    // As over a transport whose `abandon` does nothing.
+    inner->setAbandoned(false);
     CHK_TRUE( cli->is_abandoned() );
     cli->send(req, handler);
     CHK_EQ( 2, num_done );
     CHK_EQ( 2, num_failed );
+    CHK_TRUE( s2.fNet->findClient("S1") == inner );
     CHK_EQ( 0, s2.fNet->getNumPendingReqs("S1") );
 
     s1.raftServer->shutdown();

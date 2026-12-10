@@ -444,7 +444,8 @@ void FakeClient::dropPackets() {
 }
 
 void FakeClient::abandon() {
-    // Like `asio_rpc_client`: the requests not sent yet fail.
+    // Like `asio_rpc_client`: the requests not sent yet fail. Unlike it, the
+    // pending replies are kept.
     abandoned = true;
     std::list<FakeNetwork::ReqPkg> reqs;
     reqs.swap(pendingReqs);

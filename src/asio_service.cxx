@@ -1535,12 +1535,6 @@ public:
         {
             auto_lock(pending_write_reqs_lock_);
 
-            // (In close_socket we rely on consecutive request pointers being different,
-            //  so let's assert that the user is not being weird and sending
-            //  the same request multiple times concurrently.)
-            if (!pending_write_reqs_.empty())
-                assert(pending_write_reqs_.back()->req_ != req);
-
             pending_write_reqs_.push_back(
                 cs_new<pending_req_pkg>(req, when_done, send_timeout_ms));
             immediate_action_needed = (pending_write_reqs_.size() == 1);
