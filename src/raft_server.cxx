@@ -914,7 +914,9 @@ ptr<resp_msg> raft_server::process_req(req_msg& req,
         return nullptr;
     }
 
-    // An append from this server goes on to the misbehaving message callback.
+    // Refuse a request addressed to another server, before any term update,
+    // for the types that `get_refusal_type` lists. An append from this server
+    // is not refused: it goes on to the misbehaving message callback.
     msg_type resp_type;
     if ( req.get_dst() != id_ &&
          !( req.get_type() == msg_type::append_entries_request &&

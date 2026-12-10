@@ -300,10 +300,7 @@ ptr<resp_msg> raft_server::handle_join_cluster_req(req_msg& req) {
         return resp;
     }
 
-    if (req.get_term() < state_->get_term()) {
-        p_wn("ignore join cluster request from %d with stale term %" PRIu64
-             ", my term %" PRIu64,
-             req.get_src(), req.get_term(), state_->get_term());
+    if (is_from_stale_term(req, "join cluster request")) {
         return resp;
     }
 
@@ -576,10 +573,7 @@ ptr<resp_msg> raft_server::handle_log_sync_req(req_msg& req) {
         return resp;
     }
 
-    if (req.get_term() < state_->get_term()) {
-        p_wn("ignore log sync request from %d with stale term %" PRIu64
-             ", my term %" PRIu64,
-             req.get_src(), req.get_term(), state_->get_term());
+    if (is_from_stale_term(req, "log sync request")) {
         return resp;
     }
 
@@ -715,10 +709,7 @@ ptr<resp_msg> raft_server::handle_leave_cluster_req(req_msg& req) {
                             msg_type::leave_cluster_response,
                             id_,
                             req.get_src() ) );
-    if (req.get_term() < state_->get_term()) {
-        p_wn("ignore leave cluster request from %d with stale term %" PRIu64
-             ", my term %" PRIu64,
-             req.get_src(), req.get_term(), state_->get_term());
+    if (is_from_stale_term(req, "leave cluster request")) {
         return resp;
     }
 

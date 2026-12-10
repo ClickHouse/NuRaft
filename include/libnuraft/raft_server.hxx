@@ -1164,6 +1164,9 @@ protected:
 
     ptr<resp_msg> handle_append_entries(req_msg& req);
     bool is_from_rejected_leader(req_msg& req);
+    // `true`, with a warning that names `what`, if `req` has a term older
+    // than this server's: it cannot come from the current leader.
+    bool is_from_stale_term(req_msg& req, const char* what);
     ptr<resp_msg> handle_prevote_req(req_msg& req);
     ptr<resp_msg> handle_vote_req(req_msg& req);
     ptr<resp_msg> handle_cli_req_prelock(req_msg& req, const req_ext_params& ext_params);
@@ -1306,6 +1309,9 @@ protected:
     void end_join();
     void enable_hb_for_peer(peer& p);
     void stop_election_timer();
+    // The leader of the current term is alive: a follower restarts its
+    // election timer and denies pre-votes.
+    void mark_leader_alive();
     void handle_hb_timeout(int32 srv_id);
     void handle_join_hb_timeout(ulong join_seq, int32 srv_id);
     void reset_peer_info();

@@ -845,6 +845,15 @@ bool raft_server::is_from_rejected_leader(req_msg& req) {
     return true;
 }
 
+bool raft_server::is_from_stale_term(req_msg& req, const char* what) {
+    if (req.get_term() >= state_->get_term()) {
+        return false;
+    }
+    p_wn("ignore %s from %d with stale term %" PRIu64 ", my term %" PRIu64,
+         what, req.get_src(), req.get_term(), state_->get_term());
+    return true;
+}
+
 ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
 {
     ptr<raft_params> params = ctx_->get_params();

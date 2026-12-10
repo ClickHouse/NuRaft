@@ -473,11 +473,9 @@ ptr<resp_msg> raft_server::handle_install_snapshot_req(req_msg& req, std::unique
     }
 
     // Restart election timer here, as this function may take long time.
-    if ( req.get_term() == state_->get_term() &&
-         role_ == srv_role::follower ) {
-        restart_election_timer();
-        // A request from the leader means it is alive: deny pre-votes.
-        hb_alive_ = true;
+    // A request from the leader means it is alive: deny pre-votes.
+    if (req.get_term() == state_->get_term()) {
+        mark_leader_alive();
     }
 
     return resp;

@@ -223,10 +223,7 @@ ptr<resp_msg> raft_server::handle_out_of_log_msg(req_msg& req,
     static timer_helper msg_timer(5000000);
     int log_lv = msg_timer.timeout_and_reset() ? L_WARN : L_TRACE;
 
-    if (req.get_term() < state_->get_term()) {
-        p_wn("ignore out of log range warning from %d with stale term %" PRIu64
-             ", my term %" PRIu64,
-             req.get_src(), req.get_term(), state_->get_term());
+    if (is_from_stale_term(req, "out of log range warning")) {
         return resp;
     }
 
@@ -245,19 +242,16 @@ ptr<resp_msg> raft_server::handle_out_of_log_msg(req_msg& req,
          ool_msg->start_idx_of_leader_,
          log_store_->next_slot() - 1);
 
+    // The request is of the current term now: the stale check returned for an
+    // older one, and `update_term` took a newer one.
     // Like an append, the leader's warning ends a candidacy of its term.
-    if ( req.get_term() == state_->get_term() &&
-         role_ == srv_role::candidate ) {
+    if (role_ == srv_role::candidate) {
         become_follower();
     }
 
-    // Should restart election timer to avoid initiating false vote.
-    if ( req.get_term() == state_->get_term() &&
-         role_ == srv_role::follower ) {
-        restart_election_timer();
-        // A warning from the leader means it is alive: deny pre-votes.
-        hb_alive_ = true;
-    }
+    // A warning from the leader means it is alive: restart the election
+    // timer to avoid initiating false vote, and deny pre-votes.
+    mark_leader_alive();
 
     cb_func::Param param(id_, leader_);
     cb_func::OutOfLogRangeWarningArgs args(ool_msg->start_idx_of_leader_);
@@ -272,10 +266,7 @@ ptr<resp_msg> raft_server::handle_leadership_takeover
                              ptr<custom_notification_msg> msg,
                              ptr<resp_msg> resp )
 {
-    if (req.get_term() < state_->get_term()) {
-        p_wn("ignore leadership takeover request from %d with stale term %" PRIu64
-             ", my term %" PRIu64,
-             req.get_src(), req.get_term(), state_->get_term());
+    if (is_from_stale_term(req, "leadership takeover request")) {
         return resp;
     }
 

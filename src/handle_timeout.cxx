@@ -210,6 +210,12 @@ void raft_server::handle_hb_timeout(int32 srv_id) {
     }
 }
 
+void raft_server::mark_leader_alive() {
+    if (role_ != srv_role::follower) return;
+    restart_election_timer();
+    hb_alive_ = true;
+}
+
 void raft_server::restart_election_timer() {
     // don't start the election timer while this server is still catching up the logs
     // or this server is the leader
