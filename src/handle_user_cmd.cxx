@@ -279,11 +279,15 @@ ptr<rpc_client> raft_server::create_leader_client(int32 leader_id) {
            (rpc_cli, leader_id, srv_conf->get_endpoint(), l_);
 }
 
+static ptr<std::exception> cancelled_error() {
+    return cs_new<std::runtime_error>("Request cancelled.");
+}
+
 // No handler is set yet, so `set_result` runs none, even under a lock.
 static ptr< cmd_result< ptr<buffer> > > cancelled_result() {
     ptr< cmd_result< ptr<buffer> > > ret = cs_new< cmd_result< ptr<buffer> > >();
     ptr<buffer> no_ctx;
-    ptr<std::exception> err = cs_new<std::runtime_error>("Request cancelled.");
+    ptr<std::exception> err = cancelled_error();
     ret->set_result(no_ctx, err, cmd_result_code::CANCELLED);
     return ret;
 }
@@ -484,15 +488,10 @@ void raft_server::auto_fwd_release_rpc_cli( ptr<auto_fwd_pkg> cur_pkg,
         // Async mode, send the request in the queue.
         if (stopping_) {
             // Nothing is sent once the server is stopping: cancel the waiting requests.
-            std::list<auto_fwd_req_resp> reqs;
-            {   auto_lock(auto_fwd_reqs_lock_);
-                reqs.swap(auto_fwd_reqs_);
-            }
+            std::list<auto_fwd_req_resp> reqs = take_auto_fwd_reqs();
             put_back_to_idle_list();
             l.unlock();
-            size_t num_cancelled = fail_auto_fwd_reqs
-                ( reqs, cmd_result_code::CANCELLED,
-                  cs_new<std::runtime_error>("Request cancelled.") );
+            size_t num_cancelled = cancel_auto_fwd_reqs(reqs);
             if (num_cancelled) {
                 p_in("server is stopping, cancelled %zu waiting requests",
                      num_cancelled);
@@ -530,8 +529,7 @@ void raft_server::auto_fwd_release_rpc_cli( ptr<auto_fwd_pkg> cur_pkg,
                         }
                     }
                     if (!client_in_use) {
-                        auto_lock(auto_fwd_reqs_lock_);
-                        failed_reqs.swap(auto_fwd_reqs_);
+                        failed_reqs = take_auto_fwd_reqs();
                     }
                 }
                 if (failed_reqs.empty()) return;
@@ -616,6 +614,17 @@ size_t raft_server::fail_auto_fwd_reqs(const std::list<auto_fwd_req_resp>& reqs,
         ee.resp->set_result(no_ctx, ee_err, code);
     }
     return reqs.size();
+}
+
+std::list<raft_server::auto_fwd_req_resp> raft_server::take_auto_fwd_reqs() {
+    std::list<auto_fwd_req_resp> reqs;
+    auto_lock(auto_fwd_reqs_lock_);
+    reqs.swap(auto_fwd_reqs_);
+    return reqs;
+}
+
+size_t raft_server::cancel_auto_fwd_reqs(const std::list<auto_fwd_req_resp>& reqs) {
+    return fail_auto_fwd_reqs(reqs, cmd_result_code::CANCELLED, cancelled_error());
 }
 
 void raft_server::cleanup_auto_fwd_pkgs() {

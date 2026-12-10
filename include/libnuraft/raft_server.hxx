@@ -1375,6 +1375,12 @@ protected:
                               cmd_result_code code,
                               const ptr<std::exception>& err);
 
+    // Takes all requests out of the auto-forwarding queue.
+    std::list<auto_fwd_req_resp> take_auto_fwd_reqs();
+
+    // `fail_auto_fwd_reqs` with `CANCELLED`. Hold no lock.
+    size_t cancel_auto_fwd_reqs(const std::list<auto_fwd_req_resp>& reqs);
+
     void set_config(const ptr<cluster_config>& new_config);
     ptr<snapshot> get_last_snapshot() const;
     void set_last_snapshot(const ptr<snapshot>& new_snapshot);

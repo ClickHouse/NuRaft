@@ -614,13 +614,7 @@ void raft_server::shutdown() {
     cleanup_auto_fwd_pkgs();
 
     // With `stopping_` set, nothing is queued or sent from the queue again.
-    std::list<auto_fwd_req_resp> reqs;
-    {   auto_lock(auto_fwd_reqs_lock_);
-        reqs.swap(auto_fwd_reqs_);
-    }
-    size_t num_cancelled = fail_auto_fwd_reqs
-        ( reqs, cmd_result_code::CANCELLED,
-          cs_new<std::runtime_error>("Request cancelled.") );
+    size_t num_cancelled = cancel_auto_fwd_reqs(take_auto_fwd_reqs());
     p_in("cancelled %zu requests in the auto-forwarding queue", num_cancelled);
 
     p_in("raft_server shutdown completed.");
