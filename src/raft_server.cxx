@@ -576,9 +576,11 @@ void raft_server::shutdown() {
 
     drop_all_pending_commit_elems();
 
-    // A scan delivers the results it took before the drop under this lock.
+    // A scan delivers the results it took before the drop under this lock,
+    // and what its handlers wrote meanwhile is dropped after it.
     {   std::lock_guard<std::mutex> l(sm_commit_notifier_lock_);
     }
+    drop_all_pending_commit_elems();
 
     p_in("all pending commit elements dropped.");
 

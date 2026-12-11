@@ -7868,6 +7868,103 @@ int shutdown_waits_for_tracked_result_handler_test() {
     return 0;
 }
 
+int shutdown_cancels_tracked_result_handler_write_test() {
+    reset_log_files();
+    nuraft_global_config g_config;
+    g_config.num_commit_threads_ = 1;
+    nuraft_global_mgr::init(g_config);
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    std::string s1_addr = "S1";
+    RaftPkg s1(f_base, 1, s1_addr);
+
+    auto append = [&](const std::string& str) {
+        ptr<buffer> msg = buffer::alloc(str.size() + 1);
+        msg->put(str);
+        return s1.raftServer->append_entries( {msg} );
+    };
+    ptr< cmd_result< ptr<buffer> > > ret_pending;
+    ptr< cmd_result< ptr<buffer> > > ret_own;
+    std::atomic<bool> hook_armed(false);
+    std::atomic<bool> in_window(false);
+    std::atomic<bool> writer_done(false);
+    EventAwaiter ea_in_window;
+    EventAwaiter ea_dropped;
+    EventAwaiter ea_writer_done;
+    std::thread writer;
+    bool s1_stopped = false;
+
+    // Holds the armed write after its log append, before its result is
+    // registered, until `shutdown` has dropped the pending results.
+    auto hold_write = [&](cb_func::Type t, cb_func::Param* p) -> cb_func::ReturnCode {
+        if (t == cb_func::Type::AppendLogs && hook_armed.exchange(false)) {
+            in_window = true;
+            ea_in_window.invoke();
+            ea_dropped.wait_ms(COMMIT_TIMEOUT_SEC * 1000);
+        }
+        return cb_default(t, p);
+    };
+
+    TestSuite::GcFunc teardown([&]() {
+        ea_dropped.invoke();
+        if (writer.joinable()) writer.join();
+        if (s1.raftServer && !s1_stopped) s1.raftServer->shutdown();
+        f_base->destroy();
+        nuraft_global_mgr::shutdown();
+    });
+
+    CHK_Z( launch_servers( {&s1}, nullptr, false, hold_write ) );
+    CHK_Z( wait_for_sm_exec({&s1}, COMMIT_TIMEOUT_SEC) );
+    CHK_TRUE( s1.raftServer->is_leader() );
+    raft_params param = s1.raftServer->get_current_params();
+    param.return_method_ = raft_params::async_handler;
+    param.track_peers_sm_commit_idx_ = true;
+    s1.raftServer->update_params(param);
+
+    // Paused, so that the handler is installed before the result is set.
+    s1.raftServer->pause_state_machine_execution(COMMIT_TIMEOUT_SEC * 1000);
+    CHK_TRUE( s1.raftServer->is_state_machine_execution_paused() );
+    ptr< cmd_result< ptr<buffer> > > ret = append("first");
+    CHK_TRUE( ret->get_accepted() );
+    CHK_FALSE( ret->has_result() );
+
+    ret->when_ready([&](ptr<buffer>& result, ptr<std::exception>& err) {
+        if (err) return;
+        // The writes run in another thread, so that a server where a handler
+        // cannot write fails this test instead of hanging it.
+        writer = std::thread([&]() {
+            // Pending until `shutdown` drops it: the only commit worker is
+            // running this handler.
+            ret_pending = append("pending");
+            ret_pending->when_ready([&](ptr<buffer>& r, ptr<std::exception>& e) {
+                ea_dropped.invoke();
+            });
+            hook_armed = true;
+            ret_own = append("own");
+            writer_done = true;
+            ea_writer_done.invoke();
+        });
+        ea_writer_done.wait_ms(2 * COMMIT_TIMEOUT_SEC * 1000);
+    });
+
+    s1.raftServer->resume_state_machine_execution();
+    CHK_Z( wait_for_sm_exec({&s1}, COMMIT_TIMEOUT_SEC) );
+
+    ea_in_window.wait_ms(COMMIT_TIMEOUT_SEC * 1000);
+    CHK_TRUE( in_window );
+
+    s1.raftServer->shutdown();
+    s1_stopped = true;
+    CHK_TRUE( writer_done );
+    CHK_TRUE( ret_pending->has_result() );
+    CHK_EQ( cmd_result_code::CANCELLED, ret_pending->get_result_code() );
+    CHK_NONNULL( ret_own.get() );
+    CHK_TRUE( ret_own->get_accepted() );
+    // No pass runs after `stopping_`: only a drop can set this result.
+    CHK_TRUE( ret_own->has_result() );
+    CHK_EQ( cmd_result_code::CANCELLED, ret_own->get_result_code() );
+    return 0;
+}
+
 int extended_append_entries_api_test() {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -8349,6 +8446,9 @@ int main(int argc, char** argv) {
 
     ts.doTest( "shutdown waits for tracked result handler test",
                shutdown_waits_for_tracked_result_handler_test );
+
+    ts.doTest( "shutdown cancels tracked result handler write test",
+               shutdown_cancels_tracked_result_handler_write_test );
 
     ts.doTest( "extended append_entries API test",
                extended_append_entries_api_test );
