@@ -760,14 +760,6 @@ static size_t deliver_to(RaftPkg& from, const std::string& to, size_t max) {
     return count;
 }
 
-static void fail_pending_requests(const std::vector<RaftPkg*>& pkgs) {
-    for (RaftPkg* src: pkgs) {
-        for (RaftPkg* dst: pkgs) {
-            if (src != dst) src->fNet->makeReqFailAll(dst->myEndpoint);
-        }
-    }
-}
-
 static ptr<raft_result> append_one(RaftPkg& leader) {
     std::string test_msg = "test";
     ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);

@@ -349,3 +349,77 @@ static VOID_UNUSED print_stats(const std::vector<RaftPkg*>& pkgs) {
     }
 }
 
+// Fails every request that is still waiting for a response, so that their
+// handlers run while the test is still there to see them.
+static VOID_UNUSED fail_pending_requests(const std::vector<RaftPkg*>& pkgs) {
+    for (RaftPkg* src: pkgs) {
+        for (RaftPkg* dst: pkgs) {
+            if (src == dst || !src->fNet->findClient(dst->myEndpoint)) continue;
+            src->fNet->makeReqFailAll(dst->myEndpoint);
+        }
+    }
+}
+
+// The servers of a test, with the setup and the teardown that each test
+// repeated: it removes the old log files and creates the network and
+// `num_servers` packages, with IDs 1 to N and endpoints "S1" to "SN". Its
+// destructor prints the stats of the servers that were launched, fails their
+// pending requests, shuts them down and destroys the network, in that order.
+//
+// A test that restarts a server needs no teardown of its own: the destructor
+// shuts down the current `raftServer` of each package.
+class FakeCluster {
+public:
+    explicit FakeCluster(size_t num_servers)
+        : f_base(make_base())
+    {
+        for (size_t ii = 1; ii <= num_servers; ++ii) {
+            servers_.push_back( cs_new<RaftPkg>( f_base,
+                                                 static_cast<int>(ii),
+                                                 "S" + std::to_string(ii) ) );
+            pkgs.push_back( servers_.back().get() );
+        }
+    }
+
+    ~FakeCluster() { shutdown(); }
+
+    FakeCluster(const FakeCluster&) = delete;
+    FakeCluster& operator=(const FakeCluster&) = delete;
+
+    // The teardown, which the destructor runs. A test whose callbacks use its
+    // own locals calls it before those locals go out of scope: a failed
+    // request invokes its handler, which can call them.
+    void shutdown() {
+        if (done_) return;
+        done_ = true;
+
+        std::vector<RaftPkg*> launched;
+        for (ptr<RaftPkg>& pp: servers_) {
+            if (pp->raftServer) launched.push_back(pp.get());
+        }
+        print_stats(launched);
+        fail_pending_requests(launched);
+        for (RaftPkg* pp: launched) pp->raftServer->shutdown();
+        f_base->destroy();
+    }
+
+    // The package of the server `srv_id`, which is 1 for the first one.
+    RaftPkg& operator[](int srv_id) { return *servers_.at(srv_id - 1); }
+
+    ptr<FakeNetworkBase> f_base;
+
+    // Every server, in the order of their IDs. A test may use a part of it,
+    // but the teardown always covers every server.
+    std::vector<RaftPkg*> pkgs;
+
+private:
+    // The base opens `base.log`, so the old log files go first.
+    static ptr<FakeNetworkBase> make_base() {
+        reset_log_files();
+        return cs_new<FakeNetworkBase>();
+    }
+
+    std::vector<ptr<RaftPkg>> servers_;
+    bool done_ = false;
+};
+
