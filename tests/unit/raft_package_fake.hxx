@@ -368,6 +368,20 @@ static VOID_UNUSED fail_pending_requests(const std::vector<RaftPkg*>& pkgs) {
 //
 // A test that restarts a server needs no teardown of its own: the destructor
 // shuts down the current `raftServer` of each package.
+// A buffer that holds `text` and its terminating zero.
+static ptr<buffer> ATTR_UNUSED make_test_msg(const std::string& text) {
+    ptr<buffer> msg = buffer::alloc(text.size() + 1);
+    msg->put(text);
+    return msg;
+}
+
+// Appends `text` on `leader`, as a test message.
+static ptr< cmd_result< ptr<buffer> > > ATTR_UNUSED
+    append_test_msg(RaftPkg& leader, const std::string& text = "test")
+{
+    return leader.raftServer->append_entries( { make_test_msg(text) } );
+}
+
 class FakeCluster {
 public:
     // Servers with the IDs 1 to `num_servers`.

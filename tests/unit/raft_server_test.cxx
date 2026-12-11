@@ -205,8 +205,7 @@ int make_group_test() {
 
     // Append a message using separate thread.
     std::string test_msg = "test";
-    ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-    msg->put(test_msg);
+    ptr<buffer> msg = make_test_msg(test_msg);
     {   std::lock_guard<std::mutex> l(exec_args.msgToWriteLock);
         exec_args.msgToWrite = msg;
     }
@@ -828,9 +827,7 @@ int remove_and_then_add_test() {
     const size_t NUM = 10;
     std::list< ptr< cmd_result< ptr<buffer> > > > handlers;
     for (size_t ii=0; ii<NUM; ++ii) {
-        std::string test_msg = "test" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("test" + std::to_string(ii));
         ptr< cmd_result< ptr<buffer> > > ret =
             s1.raftServer->append_entries( {msg} );
 
@@ -2024,9 +2021,7 @@ int join_drops_unfinished_snapshot_transfer_test(bool keep_apart)
     param.return_method_ = raft_params::async_handler;
     s2.raftServer->update_params(param);
     for (size_t ii = 0; ii < 10; ++ii) {
-        std::string test_msg = "test" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("test" + std::to_string(ii));
         CHK_TRUE( s2.raftServer->append_entries( {msg} )->get_accepted() );
     }
     s2.fNet->execReqResp();
@@ -2788,9 +2783,7 @@ static int rejoiner_with_replaced_tail(RaftPkg& s1,
     // S1 pre-commits a tail that nobody else receives.
     for (size_t ii = 0; ii < tail_len; ++ii)
     {
-        std::string test_msg = "more" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("more" + std::to_string(ii));
         s1.raftServer->append_entries( {msg} );
     }
     idx_after_div =
@@ -2832,9 +2825,7 @@ static int rejoiner_with_replaced_tail(RaftPkg& s1,
     const size_t MORE2 = tail_len + 2;
     for (size_t ii = 0; ii < MORE2; ++ii)
     {
-        std::string test_msg = "diverged" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("diverged" + std::to_string(ii));
         s2.raftServer->append_entries( {msg} );
     }
     for (size_t ii = 0; ii < 3; ++ii)
@@ -3123,9 +3114,7 @@ int log_sync_after_snapshot_rolls_back_kept_tail_test(bool lose_last_ack)
     std::vector< ptr<buffer> > snp_msgs;
     for (size_t ii = 0; ii < NUM_SNP; ++ii)
     {
-        std::string test_msg = "snp" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("snp" + std::to_string(ii));
         snp_msgs.push_back(msg);
     }
     s2.raftServer->append_entries( snp_msgs );
@@ -3135,9 +3124,7 @@ int log_sync_after_snapshot_rolls_back_kept_tail_test(bool lose_last_ack)
     const size_t NUM_TAIL = 3;
     for (size_t ii = 0; ii < NUM_TAIL; ++ii)
     {
-        std::string test_msg = "tail" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("tail" + std::to_string(ii));
         s2.raftServer->append_entries( {msg} );
     }
     s2.fNet->setPeerFree(s2.raftServer.get(), s1.myId);
@@ -3181,9 +3168,7 @@ int log_sync_after_snapshot_rolls_back_kept_tail_test(bool lose_last_ack)
     const size_t MORE = 3;
     for (size_t ii = 0; ii < MORE; ++ii)
     {
-        std::string test_msg = "more" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("more" + std::to_string(ii));
         s2.raftServer->append_entries( {msg} );
     }
     for (size_t ii = 0; ii < 3; ++ii)
@@ -6127,8 +6112,7 @@ int follower_reconnect_test() {
 
     // Append a message using separate thread.
     std::string test_msg = "test";
-    ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-    msg->put(test_msg);
+    ptr<buffer> msg = make_test_msg(test_msg);
     exec_args.setMsg(msg);
     exec_args.eaExecuter.invoke();
 
@@ -6270,9 +6254,7 @@ int join_empty_node_test() {
     TestSuite::ThreadHolder hh(&exec_args, fake_executer, fake_executer_killer);
 
     for (size_t ii=0; ii<5; ++ii) {
-        std::string test_msg = "test" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("test" + std::to_string(ii));
         exec_args.setMsg(msg);
         exec_args.eaExecuter.invoke();
 
@@ -6383,8 +6365,7 @@ int async_append_handler_test() {
     std::list< ptr< cmd_result< ptr<buffer> > > > handlers;
     for (size_t ii=0; ii<NUM; ++ii) {
         std::string test_msg = "test" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg(test_msg);
         ptr< cmd_result< ptr<buffer> > > ret =
             s1.raftServer->append_entries( {msg} );
 
@@ -6459,9 +6440,7 @@ int async_append_handler_cancel_test() {
     // Append messages asynchronously.
     std::list< ptr< cmd_result< ptr<buffer> > > > handlers;
     for (size_t ii=0; ii<NUM; ++ii) {
-        std::string test_msg = "test" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("test" + std::to_string(ii));
         ptr< cmd_result< ptr<buffer> > > ret =
             s1.raftServer->append_entries( {msg} );
 
@@ -6516,9 +6495,7 @@ int async_append_handler_cancel_test() {
 
     // Append message to the old leader should fail immediately.
     {
-        std::string test_msg = "test" + std::to_string(999);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("test" + std::to_string(999));
         ptr< cmd_result< ptr<buffer> > > ret =
             s1.raftServer->append_entries( {msg} );
 
@@ -6651,8 +6628,7 @@ int global_commit_worker_result_test(bool leader_applies_last) {
     }
 
     std::string test_msg = "test";
-    ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-    msg->put(test_msg);
+    ptr<buffer> msg = make_test_msg(test_msg);
     ptr< cmd_result< ptr<buffer> > > ret =
         s1.raftServer->append_entries( {msg} );
     CHK_TRUE( ret->get_accepted() );
@@ -6749,9 +6725,7 @@ int apply_config_test() {
     const size_t NUM = 10;
     std::list< ptr< cmd_result< ptr<buffer> > > > handlers;
     for (size_t ii=0; ii<NUM; ++ii) {
-        std::string test_msg = "test" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("test" + std::to_string(ii));
         ptr< cmd_result< ptr<buffer> > > ret =
             s1.raftServer->append_entries( {msg} );
 
@@ -6988,9 +6962,7 @@ int config_log_replay_test() {
         // Append a few logs.
         std::list< ptr< cmd_result< ptr<buffer> > > > handlers;
         for (size_t ii=0; ii<NUM; ++ii) {
-            std::string test_msg = "test" + std::to_string(ii);
-            ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-            msg->put(test_msg);
+            ptr<buffer> msg = make_test_msg("test" + std::to_string(ii));
             ptr< cmd_result< ptr<buffer> > > ret =
                 s1.raftServer->append_entries( {msg} );
 
@@ -7113,9 +7085,7 @@ int full_consensus_synth_test() {
     auto append_msg = [&]() {
         std::list< ptr< cmd_result< ptr<buffer> > > > handlers;
         for (size_t ii=0; ii<NUM; ++ii) {
-            std::string test_msg = "test" + std::to_string(ii);
-            ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-            msg->put(test_msg);
+            ptr<buffer> msg = make_test_msg("test" + std::to_string(ii));
             ptr< cmd_result< ptr<buffer> > > ret =
                 s1.raftServer->append_entries( {msg} );
 
@@ -7234,9 +7204,7 @@ int extended_append_entries_api_test() {
     auto append_msg = [&](uint64_t exp_term, bool exp_accepted) {
         std::list< ptr< cmd_result< ptr<buffer> > > > handlers;
         for (size_t ii=0; ii<NUM; ++ii) {
-            std::string test_msg = "test" + std::to_string(ii);
-            ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-            msg->put(test_msg);
+            ptr<buffer> msg = make_test_msg("test" + std::to_string(ii));
 
             raft_server::req_ext_params ext_params;
             ext_params.expected_term_ = exp_term;

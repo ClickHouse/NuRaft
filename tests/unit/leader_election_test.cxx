@@ -314,9 +314,7 @@ int leader_election_with_catching_up_server_test() {
     const size_t NUM = 10;
     std::list< ptr< cmd_result< ptr<buffer> > > > handlers;
     for (size_t ii=0; ii<NUM; ++ii) {
-        std::string test_msg = "test" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("test" + std::to_string(ii));
         ptr< cmd_result< ptr<buffer> > > ret =
             s1.raftServer->append_entries( {msg} );
 
@@ -1194,9 +1192,7 @@ int temporary_leader_test() {
     // Append messages asynchronously.
     std::list< ptr< cmd_result< ptr<buffer> > > > handlers;
     for (size_t ii=0; ii<NUM; ++ii) {
-        std::string test_msg = "test" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("test" + std::to_string(ii));
         ptr< cmd_result< ptr<buffer> > > ret =
             s1.raftServer->append_entries( {msg} );
 
@@ -1274,9 +1270,7 @@ int temporary_leader_test() {
 static int fall_behind_log_start(RaftPkg& s1, RaftPkg& s2, RaftPkg& s3) {
     const size_t NUM = 10;
     for (size_t ii = 0; ii < NUM; ++ii) {
-        std::string next_msg = "test" + std::to_string(ii);
-        ptr<buffer> next = buffer::alloc(next_msg.size() + 1);
-        next->put(next_msg);
+        ptr<buffer> next = make_test_msg("test" + std::to_string(ii));
         s1.raftServer->append_entries( {next} );
         s1.fNet->execReqResp(s3.myEndpoint);
         s1.fNet->execReqResp(s3.myEndpoint);
@@ -1524,9 +1518,7 @@ int grace_period_prevote_after_leader_request_test(bool via_snapshot) {
 
     // The state machine of S2 lags behind the commit index.
     s2.raftServer->pause_state_machine_execution();
-    std::string test_msg = "test";
-    ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-    msg->put(test_msg);
+    ptr<buffer> msg = make_test_msg("test");
     s1.raftServer->append_entries( {msg} );
     s1.fNet->execReqResp();
     s1.fNet->execReqResp();

@@ -39,9 +39,7 @@ int append_logs(size_t num_appends,
     // Append messages asynchronously.
     std::list< ptr< cmd_result< ptr<buffer> > > > handlers;
     for (size_t ii = 0; ii < num_appends; ++ii) {
-        std::string test_msg = "test" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("test" + std::to_string(ii));
         ptr< cmd_result< ptr<buffer> > > ret =
             leader.raftServer->append_entries( {msg} );
         CHK_TRUE( ret->get_accepted() );
@@ -176,9 +174,7 @@ int initiate_vote_test() {
     // It should be able to commit even with 2 servers, as S4 is still new joiner.
     std::list< ptr< cmd_result< ptr<buffer> > > > handlers;
     for (size_t ii = 0; ii < NUM; ++ii) {
-        std::string test_msg = "test" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("test" + std::to_string(ii));
         ptr< cmd_result< ptr<buffer> > > ret =
             s1.raftServer->append_entries( {msg} );
         CHK_TRUE( ret->get_accepted() );
@@ -402,9 +398,7 @@ int rejoin_with_committed_state_test() {
 
     auto commit_some = [&](size_t count) -> int {
         for (size_t ii = 0; ii < count; ++ii) {
-            std::string test_msg = "test" + std::to_string(ii);
-            ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-            msg->put(test_msg);
+            ptr<buffer> msg = make_test_msg("test" + std::to_string(ii));
             ptr< cmd_result< ptr<buffer> > > ret = s1.raftServer->append_entries( {msg} );
             CHK_TRUE( ret->get_accepted() );
             s1.fNet->execReqResp();
@@ -496,9 +490,7 @@ int log_sync_with_async_snapshot_io_test() {
     }
 
     for (size_t ii = 0; ii < 10; ++ii) {
-        std::string test_msg = "test" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("test" + std::to_string(ii));
         ptr< cmd_result< ptr<buffer> > > ret = s1.raftServer->append_entries( {msg} );
         CHK_TRUE( ret->get_accepted() );
         s1.fNet->execReqResp();
@@ -680,10 +672,7 @@ static size_t deliver_to(RaftPkg& from, const std::string& to, size_t max) {
 }
 
 static ptr<raft_result> append_one(RaftPkg& leader) {
-    std::string test_msg = "test";
-    ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-    msg->put(test_msg);
-    return leader.raftServer->append_entries( {msg} );
+    return append_test_msg(leader);
 }
 
 // S1 makes S3 a learner and commits the change.

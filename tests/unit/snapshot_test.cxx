@@ -159,12 +159,6 @@ public:
     }
 };
 
-static ptr<buffer> make_test_msg(const std::string& test_msg) {
-    ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-    msg->put(test_msg);
-    return msg;
-}
-
 static ptr<buffer> make_resp_appendix_ctx(uint8_t order) {
     ptr<buffer> ctx = buffer::alloc(2);
     buffer_serializer bs(*ctx);
@@ -231,9 +225,7 @@ int snapshot_basic_test() {
     TestSuite::ThreadHolder hh(&exec_args, fake_executer, fake_executer_killer);
 
     for (size_t ii=0; ii<5; ++ii) {
-        std::string test_msg = "test" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("test" + std::to_string(ii));
         exec_args.setMsg(msg);
         exec_args.eaExecuter.invoke();
 
@@ -310,10 +302,7 @@ static const SnpReceiverQuorumCase snp_receiver_quorum_cases[] = {
 };
 
 static ptr<raft_result> append_one(RaftPkg& leader) {
-    std::string test_msg = "test";
-    ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-    msg->put(test_msg);
-    return leader.raftServer->append_entries( {msg} );
+    return append_test_msg(leader);
 }
 
 // S1 excludes the voters receiving a snapshot from the commit quorum, and
@@ -1267,9 +1256,7 @@ int snapshot_new_member_restart_test() {
     TestSuite::ThreadHolder hh(&exec_args, fake_executer, fake_executer_killer);
 
     for (size_t ii=0; ii<5; ++ii) {
-        std::string test_msg = "test" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("test" + std::to_string(ii));
         exec_args.setMsg(msg);
         exec_args.eaExecuter.invoke();
 
@@ -1538,9 +1525,7 @@ int snapshot_manual_creation_test() {
     // Append messages asynchronously.
     std::list< ptr< cmd_result< ptr<buffer> > > > handlers;
     for (size_t ii=0; ii<NUM; ++ii) {
-        std::string test_msg = "test" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("test" + std::to_string(ii));
         ptr< cmd_result< ptr<buffer> > > ret =
             s1.raftServer->append_entries( {msg} );
 
@@ -1647,9 +1632,7 @@ int snapshot_creation_index_inversion_test() {
     // Append messages asynchronously.
     std::list< ptr< cmd_result< ptr<buffer> > > > handlers;
     for (size_t ii=0; ii<NUM; ++ii) {
-        std::string test_msg = "test" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("test" + std::to_string(ii));
         ptr< cmd_result< ptr<buffer> > > ret =
             s1.raftServer->append_entries( {msg} );
 
@@ -1707,9 +1690,7 @@ int snapshot_scheduled_creation_test() {
     // Append messages asynchronously.
     std::list< ptr< cmd_result< ptr<buffer> > > > handlers;
     for (size_t ii = 0; ii < NUM; ++ii) {
-        std::string test_msg = "test" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("test" + std::to_string(ii));
         ptr< cmd_result< ptr<buffer> > > ret =
             s1.raftServer->append_entries( {msg} );
 
@@ -1740,9 +1721,7 @@ int snapshot_scheduled_creation_test() {
 
     // Append more messages asynchronously.
     for (size_t ii = NUM; ii < NUM * 2; ++ii) {
-        std::string test_msg = "test" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("test" + std::to_string(ii));
         ptr< cmd_result< ptr<buffer> > > ret =
             s1.raftServer->append_entries( {msg} );
 
@@ -1811,9 +1790,7 @@ int snapshot_randomized_creation_test() {
     // Append messages asynchronously.
     std::list< ptr< cmd_result< ptr<buffer> > > > handlers;
     for (size_t ii=0; ii<NUM; ++ii) {
-        std::string test_msg = "test" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("test" + std::to_string(ii));
         ptr< cmd_result< ptr<buffer> > > ret =
             s1.raftServer->append_entries( {msg} );
 
@@ -1869,9 +1846,7 @@ int snapshot_close_for_removed_peer_test() {
     // Append messages asynchronously.
     std::list< ptr< cmd_result< ptr<buffer> > > > handlers;
     for (size_t ii=0; ii<NUM; ++ii) {
-        std::string test_msg = "test" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("test" + std::to_string(ii));
         ptr< cmd_result< ptr<buffer> > > ret =
             s1.raftServer->append_entries( {msg} );
 
@@ -1930,9 +1905,7 @@ int snapshot_user_ctx_not_created_after_shutdown_test(
     // Append messages asynchronously.
     std::list< ptr< cmd_result< ptr<buffer> > > > handlers;
     for (size_t ii=0; ii<NUM; ++ii) {
-        std::string test_msg = "test" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("test" + std::to_string(ii));
         ptr< cmd_result< ptr<buffer> > > ret =
             s1.raftServer->append_entries( {msg} );
 
@@ -2015,9 +1988,7 @@ int snapshot_not_started_by_resp_during_shutdown_test() {
     }
 
     auto append_msg = [&](size_t idx) {
-        std::string test_msg = "test" + std::to_string(idx);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("test" + std::to_string(idx));
         return s1.raftServer->append_entries( {msg} )->get_accepted();
     };
 
@@ -2093,9 +2064,7 @@ int snapshot_leader_switch_test() {
     // Append messages asynchronously.
     std::list< ptr< cmd_result< ptr<buffer> > > > handlers;
     for (size_t ii = 0; ii < NUM; ++ii) {
-        std::string test_msg = "test" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("test" + std::to_string(ii));
         ptr< cmd_result< ptr<buffer> > > ret =
             s1.raftServer->append_entries( {msg} );
 
@@ -2182,9 +2151,7 @@ int snapshot_leader_switch_test() {
 
     // Append one more log.
     for (size_t ii = NUM; ii < NUM + 1; ++ii) {
-        std::string test_msg = "test" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("test" + std::to_string(ii));
         ptr< cmd_result< ptr<buffer> > > ret =
             s2.raftServer->append_entries( {msg} );
 
@@ -2245,9 +2212,7 @@ int snapshot_receiver_grants_prevote_after_leader_loss_test() {
     // Append messages asynchronously.
     std::list< ptr< cmd_result< ptr<buffer> > > > handlers;
     for (size_t ii = 0; ii < NUM; ++ii) {
-        std::string test_msg = "test" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("test" + std::to_string(ii));
         ptr< cmd_result< ptr<buffer> > > ret =
             s1.raftServer->append_entries( {msg} );
 
@@ -2347,9 +2312,7 @@ int snapshot_receiver_grants_prevote_after_leader_loss_test() {
 
     // A new log can be committed only with the ack of S3.
     {
-        std::string test_msg = "test" + std::to_string(NUM);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("test" + std::to_string(NUM));
         ptr< cmd_result< ptr<buffer> > > ret =
             s2.raftServer->append_entries( {msg} );
 
@@ -2416,9 +2379,7 @@ int snapshot_request_rearms_prevote_denial_test() {
     // Append messages asynchronously.
     std::list< ptr< cmd_result< ptr<buffer> > > > handlers;
     for (size_t ii = 0; ii < NUM; ++ii) {
-        std::string test_msg = "test" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("test" + std::to_string(ii));
         ptr< cmd_result< ptr<buffer> > > ret =
             s1.raftServer->append_entries( {msg} );
 
@@ -2552,9 +2513,7 @@ int out_of_log_range_follower_grants_prevote_after_leader_loss_test(
     const size_t NUM = 10;
     auto append_to_s2_only = [&](size_t from) -> int {
         for (size_t ii = from; ii < from + NUM; ++ii) {
-            std::string test_msg = "test" + std::to_string(ii);
-            ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-            msg->put(test_msg);
+            ptr<buffer> msg = make_test_msg("test" + std::to_string(ii));
             ptr< cmd_result< ptr<buffer> > > ret =
                 s1.raftServer->append_entries( {msg} );
             CHK_TRUE( ret->get_accepted() );
@@ -2742,9 +2701,7 @@ int snapshot_stale_sync_flag_test() {
     // Append messages asynchronously.
     std::list< ptr< cmd_result< ptr<buffer> > > > handlers;
     for (size_t ii = 0; ii < NUM; ++ii) {
-        std::string test_msg = "test" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("test" + std::to_string(ii));
         ptr< cmd_result< ptr<buffer> > > ret =
             s1.raftServer->append_entries( {msg} );
 
@@ -2823,9 +2780,7 @@ int snapshot_stale_sync_flag_test() {
 
     // Append one more log and verify normal replication works.
     for (size_t ii = NUM; ii < NUM + 1; ++ii) {
-        std::string test_msg = "test" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("test" + std::to_string(ii));
         ptr< cmd_result< ptr<buffer> > > ret =
             s1.raftServer->append_entries( {msg} );
 
@@ -2887,9 +2842,7 @@ int snapshot_receiver_drops_transfer_on_new_term_test() {
     // Append messages asynchronously.
     std::list< ptr< cmd_result< ptr<buffer> > > > handlers;
     for (size_t ii = 0; ii < NUM; ++ii) {
-        std::string test_msg = "test" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("test" + std::to_string(ii));
         ptr< cmd_result< ptr<buffer> > > ret =
             s1.raftServer->append_entries( {msg} );
 
@@ -2946,9 +2899,7 @@ int snapshot_receiver_drops_transfer_on_new_term_test() {
     // A new log can be committed only with the ack of S3.
     s1.fNet->goesOffline();
 
-    std::string test_msg = "test" + std::to_string(NUM);
-    ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-    msg->put(test_msg);
+    ptr<buffer> msg = make_test_msg("test" + std::to_string(NUM));
     ptr< cmd_result< ptr<buffer> > > ret =
         s2.raftServer->append_entries( {msg} );
     CHK_TRUE( ret->get_accepted() );
@@ -3033,9 +2984,7 @@ int async_snapshot_does_not_reselect_snapshot_at_offset_zero_test() {
     }
 
     for (size_t ii = 0; ii < 10; ++ii) {
-        std::string test_msg = "test" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("test" + std::to_string(ii));
         ptr< raft_result > ret = s1.raftServer->append_entries( {msg} );
         CHK_TRUE( ret->get_accepted() );
     }
@@ -3105,9 +3054,7 @@ int active_async_snapshot_context_not_cleared_by_caught_up_branch_test() {
     }
 
     for (size_t ii = 0; ii < 10; ++ii) {
-        std::string test_msg = "test" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("test" + std::to_string(ii));
         ptr< raft_result > ret = s1.raftServer->append_entries( {msg} );
         CHK_TRUE( ret->get_accepted() );
     }
@@ -3192,9 +3139,7 @@ int snapshot_null_snapshot_join_test() {
     // Append messages.
     std::list< ptr< cmd_result< ptr<buffer> > > > handlers;
     for (size_t ii = 0; ii < NUM; ++ii) {
-        std::string test_msg = "test" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("test" + std::to_string(ii));
         ptr< cmd_result< ptr<buffer> > > ret =
             s1.raftServer->append_entries( {msg} );
         CHK_TRUE( ret->get_accepted() );
@@ -3240,9 +3185,7 @@ int snapshot_null_snapshot_join_test() {
     // Restore the snapshot by appending more entries to trigger
     // a new snapshot creation cycle.
     for (size_t ii = NUM; ii < NUM + 5; ++ii) {
-        std::string test_msg = "test" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("test" + std::to_string(ii));
         ptr< cmd_result< ptr<buffer> > > ret =
             s1.raftServer->append_entries( {msg} );
         CHK_TRUE( ret->get_accepted() );
@@ -4943,9 +4886,7 @@ int snapshot_rewind_floor_test() {
 
     // Append 5 entries, replicate to S2 only (S3 lags behind).
     for (size_t ii = 0; ii < 5; ++ii) {
-        std::string test_msg = "test" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("test" + std::to_string(ii));
         exec_args.setMsg(msg);
         exec_args.eaExecuter.invoke();
         TestSuite::sleep_ms(EXECUTOR_WAIT_MS);

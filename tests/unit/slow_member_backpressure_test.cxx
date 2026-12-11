@@ -231,9 +231,7 @@ int rpc_error_alone_releases_lagging_member_test() {
 
     // One more entry. Deliver only the request to S2 and keep its response,
     // so that the commit evaluation can be triggered at a chosen moment.
-    std::string test_msg = "probe";
-    ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-    msg->put(test_msg);
+    ptr<buffer> msg = make_test_msg("probe");
     s1.raftServer->append_entries( {msg} );
     s1.fNet->delieverReqTo(s2_addr);
 
