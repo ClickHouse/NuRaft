@@ -35,17 +35,15 @@ using raft_result = cmd_result< ptr<buffer> >;
 namespace leader_election_test {
 
 int leader_election_basic_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -94,29 +92,17 @@ int leader_election_basic_test() {
     CHK_FALSE( s2.raftServer->is_leader() );
     CHK_TRUE( s3.raftServer->is_leader() );
 
-    print_stats(pkgs);
-
-    s3.raftServer->shutdown();
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 int vote_log_freshness_after_compaction_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s2 = c[2];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -148,26 +134,19 @@ int vote_log_freshness_after_compaction_test() {
     // Candidate whose log is as up-to-date as S2's snapshot should be granted.
     CHK_TRUE( vote(last_term, last_idx) );
 
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-    f_base->destroy();
-
     return 0;
 }
 
 int leader_election_priority_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -232,29 +211,19 @@ int leader_election_priority_test() {
     CHK_TRUE( s2.raftServer->is_leader() );
     CHK_FALSE( s3.raftServer->is_leader() );
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 int leader_election_with_aggressive_node_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -316,26 +285,16 @@ int leader_election_with_aggressive_node_test() {
     CHK_FALSE( s2.raftServer->is_leader() );
     CHK_TRUE( s3.raftServer->is_leader() );
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 int leader_election_with_catching_up_server_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(2);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2};
 
     CHK_Z( launch_servers( pkgs ) );
 
@@ -407,28 +366,19 @@ int leader_election_with_catching_up_server_test() {
     // Leader election should succeed.
     CHK_TRUE( s1.raftServer->is_leader() );
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 int leadership_takeover_basic_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -499,29 +449,19 @@ int leadership_takeover_basic_test() {
     CHK_FALSE( s2.raftServer->is_leader() );
     CHK_FALSE( s3.raftServer->is_leader() );
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 int leadership_takeover_designated_successor_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -618,29 +558,19 @@ int leadership_takeover_designated_successor_test() {
     CHK_FALSE( s2.raftServer->is_leader() );
     CHK_FALSE( s3.raftServer->is_leader() );
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 int leadership_takeover_by_request_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -770,15 +700,6 @@ int leadership_takeover_by_request_test() {
     CHK_EQ( 1, s2.raftServer->get_leader() );
     CHK_EQ( 1, s3.raftServer->get_leader() );
 
-    print_stats(pkgs);
-
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
@@ -846,13 +767,9 @@ static int check_s3_takes_over(const std::vector<RaftPkg*>& pkgs) {
 }
 
 int request_leadership_after_stop_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
-
-    RaftPkg s1(f_base, 1, "S1");
-    RaftPkg s2(f_base, 2, "S2");
-    RaftPkg s3(f_base, 3, "S3");
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -864,22 +781,15 @@ int request_leadership_after_stop_test() {
     CHK_EQ( s1.myId, s1.raftServer->get_leader() );
     CHK_FALSE( s1.raftServer->request_leadership(2) );
 
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-    f_base->destroy();
-
     return 0;
 }
 
 int request_leadership_refused_by_callback_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
-
-    RaftPkg s1(f_base, 1, "S1");
-    RaftPkg s2(f_base, 2, "S2");
-    RaftPkg s3(f_base, 3, "S3");
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -933,22 +843,13 @@ int request_leadership_refused_by_callback_test() {
     CHK_EQ( 2, s1.raftServer->get_leader() );
     CHK_EQ( 2, s3.raftServer->get_leader() );
 
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-    f_base->destroy();
-
     return 0;
 }
 
 int learner_not_chosen_as_yield_successor_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
-
-    RaftPkg s1(f_base, 1, "S1");
-    RaftPkg s2(f_base, 2, "S2");
-    RaftPkg s3(f_base, 3, "S3");
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     CHK_Z( launch_with_learner(pkgs, 2) );
 
@@ -963,25 +864,14 @@ int learner_not_chosen_as_yield_successor_test() {
 
     CHK_Z( check_s3_takes_over(pkgs) );
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 int learner_designated_as_yield_successor_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
-
-    RaftPkg s1(f_base, 1, "S1");
-    RaftPkg s2(f_base, 2, "S2");
-    RaftPkg s3(f_base, 3, "S3");
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     CHK_Z( launch_with_learner(pkgs, 2) );
 
@@ -998,14 +888,6 @@ int learner_designated_as_yield_successor_test() {
     s1.fNet->execReqResp();
 
     CHK_Z( check_s3_takes_over(pkgs) );
-
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
 
     return 0;
 }
@@ -1036,13 +918,11 @@ static int send_leadership_takeover(RaftPkg& src, RaftPkg& dst, ulong term) {
 }
 
 int learner_ignores_leadership_takeover_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
-
-    RaftPkg s1(f_base, 1, "S1");
-    RaftPkg s2(f_base, 2, "S2");
-    RaftPkg s3(f_base, 3, "S3");
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     CHK_Z( launch_with_learner(pkgs, 2) );
 
@@ -1063,25 +943,15 @@ int learner_ignores_leadership_takeover_test() {
     CHK_EQ( 1, s2.raftServer->get_leader() );
     CHK_TRUE( s1.raftServer->is_leader() );
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 int learner_not_chosen_by_leadership_transfer_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
-
-    RaftPkg s1(f_base, 1, "S1");
-    RaftPkg s2(f_base, 2, "S2");
-    RaftPkg s3(f_base, 3, "S3");
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     // The learner has the highest priority.
     CHK_Z( launch_with_learner(pkgs, 5) );
@@ -1115,26 +985,16 @@ int learner_not_chosen_by_leadership_transfer_test() {
     CHK_Z( s2.fNet->getNumPendingReqs(s1.myEndpoint) );
     CHK_Z( s2.fNet->getNumPendingReqs(s3.myEndpoint) );
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 int learner_flipped_during_pre_vote_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
-
-    RaftPkg s1(f_base, 1, "S1");
-    RaftPkg s2(f_base, 2, "S2");
-    RaftPkg s3(f_base, 3, "S3");
-    RaftPkg s4(f_base, 4, "S4");
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3, &s4};
+    FakeCluster c(4);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    RaftPkg& s4 = c[4];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -1191,30 +1051,19 @@ int learner_flipped_during_pre_vote_test() {
     CHK_Z( s3.fNet->getNumPendingReqs(s4.myEndpoint) );
     CHK_FALSE( s3.raftServer->is_leader() );
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-    s4.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 int leadership_takeover_offline_candidate_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     raft_params custom_params;
     custom_params.election_timeout_lower_bound_ = 0;
@@ -1301,29 +1150,19 @@ int leadership_takeover_offline_candidate_test() {
     CHK_FALSE( s2.raftServer->is_leader() );
     CHK_FALSE( s3.raftServer->is_leader() );
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 int temporary_leader_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     raft_params custom_params;
     custom_params.election_timeout_lower_bound_ = 0;
@@ -1425,14 +1264,6 @@ int temporary_leader_test() {
     s2.fNet->execReqResp();
     s2.fNet->execReqResp();
     CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
-
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
 
     return 0;
 }
@@ -1600,17 +1431,15 @@ static int warn_out_of_log_range(RaftPkg& s1, RaftPkg& s2, RaftPkg& s3,
 int pending_prevote_grant_after_leader_request_test(bool via_snapshot) {
     // A grant to a pre-vote that ended when the server got a request of the
     // leader must not count in its next pre-vote of the same term.
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -1663,14 +1492,6 @@ int pending_prevote_grant_after_leader_request_test(bool via_snapshot) {
     CHK_TRUE( s1.raftServer->is_leader() );
     s2.fNet->makeReqFailAll(s3_addr);
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
@@ -1678,17 +1499,15 @@ int grace_period_prevote_after_leader_request_test(bool via_snapshot) {
     // A pre-vote that succeeded while the grace period of a lagging state
     // machine held the vote back ends when the server gets a request of the
     // leader: a later election timeout of the same term pre-votes again.
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -1748,14 +1567,6 @@ int grace_period_prevote_after_leader_request_test(bool via_snapshot) {
     CHK_TRUE( s1.raftServer->is_leader() );
     s2.fNet->makeReqFailAll(s3_addr);
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
@@ -1763,21 +1574,19 @@ int late_prevote_grants_after_leader_request_test() {
     // With five voters, the grants to a pre-vote that ended when the server
     // got a request of the leader are a quorum on their own, and must not
     // start a vote.
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(5);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    RaftPkg& s4 = c[4];
+    RaftPkg& s5 = c[5];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
     std::string s4_addr = "S4";
     std::string s5_addr = "S5";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    RaftPkg s4(f_base, 4, s4_addr);
-    RaftPkg s5(f_base, 5, s5_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3, &s4, &s5};
     std::vector<std::string> granting = {s3_addr, s4_addr, s5_addr};
 
     CHK_Z( launch_servers( pkgs ) );
@@ -1812,29 +1621,21 @@ int late_prevote_grants_after_leader_request_test() {
     }
     CHK_TRUE( s1.raftServer->is_leader() );
 
-    print_stats(pkgs);
-
-    for (RaftPkg* pp: pkgs) pp->raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 int prevote_grant_after_out_of_log_range_warning_test() {
     // The out-of-log-range warning of the leader ends a pre-vote of its term,
     // like an append: a grant still in flight must not start a vote.
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -1879,31 +1680,21 @@ int prevote_grant_after_out_of_log_range_warning_test() {
     CHK_Z( deny_fresh_prevote(s2, s3, pkgs) );
     s2.fNet->makeReqFailAll(s3_addr);
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 int prevote_grant_after_config_commit_test(bool out_of_log_range) {
     // A config commit is not a message of the leader: a server that lost its
     // leader still grants pre-votes after it applies one.
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -1964,31 +1755,21 @@ int prevote_grant_after_config_commit_test(bool out_of_log_range) {
     CHK_TRUE( s3.raftServer->is_leader() );
     s3.fNet->makeReqFailAll(s1_addr);
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 int join_request_ends_prevote_test() {
     // A join request of the leader ends the pre-vote of the server it joins,
     // and that server hears the leader alive.
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -2036,35 +1817,25 @@ int join_request_ends_prevote_test() {
     CHK_Z( s2.fNet->getNumPendingReqs(s3_addr) );
     CHK_TRUE( s1.raftServer->is_leader() );
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 int new_leader_ignores_earlier_term_match_test() {
     // A peer's matched index from this server's earlier leadership must not
     // count in a new one: it can cover entries of the new term the peer lacks.
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(5);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    RaftPkg& s4 = c[4];
+    RaftPkg& s5 = c[5];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
     std::string s4_addr = "S4";
     std::string s5_addr = "S5";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    RaftPkg s4(f_base, 4, s4_addr);
-    RaftPkg s5(f_base, 5, s5_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3, &s4, &s5};
 
     raft_params custom_params;
     custom_params.election_timeout_lower_bound_ = 0;
@@ -2246,17 +2017,6 @@ int new_leader_ignores_earlier_term_match_test() {
     CHK_Z( wait_for_sm_exec({&s1}, COMMIT_TIMEOUT_SEC) );
     CHK_GT( s1.getTestSm()->isCommitted("z"), 0 );
 
-    print_stats(pkgs);
-
-    for (RaftPkg* pp: pkgs) {
-        fail_all_from(*pp);
-    }
-    for (RaftPkg* pp: pkgs) {
-        pp->raftServer->shutdown();
-    }
-
-    f_base->destroy();
-
     return 0;
 }
 
@@ -2268,17 +2028,14 @@ int new_leader_ignores_earlier_term_match_test() {
 //   same_term == true:  the server accepted the leader of its OWN term
 //                       while a pre-vote of that term was open.
 int stale_prevote_resp_test(bool same_term) {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -2347,28 +2104,21 @@ int stale_prevote_resp_test(bool same_term) {
     CHK_Z( s2.fNet->getNumPendingReqs(s1_addr) );
     CHK_Z( s2.fNet->getNumPendingReqs(s3_addr) );
     CHK_TRUE( s3.raftServer->is_leader() );
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-    f_base->destroy();
     return 0;
 }
 
 // A forced vote (leadership takeover) started while a pre-vote of the
 // previous term is open ends that pre-vote.
 int prevote_resp_during_forced_vote_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -2412,11 +2162,6 @@ int prevote_resp_during_forced_vote_test() {
     // S1 grants the forced vote.
     s2.fNet->execReqResp(s1_addr);
     CHK_TRUE( s2.raftServer->is_leader() );
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-    f_base->destroy();
     return 0;
 }
 
@@ -2428,21 +2173,19 @@ int committed_voter_changes_before_election_test(size_t mode) {
     // force vote once it applies them; 2: S3 and S4 become learners; 3: S2
     // becomes a learner; 4: S4 is added, then S5 while S2 is offline, so S2
     // knows only the first committed change.
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(5);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    RaftPkg& s4 = c[4];
+    RaftPkg& s5 = c[5];
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3, &s4};
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
     std::string s4_addr = "S4";
     std::string s5_addr = "S5";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    RaftPkg s4(f_base, 4, s4_addr);
-    RaftPkg s5(f_base, 5, s5_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3, &s4};
     if (mode <= 1 || mode == 4) pkgs.push_back(&s5);
     std::vector<std::string> others = {s1_addr, s3_addr, s4_addr, s5_addr};
 
@@ -2592,31 +2335,23 @@ int committed_voter_changes_before_election_test(size_t mode) {
     }
     CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
 
-    print_stats(pkgs);
-
-    for (RaftPkg* pp: pkgs) pp->raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 int uncommitted_voter_change_keeps_election_test() {
     // S2 holds a config entry that makes S3 a learner, but the entry is not
     // committed, so S2 still elects with the voters of its applied config.
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(4);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    RaftPkg& s4 = c[4];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
     std::string s4_addr = "S4";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    RaftPkg s4(f_base, 4, s4_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3, &s4};
     std::vector<std::string> granting = {s3_addr, s4_addr};
 
     CHK_Z( launch_servers( pkgs ) );
@@ -2657,31 +2392,23 @@ int uncommitted_voter_change_keeps_election_test() {
     }
     CHK_TRUE( s2.raftServer->is_leader() );
 
-    print_stats(pkgs);
-
-    for (RaftPkg* pp: pkgs) pp->raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 int config_keeping_voters_keeps_vote_test() {
     // S2 applies a config that changes only a priority while its vote is
     // open: the votes of that round still count.
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(4);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    RaftPkg& s4 = c[4];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
     std::string s4_addr = "S4";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    RaftPkg s4(f_base, 4, s4_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3, &s4};
     std::vector<std::string> granting = {s3_addr, s4_addr};
 
     CHK_Z( launch_servers( pkgs ) );
@@ -2719,12 +2446,6 @@ int config_keeping_voters_keeps_vote_test() {
     }
     CHK_TRUE( s2.raftServer->is_leader() );
     CHK_EQ( term + 1, s2.raftServer->get_term() );
-
-    print_stats(pkgs);
-
-    for (RaftPkg* pp: pkgs) pp->raftServer->shutdown();
-
-    f_base->destroy();
 
     return 0;
 }
