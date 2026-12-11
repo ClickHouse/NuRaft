@@ -30,11 +30,10 @@ limitations under the License.
 namespace nuraft {
 
 // WARNING:
-//   Whenever adding a new field to this class,
-//   below places should manually copy that new field.
-//    - reset peer info
-//    - add new server
-//    - remove server
+//   Whenever adding a new field to this class, `serialize` and
+//   `deserialize` should handle it: a config change copies the latest
+//   config through them (`raft_server::clone_latest_config`).
+//   `raft_server::reset_peer_info` should also copy the new field.
 class cluster_config {
 public:
     cluster_config(ulong log_idx = 0L,

@@ -98,17 +98,8 @@ raft_server::raft_server(context* ctx, const init_options& opt)
     , config_(ctx->state_mgr_->load_config())
     , uncommitted_config_(nullptr)
     , srv_to_join_(nullptr)
-    , srv_to_join_log_idx_(0)
-    , srv_to_join_snp_offset_(0)
-    , srv_to_join_snp_acked_num_(0)
-    , srv_to_join_snp_best_(0)
-    , srv_to_join_snp_past_best_(false)
-    , srv_to_join_snp_attempts_(0)
-    , srv_to_join_snp_retry_required_(false)
-    , srv_to_join_seq_(0)
     , srv_to_leave_(nullptr)
     , srv_to_leave_target_idx_(0)
-    , conf_to_add_(nullptr)
     , resp_handler_( (rpc_handler)std::bind( &raft_server::handle_peer_resp,
                                              this,
                                              std::placeholders::_1,
@@ -238,19 +229,8 @@ raft_server::raft_server(context* ctx, const init_options& opt)
     for (auto it = c_conf->get_servers().begin(); it != srvs_end; ++it) {
         ptr<srv_config> cur_srv = *it;
         if (cur_srv->get_id() != id_) {
-            timer_task<int32>::executor exec =
-                (timer_task<int32>::executor)
-                std::bind( &raft_server::handle_hb_timeout,
-                           this,
-                           std::placeholders::_1 );
-            peers_.insert( std::make_pair
-                           ( cur_srv->get_id(),
-                             cs_new< peer,
-                                     ptr<srv_config>&,
-                                     context&,
-                                     timer_task<int32>::executor&,
-                                     ptr<logger>& >
-                                   ( cur_srv, *ctx_, exec, l_ ) ) );
+            peers_.insert( std::make_pair( cur_srv->get_id(),
+                                           new_member_peer(cur_srv) ) );
         } else {
             // Myself.
             im_learner_ = cur_srv->is_learner();
@@ -359,9 +339,7 @@ raft_server::~raft_server() {
                                 [this](){ return commit_bg_stopped_.load(); } );
     cancel_schedulers();
     // The heartbeat task of a join is bound to this server.
-    if (srv_to_join_) {
-        reset_srv_to_join();
-    }
+    reset_srv_to_join();
     delete bg_append_ea_;
     delete ea_sm_commit_exec_in_progress_;
     delete ea_follower_log_append_;
@@ -564,12 +542,8 @@ void raft_server::shutdown() {
     // `stopping_`.
     {   recur_lock(lock_);
         cancel_schedulers();
-        if (srv_to_join_) {
-            reset_srv_to_join();
-        }
-        if (srv_to_leave_) {
-            reset_srv_to_leave();
-        }
+        reset_srv_to_join();
+        reset_srv_to_leave();
     }
 
     p_in("cancelled all schedulers.");
@@ -1195,7 +1169,7 @@ void raft_server::handle_peer_resp(ptr<resp_msg>& resp, ptr<rpc_exception>& err)
         if (pp && pp->is_leave_flag_set()) {
             // If this is to-be-removed server, proceed it without
             // waiting for the response.
-            handle_join_leave_rpc_err(msg_type::leave_cluster_request, pp);
+            force_remove_leaving_srv(pp);
         }
         return;
     }
@@ -1408,10 +1382,7 @@ void raft_server::become_leader() {
         role_ = srv_role::leader;
         leader_ = id_;
         self_mark_down_ = excluded_from_the_quorum_ = false;
-        if (srv_to_join_)
-        {
-            reset_srv_to_join();
-        }
+        reset_srv_to_join();
         leadership_transfer_timer_.set_duration_ms
             (params->leadership_transfer_min_wait_time_);
         leadership_transfer_timer_.reset();
@@ -1970,15 +1941,11 @@ void raft_server::become_follower() {
                 srv_to_leave_.reset();
                 srv_to_leave_target_idx_ = 0;
             } else {
-                remove_peer_from_peers(srv_to_leave_);
-                reset_srv_to_leave();
+                finish_srv_to_leave();
             }
         }
 
-        if (srv_to_join_)
-        {
-            reset_srv_to_join();
-        }
+        reset_srv_to_join();
         role_ = srv_role::follower;
         index_at_becoming_leader_ = 0;
 
@@ -2146,6 +2113,19 @@ void raft_server::handle_ext_resp(ptr<resp_msg>& resp, ptr<rpc_exception>& err) 
         return;
     }
 
+    // Only the server being added gets join, log sync and its snapshot
+    // requests: a reply of these types from any other peer object is not a
+    // reply of the current join.
+    bool join_reply = resp->get_type() == msg_type::join_cluster_response ||
+                      resp->get_type() == msg_type::sync_log_response ||
+                      resp->get_type() == msg_type::install_snapshot_response;
+    if (join_reply && (!srv_to_join_ || source_peer != srv_to_join_)) {
+        p_wn( "ignore %s from peer %d, it is not a reply of the current join",
+              msg_type_to_string(resp->get_type()).c_str(),
+              resp->get_src() );
+        return;
+    }
+
     // The server being added is not a member yet, but an operator asked
     // for the add, so its newer term counts as a member's would.
     if ( !resp->get_accepted() &&
@@ -2225,7 +2205,7 @@ void raft_server::handle_ext_resp_err(rpc_exception& err) {
                 p_wn("sending snapshot to joining server %d failed, "
                      "retry with the heartbeat task of the join",
                      srv_to_join_->get_id());
-                srv_to_join_snp_retry_required_ = true;
+                join_.snp_retry_required_ = true;
             } else {
                 p_wn("sending snapshot to joining server %d failed after "
                      "its transfer timed out, abandon the join",
@@ -2255,7 +2235,14 @@ void raft_server::handle_ext_resp_err(rpc_exception& err) {
     if (!p) return;
 
     if (p->get_current_hb_interval() >= ctx_->get_params()->max_hb_interval()) {
-        handle_join_leave_rpc_err(t_msg, p);
+        if (t_msg == msg_type::leave_cluster_request) {
+            force_remove_leaving_srv(p);
+        } else {
+            p_in( "rpc failed again for the new coming server (%d), "
+                  "will stop retry for this server",
+                  p->get_id() );
+            end_join();
+        }
 
     } else {
         // reuse the heartbeat interval value to indicate
@@ -2285,9 +2272,7 @@ void raft_server::on_retryable_req_err(ptr<peer>& p, ptr<req_msg>& req) {
         if (stopping_) return;
         // The failed client may not be dropped yet, and nothing else
         // reconnects the server being added.
-        ptr<srv_config> s_config =
-            srv_config::deserialize( *p->get_config().serialize() );
-        if ( !p->recreate_rpc(s_config, *ctx_, true) ||
+        if ( !reconnect_srv_to_join() ||
              p->need_to_reconnect() ) {
             // The heartbeat task of the join ends it when it stalls.
             p_wn("cannot connect to the new coming server (%d)", p->get_id());

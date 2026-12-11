@@ -1050,17 +1050,7 @@ void raft_server::reconfigure(const ptr<cluster_config>& new_config) {
     for ( std::vector<ptr<srv_config>>::const_iterator it = srvs_added.begin();
           it != srvs_added.end(); ++it ) {
         ptr<srv_config> srv_added = *it;
-        timer_task<int32>::executor exec =
-            (timer_task<int32>::executor)
-            std::bind( &raft_server::handle_hb_timeout,
-                       this,
-                       std::placeholders::_1 );
-        ptr<peer> p = cs_new< peer,
-                              ptr<srv_config>&,
-                              context&,
-                              timer_task<int32>::executor&,
-                              ptr<logger>& >
-                            ( srv_added, *ctx_, exec, l_ );
+        ptr<peer> p = new_member_peer(srv_added);
         p->set_next_log_idx(log_store_->next_slot());
 
         str_buf << "add peer " << srv_added->get_id()
@@ -1143,11 +1133,7 @@ void raft_server::reconfigure(const ptr<cluster_config>& new_config) {
                 // The newest membership change before this leadership removed
                 // the server: take it over, so that the server gets this commit.
                 pp->set_leave_flag();
-                pp->reset_hb_cnt_since_leave();
-                pp->reset_hb_cnt_since_removal();
-                pp->reset_resp_timer();
-                srv_to_leave_ = pp;
-                srv_to_leave_target_idx_ = new_config->get_log_idx();
+                set_srv_to_leave(pp, new_config->get_log_idx());
                 p_in("server %d is removed by config %" PRIu64 " of an earlier "
                      "leader, set srv_to_leave_",
                      srv_removed, srv_to_leave_target_idx_);

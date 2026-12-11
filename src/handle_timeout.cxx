@@ -31,14 +31,26 @@ limitations under the License.
 
 namespace nuraft {
 
+timer_task<int32>::executor raft_server::member_hb_exec() {
+    return std::bind( &raft_server::handle_hb_timeout,
+                      this,
+                      std::placeholders::_1 );
+}
+
+ptr<peer> raft_server::new_member_peer(ptr<srv_config>& conf) {
+    timer_task<int32>::executor exec = member_hb_exec();
+    return cs_new< peer,
+                   ptr<srv_config>&,
+                   context&,
+                   timer_task<int32>::executor&,
+                   ptr<logger>& >
+                 ( conf, *ctx_, exec, l_ );
+}
+
 void raft_server::enable_hb_for_peer(peer& p) {
     p.resume_hb_speed();
     if (p.is_abandoned()) {
-        timer_task<int32>::executor exec =
-        (timer_task<int32>::executor)
-        std::bind( &raft_server::handle_hb_timeout,
-                    this,
-                    std::placeholders::_1 );
+        timer_task<int32>::executor exec = member_hb_exec();
         p.reopen(*ctx_, exec);
     }
     p.enable_hb(true);
@@ -57,8 +69,7 @@ void raft_server::check_srv_to_leave_timeout() {
              "force remove now",
              srv_to_leave_->get_id(),
              last_resp_ms);
-        remove_peer_from_peers(srv_to_leave_);
-        reset_srv_to_leave();
+        finish_srv_to_leave();
     }
 }
 
@@ -73,7 +84,7 @@ void raft_server::handle_join_hb_timeout(ulong join_seq, int32 srv_id) {
         return;
     }
 
-    if (!srv_to_join_ || join_seq != srv_to_join_seq_) {
+    if (!srv_to_join_ || join_seq != join_.seq_) {
         p_in("heartbeat task of an ended join of server %d, ignore it", srv_id);
         return;
     }
@@ -84,23 +95,21 @@ void raft_server::handle_join_hb_timeout(ulong join_seq, int32 srv_id) {
     // is not timed then: a new server that stops answering inside an object
     // keeps the join until the next membership change.
     bool object_in_flight = srv_to_join_->get_snapshot_sync_ctx() &&
-                            !srv_to_join_snp_retry_required_;
+                            !join_.snp_retry_required_;
     if (!object_in_flight && is_join_stalled()) {
         end_join();
         return;
     }
 
-    if (srv_to_join_snp_retry_required_) {
+    if (join_.snp_retry_required_) {
         p_in("retrying snapshot sync for server %d", srv_id);
         // A failed send may not have dropped its client yet.
-        ptr<srv_config> s_config =
-            srv_config::deserialize( *srv_to_join_->get_config().serialize() );
-        srv_to_join_->recreate_rpc(s_config, *ctx_, true);
+        reconnect_srv_to_join();
         if (srv_to_join_->need_to_reconnect()) {
             p_in("no rpc client for server %d yet, retry later", srv_id);
         } else {
             sync_log_to_new_srv(0);
-            if ( !srv_to_join_ || join_seq != srv_to_join_seq_ ||
+            if ( !srv_to_join_ || join_seq != join_.seq_ ||
                  !srv_to_join_->is_hb_enabled() ) {
                 return;
             }
@@ -159,7 +168,7 @@ void raft_server::handle_hb_timeout(int32 srv_id) {
             // Force remove the server.
             p_er("force remove peer %d", p->get_id());
             if (removal_config) {
-                handle_join_leave_rpc_err(msg_type::leave_cluster_request, p);
+                force_remove_leaving_srv(p);
                 return;
             }
             // The peer stays, also as the only peer, until it gets the
