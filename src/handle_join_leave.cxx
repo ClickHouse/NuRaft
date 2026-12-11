@@ -341,7 +341,27 @@ ptr<resp_msg> raft_server::handle_join_cluster_req(req_msg& req) {
     // Accepting a join supersedes the pending self-removal. Without this
     // reset, the next election timeout can abandon the new peer epoch again.
     steps_to_down_ = 0;
-    role_ = srv_role::follower;
+    // As in `become_follower`: only a leader that an operator asked keeps
+    // the slow member backpressure on, so every server reports its own copy
+    // truthfully.
+    if (ctx_->get_params()->slow_member_backpressure_enabled_) {
+        p_in("slow member backpressure was on: switching it off, as this "
+             "server is no longer the leader");
+        switch_slow_member_backpressure(false);
+    }
+    {   // As in `become_follower`: a client request must not take a slot
+        // after this server stops being the leader, and the results of the
+        // requests of that leadership are cancelled. A commit answers them
+        // only while this server is the leader, and a log sync of this join
+        // replaces the uncommitted entries they wait for.
+        std::lock_guard<std::recursive_mutex> ll(cli_lock_);
+        role_ = srv_role::follower;
+        drop_all_pending_commit_elems();
+    }
+    // A graceful handover of the ending leadership is over. `handle_hb_timeout`
+    // resigns on `write_paused_` without checking the role.
+    write_paused_ = false;
+    next_leader_candidate_ = -1;
     index_at_becoming_leader_ = 0;
     leader_ = req.get_src();
 

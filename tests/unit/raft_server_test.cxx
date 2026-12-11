@@ -627,6 +627,61 @@ int add_node_race_test() {
     return 0;
 }
 
+// A server that accepts a join stops being the leader, so no commit answers
+// the client requests of its leadership, and the log it syncs replaces their
+// entries. Their results must be cancelled, as when it becomes a follower.
+int join_cancels_pending_client_requests_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    CHK_TRUE( s1.raftServer->is_leader() );
+    CHK_TRUE( s2.raftServer->is_leader() );
+
+    for (RaftPkg* pp: pkgs) {
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        pp->raftServer->update_params(param);
+    }
+
+    // S2 leads itself and appends an entry that its state machine does not
+    // execute yet, so its result is still waiting.
+    CHK_TRUE( s2.raftServer->request_slow_member_backpressure(true) );
+    s2.raftServer->pause_state_machine_execution();
+    ptr<raft_result> pending = append_one(s2, 4);
+    CHK_TRUE( pending->get_accepted() );
+    CHK_EQ( cmd_result_code::RESULT_NOT_EXIST_YET, pending->get_result_code() );
+
+    // S1 adds S2. S2 adds nobody, so it takes the join.
+    CHK_TRUE( s1.raftServer->add_srv(*s2.getTestMgr()->get_srv_config())
+                  ->get_accepted() );
+    CHK_TRUE( s1.fNet->delieverReqTo(s2.myEndpoint) );
+
+    CHK_FALSE( s2.raftServer->is_leader() );
+    CHK_EQ( cmd_result_code::CANCELLED, pending->get_result_code() );
+    CHK_NULL( pending->get().get() );
+
+    // The join also ends the leadership-only state of S2.
+    CHK_FALSE( s2.raftServer->get_current_params()
+                   .slow_member_backpressure_enabled_ );
+
+    s2.raftServer->resume_state_machine_execution();
+
+    print_stats(pkgs);
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
 int remove_node_test() {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -8087,6 +8142,9 @@ int main(int argc, char** argv) {
 
     ts.doTest( "add node race test",
                add_node_race_test );
+
+    ts.doTest( "join cancels pending client requests test",
+               join_cancels_pending_client_requests_test );
 
     ts.doTest( "remove node test",
                remove_node_test );
