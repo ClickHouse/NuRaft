@@ -1427,6 +1427,11 @@ protected:
     // `fail_auto_fwd_reqs` with `CANCELLED`. Hold no lock.
     size_t cancel_auto_fwd_reqs(const std::list<auto_fwd_req_resp>& reqs);
 
+    // The queue is shared by all packages, and a client in use pops it when
+    // it is released. Fails the queued requests with `NOT_LEADER` only if no
+    // client is in use, and returns their number. Hold no lock.
+    size_t fail_auto_fwd_reqs_without_client();
+
     void set_config(const ptr<cluster_config>& new_config);
     ptr<snapshot> get_last_snapshot() const;
     void set_last_snapshot(const ptr<snapshot>& new_snapshot);
