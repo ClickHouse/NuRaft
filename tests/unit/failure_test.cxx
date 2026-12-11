@@ -618,67 +618,20 @@ int corrupted_config_entry_rollback_test() {
 // one byte short. S2 must still reject the leader for its term.
 int corrupted_config_entry_committed_rollback_test() {
     FakeCluster c(3);
-    RaftPkg& s1 = c[1];
     RaftPkg& s2 = c[2];
     RaftPkg& s3 = c[3];
-    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
 
     size_t num_rejections = 0;
-    auto callback = [&](cb_func::Type type, cb_func::Param* param) {
-        if ( type == cb_func::Type::RejectedCommittedLogRollback &&
-             param->myId == 2 ) {
-            num_rejections++;
-        }
-        return cb_default(type, param);
-    };
-
-    raft_params custom_params;
-    custom_params.election_timeout_lower_bound_ = 0;
-    custom_params.election_timeout_upper_bound_ = 1000;
-    custom_params.heart_beat_interval_ = 500;
-    CHK_Z( launch_servers( pkgs, &custom_params, false, callback ) );
-    CHK_Z( make_group( pkgs ) );
-
-    for (RaftPkg* pp: pkgs) {
-        raft_params param = pp->raftServer->get_current_params();
-        param.return_method_ = raft_params::async_handler;
-        pp->raftServer->update_params(param);
-    }
-
-    // S1 commits logs with S2 only.
-    uint64_t s3_last_idx = s3.raftServer->get_last_log_idx();
-    for (size_t ii = 0; ii < 3; ++ii) {
-        std::string test_msg = "test" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
-        CHK_TRUE( s1.raftServer->append_entries( {msg} )->get_accepted() );
-    }
-    uint64_t s1_last_idx = s1.raftServer->get_last_log_idx();
-    for (size_t ii = 0;
-         ii < 10 && s2.raftServer->get_committed_log_idx() < s1_last_idx;
-         ++ii) {
-        s1.fNet->execReqResp( s2_addr );
-        CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
-    }
-    s1.fNet->makeReqFailAll( s3_addr );
+    invalid_leader_state ils;
+    CHK_Z( start_invalid_leader_s3(c, 3, num_rejections, ils) );
+    uint64_t s3_last_idx = ils.s3_last_idx;
+    uint64_t s2_commit_idx = ils.s2_commit_idx;
     uint64_t s2_last_idx = s2.raftServer->get_last_log_idx();
-    uint64_t s2_commit_idx = s2.raftServer->get_committed_log_idx();
-    CHK_EQ( s3_last_idx + 3, s2_commit_idx );
 
-    // S1 goes away, and S3 wins a new term alone, as in a force recovery.
-    s1.fNet->goesOffline();
-    {
-        raft_params param = s3.raftServer->get_current_params();
-        param.custom_commit_quorum_size_ = 1;
-        param.custom_election_quorum_size_ = 1;
-        s3.raftServer->update_params(param);
-    }
-    s3.fTimer->invoke( timer_task_type::election_timer );
-    CHK_TRUE( s3.raftServer->is_leader() );
 
     // S3's first append to S2 would roll back committed logs, and its config
     // entry is one byte short.
@@ -2432,67 +2385,18 @@ static int wait_for_join(RaftPkg& s1,
 
 int deny_leave_from_invalid_leader_test(bool leave_first) {
     FakeCluster c(3);
-    RaftPkg& s1 = c[1];
     RaftPkg& s2 = c[2];
     RaftPkg& s3 = c[3];
-    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
 
     size_t num_rejections = 0;
-    auto callback = [&](cb_func::Type type, cb_func::Param* param) {
-        if ( type == cb_func::Type::RejectedCommittedLogRollback &&
-             param->myId == 2 ) {
-            num_rejections++;
-        }
-        return cb_default(type, param);
-    };
+    invalid_leader_state ils;
+    CHK_Z( start_invalid_leader_s3(c, 5, num_rejections, ils) );
+    uint64_t s2_commit_idx = ils.s2_commit_idx;
 
-    raft_params custom_params;
-    custom_params.election_timeout_lower_bound_ = 0;
-    custom_params.election_timeout_upper_bound_ = 1000;
-    custom_params.heart_beat_interval_ = 500;
-    CHK_Z( launch_servers( pkgs, &custom_params, false, callback ) );
-    CHK_Z( make_group( pkgs ) );
-
-    for (auto& entry: pkgs) {
-        RaftPkg* pp = entry;
-        raft_params param = pp->raftServer->get_current_params();
-        param.return_method_ = raft_params::async_handler;
-        pp->raftServer->update_params(param);
-    }
-
-    // S1 commits logs with S2 only.
-    uint64_t s3_last_idx = s3.raftServer->get_last_log_idx();
-    for (size_t ii = 0; ii < 5; ++ii) {
-        std::string test_msg = "test" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
-        CHK_TRUE( s1.raftServer->append_entries( {msg} )->get_accepted() );
-    }
-    uint64_t s1_last_idx = s1.raftServer->get_last_log_idx();
-    for (size_t ii = 0;
-         ii < 10 && s2.raftServer->get_committed_log_idx() < s1_last_idx;
-         ++ii) {
-        s1.fNet->execReqResp( s2_addr );
-        CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
-    }
-    s1.fNet->makeReqFailAll( s3_addr );
-    uint64_t s2_commit_idx = s2.raftServer->get_committed_log_idx();
-    CHK_EQ( s3_last_idx + 5, s2_commit_idx );
-
-    // S1 goes away, and S3 wins a new term alone, as in a force recovery.
-    s1.fNet->goesOffline();
-    {
-        raft_params param = s3.raftServer->get_current_params();
-        param.custom_commit_quorum_size_ = 1;
-        param.custom_election_quorum_size_ = 1;
-        s3.raftServer->update_params(param);
-    }
-    s3.fTimer->invoke( timer_task_type::election_timer );
-    CHK_TRUE( s3.raftServer->is_leader() );
 
     // S3's first append would roll back S2's committed logs.
     s3.fTimer->invoke( timer_task_type::heartbeat_timer );
@@ -2588,7 +2492,8 @@ int deny_leave_from_invalid_leader_test(bool leave_first) {
     // Then from its peers, once S2 has not answered for `leave_limit_`
     // heartbeat intervals, and sends nothing more to it.
     TestSuite::sleep_ms( raft_server::get_raft_limits().leave_limit_ *
-                         custom_params.heart_beat_interval_ + 100 );
+                         s3.raftServer->get_current_params()
+                             .heart_beat_interval_ + 100 );
     s3.fTimer->invoke( timer_task_type::heartbeat_timer );
     s3.fNet->makeReqFailAll( s1_addr );
     CHK_EQ( -1, s3.raftServer->get_peer_info(2).id_ );
@@ -2626,65 +2531,18 @@ int deny_warning_from_invalid_leader_test(bool warning_first) {
     // keep the server out of elections, whether it arrives before or after
     // the append that the server refuses.
     FakeCluster c(3);
-    RaftPkg& s1 = c[1];
     RaftPkg& s2 = c[2];
     RaftPkg& s3 = c[3];
-    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
 
     size_t num_rejections = 0;
-    auto callback = [&](cb_func::Type type, cb_func::Param* param) {
-        if ( type == cb_func::Type::RejectedCommittedLogRollback &&
-             param->myId == 2 ) {
-            num_rejections++;
-        }
-        return cb_default(type, param);
-    };
+    invalid_leader_state ils;
+    CHK_Z( start_invalid_leader_s3(c, 5, num_rejections, ils) );
+    uint64_t s1_last_idx = ils.s1_last_idx;
 
-    raft_params custom_params;
-    custom_params.election_timeout_lower_bound_ = 0;
-    custom_params.election_timeout_upper_bound_ = 1000;
-    custom_params.heart_beat_interval_ = 500;
-    CHK_Z( launch_servers( pkgs, &custom_params, false, callback ) );
-    CHK_Z( make_group( pkgs ) );
-
-    for (RaftPkg* pp: pkgs) {
-        raft_params param = pp->raftServer->get_current_params();
-        param.return_method_ = raft_params::async_handler;
-        pp->raftServer->update_params(param);
-    }
-
-    // S1 commits logs with S2 only.
-    uint64_t s3_last_idx = s3.raftServer->get_last_log_idx();
-    for (size_t ii = 0; ii < 5; ++ii) {
-        std::string test_msg = "test" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
-        CHK_TRUE( s1.raftServer->append_entries( {msg} )->get_accepted() );
-    }
-    uint64_t s1_last_idx = s1.raftServer->get_last_log_idx();
-    for (size_t ii = 0;
-         ii < 10 && s2.raftServer->get_committed_log_idx() < s1_last_idx;
-         ++ii) {
-        s1.fNet->execReqResp( s2_addr );
-        CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
-    }
-    s1.fNet->makeReqFailAll( s3_addr );
-    CHK_EQ( s3_last_idx + 5, s2.raftServer->get_committed_log_idx() );
-
-    // S1 goes away, and S3 wins a new term alone, as in a force recovery.
-    s1.fNet->goesOffline();
-    {
-        raft_params param = s3.raftServer->get_current_params();
-        param.custom_commit_quorum_size_ = 1;
-        param.custom_election_quorum_size_ = 1;
-        s3.raftServer->update_params(param);
-    }
-    s3.fTimer->invoke( timer_task_type::election_timer );
-    CHK_TRUE( s3.raftServer->is_leader() );
     const uint64_t rejected_term = s3.raftServer->get_term();
     out_of_log_msg ool_msg;
     ool_msg.start_idx_of_leader_ = s3.raftServer->get_last_log_idx();

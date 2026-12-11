@@ -4198,75 +4198,30 @@ int deny_snapshot_from_invalid_leader_test(bool rejoin) {
     RaftPkg& s1 = c[1];
     RaftPkg& s2 = c[2];
     RaftPkg& s3 = c[3];
-    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
 
     size_t num_rejections = 0;
-    auto callback = [&](cb_func::Type type, cb_func::Param* param) {
-        if ( type == cb_func::Type::RejectedCommittedLogRollback &&
-             param->myId == 2 ) {
-            num_rejections++;
-        }
-        return cb_default(type, param);
-    };
-
-    raft_params custom_params;
-    custom_params.election_timeout_lower_bound_ = 0;
-    custom_params.election_timeout_upper_bound_ = 1000;
-    custom_params.heart_beat_interval_ = 500;
-    custom_params.snapshot_distance_ = 100;
-    CHK_Z( launch_servers( pkgs, &custom_params, false, callback ) );
-    CHK_Z( make_group( pkgs ) );
-
+    invalid_leader_state ils;
     // Only S2's election timeouts are subject to the elapsed time check.
     const int S2_ELECTION_TIMEOUT_LOWER_MS = 200;
     const int SLEEP_PAST_TIMEOUT_MS = 250;
-    for (auto& entry: pkgs) {
-        RaftPkg* pp = entry;
-        raft_params param = pp->raftServer->get_current_params();
-        param.return_method_ = raft_params::async_handler;
-        if (pp->raftServer->get_id() == 2) {
-            param.election_timeout_lower_bound_ = S2_ELECTION_TIMEOUT_LOWER_MS;
-            param.election_timeout_upper_bound_ = S2_ELECTION_TIMEOUT_LOWER_MS * 2;
-        }
-        if (pp->raftServer->get_id() == 3) {
-            param.reserved_log_items_ = 0;
-        }
-        pp->raftServer->update_params(param);
-    }
-
-    // S1 commits logs with S2 only, S3 keeps the group's config logs.
-    uint64_t s3_last_idx = s3.raftServer->get_last_log_idx();
-    for (size_t ii = 0; ii < 5; ++ii) {
-        ptr<raft_result> ret = s1.raftServer->append_entries
-            ( { make_test_msg("test" + std::to_string(ii)) } );
-        CHK_TRUE( ret->get_accepted() );
-    }
-    uint64_t s1_last_idx = s1.raftServer->get_last_log_idx();
-    for (size_t ii = 0;
-         ii < 10 && s2.raftServer->get_committed_log_idx() < s1_last_idx;
-         ++ii) {
-        s1.fNet->execReqResp( s2_addr );
-        CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
-    }
-    s1.fNet->makeReqFailAll( s3_addr );
-    uint64_t s2_commit_idx = s2.raftServer->get_committed_log_idx();
-    CHK_EQ( s3_last_idx + 5, s2_commit_idx );
-    CHK_EQ( s3_last_idx, s3.raftServer->get_last_log_idx() );
-
-    // S1 goes away, and S3 wins a new term alone, as in a force recovery.
-    s1.fNet->goesOffline();
-    {
-        raft_params param = s3.raftServer->get_current_params();
-        param.custom_commit_quorum_size_ = 1;
-        param.custom_election_quorum_size_ = 1;
-        s3.raftServer->update_params(param);
-    }
-    s3.fTimer->invoke( timer_task_type::election_timer );
-    CHK_TRUE( s3.raftServer->is_leader() );
+    CHK_Z( start_invalid_leader_s3(
+        c, 5, num_rejections, ils,
+        [](raft_params& p) { p.snapshot_distance_ = 100; },
+        [&](RaftPkg* pp, raft_params& p) {
+            if (pp->raftServer->get_id() == 2) {
+                p.election_timeout_lower_bound_ = S2_ELECTION_TIMEOUT_LOWER_MS;
+                p.election_timeout_upper_bound_ = S2_ELECTION_TIMEOUT_LOWER_MS * 2;
+            }
+            if (pp->raftServer->get_id() == 3) {
+                p.reserved_log_items_ = 0;
+            }
+        }) );
+    uint64_t s1_last_idx = ils.s1_last_idx;
+    uint64_t s2_commit_idx = ils.s2_commit_idx;
 
     // S3's first append would roll back S2's committed logs: S2 refuses it.
     s3.fTimer->invoke( timer_task_type::heartbeat_timer );
@@ -4318,7 +4273,8 @@ int deny_snapshot_from_invalid_leader_test(bool rejoin) {
         }
         CHK_NULL( s3.raftServer->get_srv_config(2).get() );
         TestSuite::sleep_ms( raft_server::get_raft_limits().leave_limit_ *
-                             custom_params.heart_beat_interval_ + 100 );
+                             s3.raftServer->get_current_params()
+                                 .heart_beat_interval_ + 100 );
         for (size_t ii = 0; ii < 10 && s3.raftServer->get_peer_info(2).id_ == 2; ++ii) {
             s3.fTimer->invoke( timer_task_type::heartbeat_timer );
             s3.fNet->makeReqFailAll( s1_addr );

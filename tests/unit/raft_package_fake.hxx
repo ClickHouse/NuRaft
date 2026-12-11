@@ -444,3 +444,91 @@ private:
     bool done_ = false;
 };
 
+// What `start_invalid_leader_s3` left behind.
+struct invalid_leader_state {
+    // The last log index of S3, which has none of the committed entries.
+    uint64_t s3_last_idx = 0;
+    // The last log index of S1, the deposed leader.
+    uint64_t s1_last_idx = 0;
+    // The commit index of S2, which S3 would roll back.
+    uint64_t s2_commit_idx = 0;
+};
+
+// Brings a three-server group into the state that the tests of an invalid
+// leader need: S1 commits `num_entries` entries with S2 only, S1 goes
+// offline, and S3 wins a new term alone with a quorum of one, as in a force
+// recovery. S3's first append to S2 would then roll back committed logs.
+//
+// `num_rejections` counts S2's `RejectedCommittedLogRollback` callbacks.
+// `tune_launch` can change the parameters the servers launch with, and
+// `tune_each` the parameters of each server after the group is made.
+static int ATTR_UNUSED start_invalid_leader_s3(
+        FakeCluster& c,
+        size_t num_entries,
+        size_t& num_rejections,
+        invalid_leader_state& state,
+        std::function<void(raft_params&)> tune_launch = nullptr,
+        std::function<void(RaftPkg*, raft_params&)> tune_each = nullptr)
+{
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    const std::vector<RaftPkg*>& pkgs = c.pkgs;
+
+    auto callback = [&num_rejections](cb_func::Type type, cb_func::Param* param) {
+        if ( type == cb_func::Type::RejectedCommittedLogRollback &&
+             param->myId == 2 ) {
+            num_rejections++;
+        }
+        return cb_default(type, param);
+    };
+
+    raft_params custom_params;
+    custom_params.election_timeout_lower_bound_ = 0;
+    custom_params.election_timeout_upper_bound_ = 1000;
+    custom_params.heart_beat_interval_ = 500;
+    if (tune_launch) tune_launch(custom_params);
+    CHK_Z( launch_servers( pkgs, &custom_params, false, callback ) );
+    CHK_Z( make_group( pkgs ) );
+
+    for (RaftPkg* pp: pkgs) {
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        if (tune_each) tune_each(pp, param);
+        pp->raftServer->update_params(param);
+    }
+
+    // S1 commits logs with S2 only.
+    state.s3_last_idx = s3.raftServer->get_last_log_idx();
+    for (size_t ii = 0; ii < num_entries; ++ii) {
+        std::string test_msg = "test" + std::to_string(ii);
+        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
+        msg->put(test_msg);
+        CHK_TRUE( s1.raftServer->append_entries( {msg} )->get_accepted() );
+    }
+    state.s1_last_idx = s1.raftServer->get_last_log_idx();
+    for ( size_t ii = 0;
+          ii < 10 && s2.raftServer->get_committed_log_idx() < state.s1_last_idx;
+          ++ii ) {
+        s1.fNet->execReqResp( s2.myEndpoint );
+        CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    }
+    s1.fNet->makeReqFailAll( s3.myEndpoint );
+    state.s2_commit_idx = s2.raftServer->get_committed_log_idx();
+    CHK_EQ( state.s3_last_idx + num_entries, state.s2_commit_idx );
+    CHK_EQ( state.s3_last_idx, s3.raftServer->get_last_log_idx() );
+
+    // S1 goes away, and S3 wins a new term alone, as in a force recovery.
+    s1.fNet->goesOffline();
+    {
+        raft_params param = s3.raftServer->get_current_params();
+        param.custom_commit_quorum_size_ = 1;
+        param.custom_election_quorum_size_ = 1;
+        s3.raftServer->update_params(param);
+    }
+    s3.fTimer->invoke( timer_task_type::election_timer );
+    CHK_TRUE( s3.raftServer->is_leader() );
+    return 0;
+}
+
+
