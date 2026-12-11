@@ -6573,9 +6573,7 @@ int global_commit_worker_drops_stopped_server_test() {
 
     // The worker must have dropped its reference. With the server queued
     // again and again, it never does.
-    for (size_t ii = 0; ii < 200 && !weak_server.expired(); ++ii) {
-        TestSuite::sleep_ms(10);
-    }
+    wait_until( [&]() -> bool { return weak_server.expired(); }, 2000 );
     CHK_TRUE( weak_server.expired() );
     return 0;
 }
