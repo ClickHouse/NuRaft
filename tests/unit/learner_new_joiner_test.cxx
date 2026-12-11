@@ -865,9 +865,7 @@ int non_voter_snapshot_keeps_commit_quorum_test(size_t kind) {
         if (kind == NEW_JOINER) {
             param.use_new_joiner_type_ = true;
         }
-        if (pp == &s1) {
-            param.exclude_snp_receiver_from_quorum_ = true;
-        }
+        param.exclude_snp_receiver_from_quorum_ = true;
         pp->raftServer->update_params(param);
     }
 
@@ -984,9 +982,7 @@ int non_voter_removal_keeps_snapshot_exclusion_test(size_t kind) {
         if (kind == NEW_JOINER) {
             param.use_new_joiner_type_ = true;
         }
-        if (pp == &s1) {
-            param.exclude_snp_receiver_from_quorum_ = true;
-        }
+        param.exclude_snp_receiver_from_quorum_ = true;
         pp->raftServer->update_params(param);
     }
 
@@ -1020,6 +1016,11 @@ int non_voter_removal_keeps_snapshot_exclusion_test(size_t kind) {
     CHK_GTEQ( s1.raftServer->get_target_committed_log_idx(),
               removal->get_log_idx() );
     CHK_Z( wait_for_sm_exec({&s1, &s2}, COMMIT_TIMEOUT_SEC) );
+    // S2 reports that it applied the removal.
+    if (!s1.fNet->getNumPendingReqs(s2.myEndpoint)) {
+        s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    }
+    CHK_TRUE( s1.fNet->execReqResp(s2.myEndpoint) );
     CHK_NONNULL( s1.fNet->getLastSnapshot(s1.raftServer.get()).get() );
     CHK_EQ( 2, s1.fNet->getNumVotingMembers(s1.raftServer.get()) );
 
