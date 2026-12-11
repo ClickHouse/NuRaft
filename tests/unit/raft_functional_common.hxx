@@ -24,6 +24,7 @@ limitations under the License.
 #include "test_common.h"
 
 #include <cassert>
+#include <functional>
 #include <limits>
 #include <list>
 #include <map>
@@ -604,6 +605,21 @@ private:
     ptr<cluster_config> savedConfig;
     ptr<srv_state> savedState;
 };
+
+// Waits until `cond` holds, for at most `timeout_ms` of wall-clock time. It
+// polls, so the test waits no longer than it must, and a slow machine waits
+// longer, up to that limit.
+// Returns `cond()`, so a caller can check it: `CHK_TRUE( wait_until(...) )`.
+static bool ATTR_UNUSED wait_until(std::function<bool()> cond,
+                                   size_t timeout_ms,
+                                   size_t poll_ms = 10) {
+    TestSuite::Timer timer(timeout_ms);
+    while (!timer.timeout()) {
+        if (cond()) return true;
+        TestSuite::sleep_ms(poll_ms);
+    }
+    return cond();
+}
 
 static VOID_UNUSED reset_log_files() {
     // `srv*.log*`: a stale rotated `srv<N>.log.1` makes SimpleLogger log into it

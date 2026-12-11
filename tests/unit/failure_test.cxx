@@ -330,52 +330,11 @@ static int send_custom_notification(RaftPkg& from,
                                     ptr<buffer> ctx,
                                     bool parse_fails = false)
 {
-    custom_notification_msg msg(type);
-    msg.ctx_ = ctx;
-
-    ptr<req_msg> req = cs_new<req_msg>(term,
-                                       msg_type::custom_notification_request,
-                                       from.myId,
-                                       to.myId,
-                                       0,
-                                       from.raftServer->get_last_log_idx(),
-                                       from.raftServer->get_committed_log_idx());
-    req->log_entries().push_back(
-        cs_new<log_entry>(0, msg.serialize(), log_val_type::custom));
-
-    bool responded = false;
-    rpc_handler handler = [&](ptr<resp_msg>& resp, ptr<rpc_exception>&) {
-        responded = resp != nullptr;
-    };
-    ptr<FakeClient> client = from.fNet->findClient(to.myEndpoint);
-    CHK_NONNULL( client.get() );
-    CHK_EQ( 0, from.fNet->getNumPendingReqs(to.myEndpoint) );
-    client->send(req, handler);
+    ptr<req_msg> req = make_notification_req(from, to, term, type, ctx);
     if (parse_fails) {
-        bool thrown = false;
-        try {
-            from.fNet->delieverReqTo(to.myEndpoint);
-        } catch (const std::overflow_error&) {
-            thrown = true;
-        }
-        CHK_TRUE( thrown );
-        // A request whose processing threw stays queued.
-        CHK_TRUE( from.fNet->makeReqFail(to.myEndpoint) );
-        CHK_FALSE( responded );
-        return 0;
+        return deliver_by_hand_parse_fails(from, to, req);
     }
-    CHK_TRUE( from.fNet->delieverReqTo(to.myEndpoint) );
-    CHK_TRUE( from.fNet->handleRespFrom(to.myEndpoint) );
-    CHK_TRUE( responded );
-
-    return 0;
-}
-
-// Returns a copy of `buf` without its last byte.
-static ptr<buffer> drop_last_byte(ptr<buffer> buf) {
-    ptr<buffer> ret = buffer::alloc(buf->size() - 1);
-    memcpy(ret->data_begin(), buf->data_begin(), ret->size());
-    return ret;
+    return deliver_by_hand(from, to, req);
 }
 
 int custom_notification_context_test() {
@@ -1442,8 +1401,9 @@ int leaving_server_rejects_after_resp_timeout_test() {
     // after the response timeout of S3.
     CHK_TRUE( s1.fNet->delieverReqTo(s3_addr) );
     CHK_TRUE( rejected );
-    TestSuite::sleep_ms( raft_server::get_raft_limits().leave_limit_ *
-                         param.heart_beat_interval_ + 100 );
+    s1.fNet->agePeerResponse( s1.raftServer.get(), 3,
+                              raft_server::get_raft_limits().leave_limit_ *
+                              param.heart_beat_interval_ + 100 );
     CHK_TRUE( s1.fNet->handleRespFrom(s3_addr) );
 
     // The timeout removes S3, then the rejection is from an unknown peer.
@@ -2467,9 +2427,10 @@ int deny_leave_from_invalid_leader_test(bool leave_first) {
 
     // Then from its peers, once S2 has not answered for `leave_limit_`
     // heartbeat intervals, and sends nothing more to it.
-    TestSuite::sleep_ms( raft_server::get_raft_limits().leave_limit_ *
-                         s3.raftServer->get_current_params()
-                             .heart_beat_interval_ + 100 );
+    s3.fNet->agePeerResponse( s3.raftServer.get(), 2,
+                              raft_server::get_raft_limits().leave_limit_ *
+                              s3.raftServer->get_current_params()
+                                  .heart_beat_interval_ + 100 );
     s3.fTimer->invoke( timer_task_type::heartbeat_timer );
     s3.fNet->makeReqFailAll( s1_addr );
     CHK_EQ( -1, s3.raftServer->get_peer_info(2).id_ );
@@ -3270,11 +3231,7 @@ int leader_ignores_append_entries_response_of_earlier_term_test() {
 
     // `yield_leadership` reads the config without `lock_`, so let S3's commit
     // thread apply its config first.
-    for ( size_t ii = 0;
-          ii < 300 && s3.raftServer->get_committed_log_idx() < b + 2;
-          ++ii ) {
-        TestSuite::sleep_ms(10);
-    }
+    wait_until( [&]() -> bool { return !( s3.raftServer->get_committed_log_idx() < b + 2 ); }, 3000 );
     CHK_EQ( b + 2, s3.raftServer->get_committed_log_idx() );
 
     // S1's takeover vote must reach S3 on a free, live client.
@@ -3373,11 +3330,7 @@ int log_append_completion_after_step_down_test() {
             hb_saw_leader = s1.raftServer->is_leader();
             hb_durable_before = ls->last_durable_index();
             uint64_t target = s1.raftServer->get_last_log_idx();
-            for ( size_t ii = 0;
-                  ii < 500 && ls->last_durable_index() < target;
-                  ++ii ) {
-                TestSuite::sleep_ms(10);
-            }
+            wait_until( [&]() -> bool { return !( ls->last_durable_index() < target ); }, 5000 );
             hb_durable_after = ls->last_durable_index();
             TestSuite::sleep_ms(300);
         }
