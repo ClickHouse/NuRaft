@@ -213,17 +213,15 @@ static int append_and_replicate(RaftPkg& leader,
 }
 
 int snapshot_basic_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -271,17 +269,9 @@ int snapshot_basic_test() {
     // There shouldn't be any open snapshot ctx.
     CHK_Z( s1.getTestSm()->getNumOpenedUserCtxs() );
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
     fake_executer_killer(&exec_args);
     hh.join();
     CHK_Z( hh.getResult() );
-
-    f_base->destroy();
 
     return 0;
 }
@@ -509,13 +499,11 @@ int snapshot_receivers_keep_commit_quorum_on_removal_test(size_t variant) {
 // S2 receives a snapshot after S1 commits the removal of S3: S1 commits
 // alone only once S3 has left, also an entry it held back.
 int snapshot_receiver_waits_for_removed_server_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
-
-    RaftPkg s1(f_base, 1, "S1");
-    RaftPkg s2(f_base, 2, "S2");
-    RaftPkg s3(f_base, 3, "S3");
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -584,10 +572,6 @@ int snapshot_receiver_waits_for_removed_server_test() {
 
     s1.fNet->makeReqFailAll(s2.myEndpoint);
     s1.fNet->makeReqFailAll(s3.myEndpoint);
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-    f_base->destroy();
 
     return 0;
 }
@@ -611,18 +595,16 @@ static cb_func::ReturnCode s1_join_failed_cb(cb_func::Type type,
 }
 
 int stalled_join_ends_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(5);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    RaftPkg& s4 = c[4];
+    RaftPkg& s5 = c[5];
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     std::string s4_addr = "S4";
     std::string s5_addr = "S5";
-
-    RaftPkg s1(f_base, 1, "S1");
-    RaftPkg s2(f_base, 2, "S2");
-    RaftPkg s3(f_base, 3, "S3");
-    RaftPkg s4(f_base, 4, s4_addr);
-    RaftPkg s5(f_base, 5, s5_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     s1_join_failed_count = 0;
     CHK_Z( launch_servers( {&s1, &s2, &s3, &s4, &s5},
@@ -780,7 +762,7 @@ int stalled_join_ends_test() {
     }
     CHK_TRUE( s1.fNet->makeReqFail(s5_addr) );
     s1.fNet->ageServerToJoinResponse(s1.raftServer.get(), 2 * response_ms);
-    f_base->removeNetwork(s5_addr);
+    c.f_base->removeNetwork(s5_addr);
     s1.fTimer->invoke( timer_task_type::heartbeat_timer );
     s1.fNet->ageServerToJoinProgress(s1.raftServer.get(), 2 * response_ms);
     s1.fTimer->invoke( timer_task_type::heartbeat_timer );
@@ -790,7 +772,7 @@ int stalled_join_ends_test() {
     s1.fTimer->invoke( timer_task_type::heartbeat_timer );
     CHK_EQ( 6, s1_join_failed_count.load() );
     CHK_NULL( s1.fNet->getServerToJoin(s1.raftServer.get()).get() );
-    f_base->addNetwork(s5.fNet);
+    c.f_base->addNetwork(s5.fNet);
     CHK_EQ( cmd_result_code::OK,
             s1.raftServer->flip_learner_flag(2, false)->get_result_code() );
     for (size_t ii = 0; ii < 5; ++ii) {
@@ -870,36 +852,24 @@ int stalled_join_ends_test() {
     CHK_Z( run_until_in_config(s1, 5) );
     CHK_EQ( 9, s1_join_failed_count.load() );
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-    s4.raftServer->shutdown();
-    s5.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 int join_snapshot_restart_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(7);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    RaftPkg& s4 = c[4];
+    RaftPkg& s5 = c[5];
+    RaftPkg& s6 = c[6];
+    RaftPkg& s7 = c[7];
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     std::string s4_addr = "S4";
     std::string s5_addr = "S5";
     std::string s6_addr = "S6";
     std::string s7_addr = "S7";
-
-    RaftPkg s1(f_base, 1, "S1");
-    RaftPkg s2(f_base, 2, "S2");
-    RaftPkg s3(f_base, 3, "S3");
-    RaftPkg s4(f_base, 4, s4_addr);
-    RaftPkg s5(f_base, 5, s5_addr);
-    RaftPkg s6(f_base, 6, s6_addr);
-    RaftPkg s7(f_base, 7, s7_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     s1_join_failed_count = 0;
     s5_snp_declines = 0;
@@ -1032,32 +1002,18 @@ int join_snapshot_restart_test() {
     }
     CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-    s4.raftServer->shutdown();
-    s5.raftServer->shutdown();
-    s6.raftServer->shutdown();
-    s7.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 int stale_join_heartbeat_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c({1, 2, 3, 5});
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    RaftPkg& s5 = c[5];
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     std::string s5_addr = "S5";
-
-    RaftPkg s1(f_base, 1, "S1");
-    RaftPkg s2(f_base, 2, "S2");
-    RaftPkg s3(f_base, 3, "S3");
-    RaftPkg s5(f_base, 5, s5_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     s1_join_failed_count = 0;
     s5_snp_declines = 0;
@@ -1151,10 +1107,10 @@ int stale_join_heartbeat_test() {
     // timer, sends the snapshot again and completes.
     CHK_TRUE( s1.fNet->makeReqFail(s5_addr) );
     s1.fNet->ageServerToJoinResponse(s1.raftServer.get(), long_ago_ms);
-    f_base->removeNetwork(s5_addr);
+    c.f_base->removeNetwork(s5_addr);
     s1.fTimer->invoke( timer_task_type::heartbeat_timer );
     CHK_EQ( 0, s1.fNet->getNumPendingReqs(s5_addr) );
-    f_base->addNetwork(s5.fNet);
+    c.f_base->addNetwork(s5.fNet);
     s1.fTimer->invoke( timer_task_type::heartbeat_timer );
     CHK_EQ( joiner.get(), s1.fNet->getServerToJoin(s1.raftServer.get()).get() );
     CHK_EQ( 1, s1.fNet->getNumPendingReqs(s5_addr) );
@@ -1190,15 +1146,6 @@ int stale_join_heartbeat_test() {
     CHK_Z( run_until_in_config(s1, 5) );
     CHK_EQ( 2, s1_join_failed_count.load() );
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-    s5.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
@@ -1206,16 +1153,14 @@ int stale_join_heartbeat_test() {
 // it ends. A response to a snapshot object of a join that arrives before
 // then is followed by the next object, not by the first one again.
 int join_snapshot_resp_before_io_batch_ends_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c({1, 2, 3, 5});
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    RaftPkg& s5 = c[5];
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     std::string s5_addr = "S5";
-
-    RaftPkg s1(f_base, 1, "S1");
-    RaftPkg s2(f_base, 2, "S2");
-    RaftPkg s3(f_base, 3, "S3");
-    RaftPkg s5(f_base, 5, s5_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     s1_join_failed_count = 0;
     s5_snp_declines = 0;
@@ -1299,30 +1244,19 @@ int join_snapshot_resp_before_io_batch_ends_test() {
     CHK_Z( run_until_in_config(s1, 5, 1000, wait_for_io_thread) );
     CHK_Z( s1_join_failed_count.load() );
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-    s5.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 int snapshot_new_member_restart_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
     std::vector<RaftPkg*> pkgs_orig = {&s1, &s2};
 
     CHK_Z( launch_servers( pkgs ) );
@@ -1404,33 +1338,22 @@ int snapshot_new_member_restart_test() {
     CHK_OK( s2.getTestSm()->isSame( *s1.getTestSm() ) );
     CHK_OK( s3.getTestSm()->isSame( *s1.getTestSm() ) );
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
     fake_executer_killer(&exec_args);
     hh.join();
     CHK_Z( hh.getResult() );
-
-    f_base->destroy();
 
     return 0;
 }
 
 int snapshot_restart_on_last_object_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -1581,27 +1504,19 @@ int snapshot_restart_on_last_object_test() {
     s1.fNet->makeReqFailAll("S2");
     s1.fNet->makeReqFailAll("S3");
 
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 int snapshot_manual_creation_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -1676,33 +1591,21 @@ int snapshot_manual_creation_test() {
     // There shouldn't be any open snapshot ctx.
     CHK_Z( s1.getTestSm()->getNumOpenedUserCtxs() );
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
     fake_executer_killer(&exec_args);
     hh.join();
     CHK_Z( hh.getResult() );
-
-    f_base->destroy();
 
     return 0;
 }
 
 int snapshot_creation_index_inversion_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -1769,33 +1672,21 @@ int snapshot_creation_index_inversion_test() {
     CHK_TRUE(manual_snp_creation_succ);
     CHK_EQ(1, s1.getTestSm()->getNumSnapshotCreations());
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
     fake_executer_killer(&exec_args);
     hh.join();
     CHK_Z( hh.getResult() );
-
-    f_base->destroy();
 
     return 0;
 }
 
 int snapshot_scheduled_creation_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -1873,33 +1764,23 @@ int snapshot_scheduled_creation_test() {
     CHK_TRUE(sched_ret->has_result());
     CHK_EQ(last_idx + 1, sched_ret->get());
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
     fake_executer_killer(&exec_args);
     hh.join();
     CHK_Z( hh.getResult() );
-
-    f_base->destroy();
 
     return 0;
 }
 
 int snapshot_randomized_creation_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     const size_t NUM = 50;
 
@@ -1955,31 +1836,20 @@ int snapshot_randomized_creation_test() {
     CHK_NEQ(NUM, s2.getTestSm()->last_snapshot()->get_last_log_idx())
     CHK_NEQ(NUM, s3.getTestSm()->last_snapshot()->get_last_log_idx())
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
     fake_executer_killer(&exec_args);
     hh.join();
     CHK_Z( hh.getResult() );
-
-    f_base->destroy();
 
     return 0;
 }
 
 int snapshot_close_for_removed_peer_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(2);
+    RaftPkg& s1 = c[1];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -2029,27 +1899,17 @@ int snapshot_close_for_removed_peer_test() {
     // After S2 is removed, the snapshot ctx should be destroyed.
     CHK_Z( s1.getTestSm()->getNumOpenedUserCtxs() );
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 int snapshot_user_ctx_not_created_after_shutdown_test(
         bool use_bg_thread_for_snapshot_io) {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(2);
+    RaftPkg& s1 = c[1];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -2115,12 +1975,6 @@ int snapshot_user_ctx_not_created_after_shutdown_test(
     CHK_FALSE( s1.fNet->hasPeerSnapshotSyncCtx(s1.raftServer.get(), 2) );
     CHK_FALSE( snapshot_io_mgr::instance().has_pending_request(
                    s1.raftServer.get(), 2) );
-
-    print_stats(pkgs);
-
-    s2.raftServer->shutdown();
-
-    f_base->destroy();
 
     return 0;
 }
@@ -2201,29 +2055,19 @@ int snapshot_not_started_by_resp_during_shutdown_test() {
     CHK_Z( s1.getTestSm()->getNumOpenedUserCtxs() );
     CHK_FALSE( s1.fNet->hasPeerSnapshotSyncCtx(s1.raftServer.get(), 2) );
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 int snapshot_leader_switch_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -2356,33 +2200,23 @@ int snapshot_leader_switch_test() {
     CHK_OK( s2.getTestSm()->isSame( *s1.getTestSm() ) );
     CHK_OK( s3.getTestSm()->isSame( *s1.getTestSm() ) );
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
     fake_executer_killer(&exec_args);
     hh.join();
     CHK_Z( hh.getResult() );
-
-    f_base->destroy();
 
     return 0;
 }
 
 int snapshot_receiver_grants_prevote_after_leader_loss_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -2544,33 +2378,23 @@ int snapshot_receiver_grants_prevote_after_leader_loss_test() {
     // State machine should be identical.
     CHK_OK( s3.getTestSm()->isSame( *s2.getTestSm() ) );
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
     fake_executer_killer(&exec_args);
     hh.join();
     CHK_Z( hh.getResult() );
-
-    f_base->destroy();
 
     return 0;
 }
 
 int snapshot_request_rearms_prevote_denial_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -2684,34 +2508,24 @@ int snapshot_request_rearms_prevote_denial_test() {
     CHK_TRUE( s1.raftServer->is_leader() );
     CHK_EQ( s3_term, s3.raftServer->get_term() );
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
     fake_executer_killer(&exec_args);
     hh.join();
     CHK_Z( hh.getResult() );
-
-    f_base->destroy();
 
     return 0;
 }
 
 int out_of_log_range_follower_grants_prevote_after_leader_loss_test(
         bool partial_snapshot) {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -2833,17 +2647,9 @@ int out_of_log_range_follower_grants_prevote_after_leader_loss_test(
     CHK_TRUE( s2.raftServer->is_leader() );
     CHK_FALSE( s3.raftServer->is_leader() );
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
     fake_executer_killer(&exec_args);
     hh.join();
     CHK_Z( hh.getResult() );
-
-    f_base->destroy();
 
     return 0;
 }
@@ -2906,17 +2712,15 @@ int stale_snapshot_finalization_role_change_test() {
 // set the flag, since the TOCTOU race cannot be reproduced
 // deterministically in the fake network framework.
 int snapshot_stale_sync_flag_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -3039,33 +2843,23 @@ int snapshot_stale_sync_flag_test() {
     // There shouldn't be any open snapshot ctx.
     CHK_Z( s1.getTestSm()->getNumOpenedUserCtxs() );
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
     fake_executer_killer(&exec_args);
     hh.join();
     CHK_Z( hh.getResult() );
-
-    f_base->destroy();
 
     return 0;
 }
 
 int snapshot_receiver_drops_transfer_on_new_term_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -3179,17 +2973,9 @@ int snapshot_receiver_drops_transfer_on_new_term_test() {
     CHK_GT( s3.raftServer->get_last_log_idx(), last_log_idx );
     CHK_OK( s3.getTestSm()->isSame( *s2.getTestSm() ) );
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
     fake_executer_killer(&exec_args);
     hh.join();
     CHK_Z( hh.getResult() );
-
-    f_base->destroy();
 
     return 0;
 }
@@ -3224,17 +3010,13 @@ int snapshot_async_request_state_lifecycle_test() {
 }
 
 int async_snapshot_does_not_reselect_snapshot_at_offset_zero_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -3292,30 +3074,21 @@ int async_snapshot_does_not_reselect_snapshot_at_offset_zero_test() {
     CHK_TRUE( s1.fNet->getPeerAsyncSnapshotTransferStarted(
                   s1.raftServer.get(), 3) );
 
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
     fake_executer_killer(&exec_args);
     hh.join();
     CHK_Z( hh.getResult() );
 
-    f_base->destroy();
     return 0;
 }
 
 int active_async_snapshot_context_not_cleared_by_caught_up_branch_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -3375,15 +3148,10 @@ int active_async_snapshot_context_not_cleared_by_caught_up_branch_test() {
     CHK_FALSE( s1.fNet->getPeerSnapshotSyncNeeded(
                    s1.raftServer.get(), 3) );
 
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
     fake_executer_killer(&exec_args);
     hh.join();
     CHK_Z( hh.getResult() );
 
-    f_base->destroy();
     return 0;
 }
 
@@ -3395,15 +3163,13 @@ int active_async_snapshot_context_not_cleared_by_caught_up_branch_test() {
 // nullptr. The fix returns an empty request and sets the retry
 // flag instead of aborting.
 int snapshot_null_snapshot_join_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(2);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -3457,7 +3223,7 @@ int snapshot_null_snapshot_join_test() {
     // Old behavior: system_exit -> abort.
     // New behavior (Fix 1): log warning, set retry flag, return.
     std::string s3_addr = "S3";
-    RaftPkg s3(f_base, 3, s3_addr);
+    RaftPkg& s3 = c.add(3);
     CHK_Z( launch_servers( {&s3} ) );
     pkgs.push_back(&s3);
 
@@ -3516,33 +3282,22 @@ int snapshot_null_snapshot_join_test() {
     // No open snapshot contexts should remain.
     CHK_Z( s1.getTestSm()->getNumOpenedUserCtxs() );
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
     fake_executer_killer(&exec_args);
     hh.join();
     CHK_Z( hh.getResult() );
-
-    f_base->destroy();
 
     return 0;
 }
 
 int snapshot_append_rejection_compacted_boundary_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -3605,29 +3360,18 @@ int snapshot_append_rejection_compacted_boundary_test() {
     s1.fNet->makeReqFailAll("S2");
     s1.fNet->makeReqFailAll("S3");
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 int snapshot_stops_stream_mode_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -3719,29 +3463,19 @@ int snapshot_stops_stream_mode_test() {
     s1.fNet->makeReqFailAll("S2");
     s1.fNet->makeReqFailAll("S3");
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 int snapshot_install_discards_diverged_log_test(bool conf_above_snapshot) {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     raft_params custom_params;
     custom_params.election_timeout_lower_bound_ = 0;
@@ -3889,29 +3623,19 @@ int snapshot_install_discards_diverged_log_test(bool conf_above_snapshot) {
     CHK_OK( s3.getTestSm()->isSame( *s2.getTestSm() ) );
     CHK_EQ( r_idxs.size(), s1.getTestSm()->getRollbackIdxs().size() );
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 int snapshot_install_keeps_log_continuing_snapshot_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -3983,29 +3707,19 @@ int snapshot_install_keeps_log_continuing_snapshot_test() {
     CHK_OK( s3.getTestSm()->isSame( *s1.getTestSm() ) );
     CHK_EQ( num_rollbacks, s2.getTestSm()->getRollbackIdxs().size() );
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 int snapshot_install_past_log_end_clears_config_change_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     raft_params custom_params;
     custom_params.election_timeout_lower_bound_ = 0;
@@ -4109,14 +3823,6 @@ int snapshot_install_past_log_end_clears_config_change_test() {
     CHK_OK( s1.getTestSm()->isSame( *s2.getTestSm() ) );
     CHK_OK( s3.getTestSm()->isSame( *s2.getTestSm() ) );
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
@@ -4155,17 +3861,15 @@ static ptr<req_msg> make_install_snapshot_req(ulong term,
 // above the older one, 3 - a newer leader's heartbeat, which saves nothing,
 // 4 - as 1, applied before the older request takes `lock_` back.
 int snapshot_last_object_saved_during_pause_test(size_t variant) {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     ptr<LastObjectRaceSm> s3_sm = cs_new<LastObjectRaceSm>();
     CHK_Z( launch_servers( pkgs, nullptr, false, cb_default,
@@ -4267,29 +3971,17 @@ int snapshot_last_object_saved_during_pause_test(size_t variant) {
     CHK_EQ( applied_idx, s3.raftServer->get_committed_log_idx() );
     CHK_FALSE( s3.raftServer->is_state_machine_execution_paused() );
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 int snapshot_install_keeps_commit_pause_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -4311,29 +4003,17 @@ int snapshot_install_keeps_commit_pause_test() {
     s3.raftServer->resume_state_machine_execution();
     CHK_FALSE( s3.raftServer->is_state_machine_execution_paused() );
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 int install_snapshot_to_other_server_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -4371,29 +4051,18 @@ int install_snapshot_to_other_server_test() {
     CHK_TRUE( resp->get_accepted() );
     CHK_EQ( snp_idx, s3.raftServer->get_last_snapshot_idx() );
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 int snapshot_response_from_other_server_test(bool after_other_reply) {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -4428,29 +4097,18 @@ int snapshot_response_from_other_server_test(bool after_other_reply) {
     CHK_FALSE( s1.fNet->getPeerAsyncSnapshotRequestInProgress(
                    s1.raftServer.get(), s3.myId) );
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 int queued_snapshot_request_at_other_server_reply_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -4532,29 +4190,19 @@ int queued_snapshot_request_at_other_server_reply_test() {
     CHK_EQ( snp->get_last_log_idx(),
             s3.getTestSm()->last_snapshot()->get_last_log_idx() );
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 int deny_snapshot_from_invalid_leader_test(bool rejoin) {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     size_t num_rejections = 0;
     auto callback = [&](cb_func::Type type, cb_func::Param* param) {
@@ -4728,29 +4376,17 @@ int deny_snapshot_from_invalid_leader_test(bool rejoin) {
                 s2.fNet->getFirstPendingReq(s3_addr)->get_type() );
     }
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 int append_rejection_unmarked_ahead_next_index_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -4790,29 +4426,17 @@ int append_rejection_unmarked_ahead_next_index_test() {
     s1.fNet->makeReqFailAll("S2");
     s1.fNet->makeReqFailAll("S3");
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 int append_rejection_backward_probe_throttle_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -4904,29 +4528,17 @@ int append_rejection_backward_probe_throttle_test() {
     s1.fNet->makeReqFailAll("S2");
     s1.fNet->makeReqFailAll("S3");
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 int append_rejection_backward_probe_throttle_disabled_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -4986,29 +4598,17 @@ int append_rejection_backward_probe_throttle_disabled_test() {
     s1.fNet->makeReqFailAll("S2");
     s1.fNet->makeReqFailAll("S3");
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 int append_rejection_stale_term_probe_reset_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -5055,29 +4655,17 @@ int append_rejection_stale_term_probe_reset_test() {
     s1.fNet->makeReqFailAll("S2");
     s1.fNet->makeReqFailAll("S3");
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 int append_rejection_invalid_compacted_boundary_marker_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -5123,29 +4711,17 @@ int append_rejection_invalid_compacted_boundary_marker_test() {
     s1.fNet->makeReqFailAll("S2");
     s1.fNet->makeReqFailAll("S3");
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 int append_rejection_stale_compacted_boundary_marker_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -5195,29 +4771,17 @@ int append_rejection_stale_compacted_boundary_marker_test() {
     s1.fNet->makeReqFailAll("S2");
     s1.fNet->makeReqFailAll("S3");
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 int append_rejection_do_not_rewind_ahead_next_index_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -5268,29 +4832,17 @@ int append_rejection_do_not_rewind_ahead_next_index_test() {
     s1.fNet->makeReqFailAll("S2");
     s1.fNet->makeReqFailAll("S3");
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 int append_rejection_unknown_extra_order_probe_reset_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -5335,29 +4887,17 @@ int append_rejection_unknown_extra_order_probe_reset_test() {
     s1.fNet->makeReqFailAll("S2");
     s1.fNet->makeReqFailAll("S3");
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 int append_rejection_short_appendix_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -5406,14 +4946,6 @@ int append_rejection_short_appendix_test() {
     s1.fNet->makeReqFailAll("S2");
     s1.fNet->makeReqFailAll("S3");
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
@@ -5429,17 +4961,15 @@ int append_rejection_short_appendix_test() {
 // This test verifies that next_log_idx_floor_, set during snapshot
 // completion, prevents the backward spiral.
 int snapshot_rewind_floor_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -5578,17 +5108,9 @@ int snapshot_rewind_floor_test() {
         s1.fNet->getPeerNextLogIdx(s1.raftServer.get(), 3);
     CHK_GTEQ( final_next_idx, snapshot_floor );
 
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
     fake_executer_killer(&exec_args);
     hh.join();
     CHK_Z( hh.getResult() );
-
-    f_base->destroy();
 
     return 0;
 }
@@ -6214,13 +5736,11 @@ static void fail_all_reqs(const std::vector<RaftPkg*>& pkgs) {
 
 // A follower answers a snapshot its commit index covers without accepting it.
 int declined_snapshot_next_idx_past_leader_log_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
-
-    RaftPkg s1(f_base, 1, "S1");
-    RaftPkg s2(f_base, 2, "S2");
-    RaftPkg s3(f_base, 3, "S3");
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
     const std::string& s1_addr = s1.myEndpoint;
 
     uint64_t b = 0, t2 = 0;
@@ -6245,23 +5765,17 @@ int declined_snapshot_next_idx_past_leader_log_test() {
 
     print_stats(pkgs);
     fail_all_reqs(pkgs);
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-    f_base->destroy();
     return 0;
 }
 
 // A decline of an earlier term's snapshot request arrives after its sender is
 // re-elected on the same connection.
 int stale_declined_snapshot_after_reelection_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
-
-    RaftPkg s1(f_base, 1, "S1");
-    RaftPkg s2(f_base, 2, "S2");
-    RaftPkg s3(f_base, 3, "S3");
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
     const std::string& s1_addr = s1.myEndpoint;
     const std::string& s2_addr = s2.myEndpoint;
     const std::string& s3_addr = s3.myEndpoint;
@@ -6338,10 +5852,6 @@ int stale_declined_snapshot_after_reelection_test() {
 
     print_stats(pkgs);
     fail_all_reqs(pkgs);
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-    f_base->destroy();
     return 0;
 }
 
@@ -6633,19 +6143,17 @@ static ulong newest_conf_at_or_below(ptr<log_store> ls, ulong idx) {
 }
 
 int snapshot_config_ignores_misplaced_config_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(4);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    RaftPkg& s4 = c[4];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
     std::string s4_addr = "S4";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    RaftPkg s4(f_base, 4, s4_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3, &s4};
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( {&s1, &s2} ) );
@@ -6723,15 +6231,6 @@ int snapshot_config_ignores_misplaced_config_test() {
         CHK_EQ( named_idx, snp->get_last_log_idx() );
         CHK_EQ( expected_conf_idx, snp->get_last_config()->get_log_idx() );
     }
-
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-    s4.raftServer->shutdown();
-
-    f_base->destroy();
 
     return 0;
 }

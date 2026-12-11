@@ -370,21 +370,36 @@ static VOID_UNUSED fail_pending_requests(const std::vector<RaftPkg*>& pkgs) {
 // shuts down the current `raftServer` of each package.
 class FakeCluster {
 public:
+    // Servers with the IDs 1 to `num_servers`.
     explicit FakeCluster(size_t num_servers)
         : f_base(make_base())
     {
         for (size_t ii = 1; ii <= num_servers; ++ii) {
-            servers_.push_back( cs_new<RaftPkg>( f_base,
-                                                 static_cast<int>(ii),
-                                                 "S" + std::to_string(ii) ) );
-            pkgs.push_back( servers_.back().get() );
+            add(static_cast<int>(ii));
         }
+    }
+
+    // Servers with the given IDs, in that order.
+    explicit FakeCluster(const std::vector<int>& srv_ids)
+        : f_base(make_base())
+    {
+        for (int srv_id: srv_ids) add(srv_id);
     }
 
     ~FakeCluster() { shutdown(); }
 
     FakeCluster(const FakeCluster&) = delete;
     FakeCluster& operator=(const FakeCluster&) = delete;
+
+    // One more server, for a test that creates it later. The teardown covers
+    // it too.
+    RaftPkg& add(int srv_id) {
+        servers_.push_back( cs_new<RaftPkg>( f_base,
+                                             srv_id,
+                                             "S" + std::to_string(srv_id) ) );
+        pkgs.push_back( servers_.back().get() );
+        return *servers_.back();
+    }
 
     // The teardown, which the destructor runs. A test whose callbacks use its
     // own locals calls it before those locals go out of scope: a failed
@@ -403,13 +418,19 @@ public:
         f_base->destroy();
     }
 
-    // The package of the server `srv_id`, which is 1 for the first one.
-    RaftPkg& operator[](int srv_id) { return *servers_.at(srv_id - 1); }
+    // The package of the server `srv_id`.
+    RaftPkg& operator[](int srv_id) {
+        for (ptr<RaftPkg>& pp: servers_) {
+            if (pp->myId == srv_id) return *pp;
+        }
+        throw std::out_of_range( "no server " + std::to_string(srv_id) +
+                                 " in this cluster" );
+    }
 
     ptr<FakeNetworkBase> f_base;
 
-    // Every server, in the order of their IDs. A test may use a part of it,
-    // but the teardown always covers every server.
+    // Every server, in the order they were created. A test may use a part of
+    // it, but the teardown always covers every server.
     std::vector<RaftPkg*> pkgs;
 
 private:
