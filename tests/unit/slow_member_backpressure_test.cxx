@@ -905,6 +905,52 @@ int switched_off_when_leadership_is_lost_test() {
     return 0;
 }
 
+// A graceful handover arms the resigning leader's election timer with a
+// timeout longer than any follower's, so that it does not win the next
+// election itself. Switching off the slow member backpressure updates the
+// parameters, which re-randomizes that timeout, so the long one must be set
+// after the server became a follower.
+int resign_keeps_long_election_timeout_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    RaftPkg s3(f_base, 3, "S3");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers(pkgs) );
+    CHK_Z( make_group(pkgs) );
+    CHK_TRUE( s1.raftServer->is_leader() );
+
+    const int32 lower = 1000;
+    const int32 upper = 2000;
+    for (RaftPkg* pkg: pkgs) {
+        raft_params params = pkg->raftServer->get_current_params();
+        params.election_timeout_lower_bound_ = lower;
+        params.election_timeout_upper_bound_ = upper;
+        pkg->raftServer->update_params(params);
+    }
+    CHK_TRUE( s1.raftServer->request_slow_member_backpressure(true) );
+
+    // S1 hands the leadership to S2, which is up to date.
+    s1.raftServer->yield_leadership(false, 2);
+    for (size_t ii = 0; ii < 10 && s1.raftServer->is_leader(); ++ii) {
+        s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+        s1.fNet->execReqResp();
+    }
+    CHK_FALSE( s1.raftServer->is_leader() );
+    CHK_FALSE( s1.raftServer->get_current_params()
+                   .slow_member_backpressure_enabled_ );
+
+    // The last timer S1 armed is its election timer, with the long timeout.
+    CHK_EQ( lower + upper, s1.fTimer->getLastScheduleDelay() );
+
+    for (RaftPkg* pkg: pkgs) pkg->raftServer->shutdown();
+    f_base->destroy();
+    return 0;
+}
+
 // The switch itself: off by default, a follower's request reaches the leader,
 // only the leader holds it, and turning it off releases the member. Nothing
 // else in this file covers the switch, so without this test the whole switch
@@ -1039,6 +1085,9 @@ int main(int argc, char** argv) {
 
     ts.doTest( "switched off when leadership is lost test",
                switched_off_when_leadership_is_lost_test );
+
+    ts.doTest( "resign keeps long election timeout test",
+               resign_keeps_long_election_timeout_test );
 
     return 0;
 }

@@ -627,6 +627,61 @@ int add_node_race_test() {
     return 0;
 }
 
+// A server that accepts a join stops being the leader, so no commit answers
+// the client requests of its leadership, and the log it syncs replaces their
+// entries. Their results must be cancelled, as when it becomes a follower.
+int join_cancels_pending_client_requests_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    RaftPkg s1(f_base, 1, "S1");
+    RaftPkg s2(f_base, 2, "S2");
+    std::vector<RaftPkg*> pkgs = {&s1, &s2};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    CHK_TRUE( s1.raftServer->is_leader() );
+    CHK_TRUE( s2.raftServer->is_leader() );
+
+    for (RaftPkg* pp: pkgs) {
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        pp->raftServer->update_params(param);
+    }
+
+    // S2 leads itself and appends an entry that its state machine does not
+    // execute yet, so its result is still waiting.
+    CHK_TRUE( s2.raftServer->request_slow_member_backpressure(true) );
+    s2.raftServer->pause_state_machine_execution();
+    ptr<raft_result> pending = append_one(s2, 4);
+    CHK_TRUE( pending->get_accepted() );
+    CHK_EQ( cmd_result_code::RESULT_NOT_EXIST_YET, pending->get_result_code() );
+
+    // S1 adds S2. S2 adds nobody, so it takes the join.
+    CHK_TRUE( s1.raftServer->add_srv(*s2.getTestMgr()->get_srv_config())
+                  ->get_accepted() );
+    CHK_TRUE( s1.fNet->delieverReqTo(s2.myEndpoint) );
+
+    CHK_FALSE( s2.raftServer->is_leader() );
+    CHK_EQ( cmd_result_code::CANCELLED, pending->get_result_code() );
+    CHK_NULL( pending->get().get() );
+
+    // The join also ends the leadership-only state of S2.
+    CHK_FALSE( s2.raftServer->get_current_params()
+                   .slow_member_backpressure_enabled_ );
+
+    s2.raftServer->resume_state_machine_execution();
+
+    print_stats(pkgs);
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
 int remove_node_test() {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -7177,6 +7232,55 @@ int async_append_handler_cancel_test() {
     return 0;
 }
 
+// A server that is stopping commits nothing, so the global commit worker must
+// not take it again: it would spin, and its queue entry would keep the server
+// alive.
+int global_commit_worker_drops_stopped_server_test() {
+    reset_log_files();
+    nuraft_global_config g_config;
+    g_config.num_commit_threads_ = 1;
+    nuraft_global_mgr::init(g_config);
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    TestSuite::GcFunc teardown([&]() { nuraft_global_mgr::shutdown(); });
+
+    std::weak_ptr<raft_server> weak_server;
+    {
+        RaftPkg s1(f_base, 1, "S1");
+        std::vector<RaftPkg*> pkgs = {&s1};
+
+        CHK_Z( launch_servers( pkgs ) );
+        CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+        CHK_TRUE( s1.raftServer->is_leader() );
+        weak_server = s1.raftServer;
+
+        raft_params param = s1.raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        s1.raftServer->update_params(param);
+
+        // Commit an entry that the paused state machine does not execute, so
+        // the server still has commit work when it stops.
+        s1.raftServer->pause_state_machine_execution();
+        CHK_TRUE( append_one(s1, 4)->get_accepted() );
+        CHK_GT( s1.raftServer->get_target_committed_log_idx(),
+                s1.raftServer->get_committed_log_idx() );
+
+        s1.raftServer->shutdown();
+
+        // Resuming asks the worker for a commit, as any late wake-up does.
+        s1.raftServer->resume_state_machine_execution();
+        s1.raftServer.reset();
+    }
+    f_base->destroy();
+
+    // The worker must have dropped its reference. With the server queued
+    // again and again, it never does.
+    for (size_t ii = 0; ii < 200 && !weak_server.expired(); ++ii) {
+        TestSuite::sleep_ms(10);
+    }
+    CHK_TRUE( weak_server.expired() );
+    return 0;
+}
+
 int global_commit_worker_result_test(bool leader_applies_last) {
     reset_log_files();
     nuraft_global_config g_config;
@@ -8088,6 +8192,9 @@ int main(int argc, char** argv) {
     ts.doTest( "add node race test",
                add_node_race_test );
 
+    ts.doTest( "join cancels pending client requests test",
+               join_cancels_pending_client_requests_test );
+
     ts.doTest( "remove node test",
                remove_node_test );
 
@@ -8296,6 +8403,9 @@ int main(int argc, char** argv) {
     ts.doTest( "global commit worker result test",
                global_commit_worker_result_test,
                TestRange<bool>({false, true}) );
+
+    ts.doTest( "global commit worker drops stopped server test",
+               global_commit_worker_drops_stopped_server_test );
 
     ts.doTest( "apply config log entry test",
                apply_config_test );
