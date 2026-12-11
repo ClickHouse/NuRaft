@@ -404,19 +404,11 @@ bool raft_server::request_append_entries(ptr<peer> p) {
     if ( last_ts_ms > params->heart_beat_interval_ ) {
         // Waiting time becomes longer than HB interval, warning.
         // At most `warning_limit_` lines are logged per window.
-        uint64_t cur_us = timer_helper::get_timeofday_us();
-        uint64_t window_ms =
-            raft_server::raft_limits_.warning_rearm_interval_ms_;
-        if ( window_ms > 0 &&
-             ( cur_us - p->get_long_pause_window_start_us() ) / 1000 >=
-                 window_ms ) {
-            // A new window: a fresh budget, the `suppressed` flag stays.
-            p->reset_long_pause_warnings();
-            p->set_long_pause_window_start_us(cur_us);
-        }
-        int32 warnings = p->get_long_puase_warnings();
-        int32 limit = raft_server::raft_limits_.warning_limit_;
-        if ( warnings < limit ) {
+        long_pause_log::verdict verdict = p->long_pause().on_pause
+            ( timer_helper::get_timeofday_us(),
+              raft_server::raft_limits_.warning_limit_,
+              raft_server::raft_limits_.warning_rearm_interval_ms_ );
+        if (verdict == long_pause_log::verdict::WARN) {
             p_wn("skipped sending msg to %d too long time, "
                  "last streamed idx: %" PRIu64 ", "
                  "next log idx: %" PRIu64 ", "
@@ -424,14 +416,7 @@ bool raft_server::request_append_entries(ptr<peer> p) {
                  "last msg sent %d ms ago",
                  p->get_id(), p->get_last_streamed_log_idx(),
                  p->get_next_log_idx(), p->get_bytes_in_flight(), last_ts_ms);
-            p->inc_long_pause_warnings();
-        } else if ( limit > 0 &&
-                    !p->is_long_pause_suppressed() &&
-                    p->get_long_pause_suppressed_since_us() <=
-                        p->get_long_pause_window_start_us() ) {
-            // Reported once per window: a new episode in the same
-            // window has no budget left and stays silent.
-            p->set_long_pause_suppressed(cur_us);
+        } else if (verdict == long_pause_log::verdict::SUPPRESS) {
             p_wn("long pause warning to %d is too verbose, "
                  "will suppress it from now", p->get_id());
         }
