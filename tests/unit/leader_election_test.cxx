@@ -134,6 +134,9 @@ int vote_log_freshness_after_compaction_test() {
     // Candidate whose log is as up-to-date as S2's snapshot should be granted.
     CHK_TRUE( vote(last_term, last_idx) );
 
+    c.shutdown();
+
+
     return 0;
 }
 
@@ -698,6 +701,9 @@ int leadership_takeover_by_request_test() {
     CHK_EQ( 1, s2.raftServer->get_leader() );
     CHK_EQ( 1, s3.raftServer->get_leader() );
 
+    c.shutdown();
+
+
     return 0;
 }
 
@@ -840,6 +846,9 @@ int request_leadership_refused_by_callback_test() {
     CHK_TRUE( s2.raftServer->is_leader() );
     CHK_EQ( 2, s1.raftServer->get_leader() );
     CHK_EQ( 2, s3.raftServer->get_leader() );
+
+    c.shutdown();
+
 
     return 0;
 }
@@ -2008,6 +2017,9 @@ int new_leader_ignores_earlier_term_match_test() {
     CHK_EQ( b + 3, s1.raftServer->get_target_committed_log_idx() );
     CHK_Z( wait_for_sm_exec({&s1}, COMMIT_TIMEOUT_SEC) );
     CHK_GT( s1.getTestSm()->isCommitted("z"), 0 );
+
+    c.shutdown();
+
 
     return 0;
 }

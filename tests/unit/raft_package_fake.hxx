@@ -360,14 +360,6 @@ static VOID_UNUSED fail_pending_requests(const std::vector<RaftPkg*>& pkgs) {
     }
 }
 
-// The servers of a test, with the setup and the teardown that each test
-// repeated: it removes the old log files and creates the network and
-// `num_servers` packages, with IDs 1 to N and endpoints "S1" to "SN". Its
-// destructor prints the stats of the servers that were launched, fails their
-// pending requests, shuts them down and destroys the network, in that order.
-//
-// A test that restarts a server needs no teardown of its own: the destructor
-// shuts down the current `raftServer` of each package.
 // A buffer that holds `text` and its terminating zero.
 static ptr<buffer> ATTR_UNUSED make_test_msg(const std::string& text) {
     ptr<buffer> msg = buffer::alloc(text.size() + 1);
@@ -382,6 +374,14 @@ static ptr< cmd_result< ptr<buffer> > > ATTR_UNUSED
     return leader.raftServer->append_entries( { make_test_msg(text) } );
 }
 
+// The servers of a test, with the setup and the teardown that each test
+// repeated: it removes the old log files and creates the network and the
+// packages, with the given IDs (1 to N by default) and endpoints "S<id>". Its
+// destructor prints the stats of the servers that were launched, fails their
+// pending requests, shuts them down and destroys the network, in that order.
+//
+// A test that restarts a server needs no teardown of its own: the destructor
+// shuts down the current `raftServer` of each package.
 class FakeCluster {
 public:
     // Servers with the IDs 1 to `num_servers`.
@@ -394,7 +394,7 @@ public:
     }
 
     // Servers with the given IDs, in that order.
-    explicit FakeCluster(const std::vector<int>& srv_ids)
+    explicit FakeCluster(std::initializer_list<int> srv_ids)
         : f_base(make_base())
     {
         for (int srv_id: srv_ids) add(srv_id);
@@ -473,7 +473,8 @@ struct invalid_leader_state {
 // offline, and S3 wins a new term alone with a quorum of one, as in a force
 // recovery. S3's first append to S2 would then roll back committed logs.
 //
-// `num_rejections` counts S2's `RejectedCommittedLogRollback` callbacks.
+// `num_rejections` counts S2's `RejectedCommittedLogRollback` callbacks, so
+// it must outlive the servers: end such a test with `c.shutdown()`.
 // `tune_launch` can change the parameters the servers launch with, and
 // `tune_each` the parameters of each server after the group is made.
 static int ATTR_UNUSED start_invalid_leader_s3(

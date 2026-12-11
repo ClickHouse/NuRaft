@@ -841,6 +841,9 @@ int stalled_join_ends_test() {
     CHK_Z( run_until_in_config(s1, 5) );
     CHK_EQ( 9, s1_join_failed_count.load() );
 
+    c.shutdown();
+
+
     return 0;
 }
 
@@ -991,6 +994,9 @@ int join_snapshot_restart_test() {
     }
     CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
 
+    c.shutdown();
+
+
     return 0;
 }
 
@@ -1135,6 +1141,9 @@ int stale_join_heartbeat_test() {
     CHK_Z( run_until_in_config(s1, 5) );
     CHK_EQ( 2, s1_join_failed_count.load() );
 
+    c.shutdown();
+
+
     return 0;
 }
 
@@ -1232,6 +1241,9 @@ int join_snapshot_resp_before_io_batch_ends_test() {
 
     CHK_Z( run_until_in_config(s1, 5, 1000, wait_for_io_thread) );
     CHK_Z( s1_join_failed_count.load() );
+
+    c.shutdown();
+
 
     return 0;
 }
@@ -1659,6 +1671,9 @@ int snapshot_creation_index_inversion_test() {
     hh.join();
     CHK_Z( hh.getResult() );
 
+    c.shutdown();
+
+
     return 0;
 }
 
@@ -1953,8 +1968,8 @@ int snapshot_user_ctx_not_created_after_shutdown_test(
 }
 
 int snapshot_not_started_by_resp_during_shutdown_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
@@ -1963,10 +1978,7 @@ int snapshot_not_started_by_resp_during_shutdown_test() {
     std::atomic<bool> armed(false);
     std::atomic<bool> stopped(false);
 
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     auto cb = [&](cb_func::Type t, cb_func::Param* p) -> cb_func::ReturnCode {
         if ( t == cb_func::Type::ReceivedAppendEntriesResp &&
@@ -2025,6 +2037,9 @@ int snapshot_not_started_by_resp_during_shutdown_test() {
     CHK_TRUE( stopped );
     CHK_Z( s1.getTestSm()->getNumOpenedUserCtxs() );
     CHK_FALSE( s1.fNet->hasPeerSnapshotSyncCtx(s1.raftServer.get(), 2) );
+
+    c.shutdown();
+
 
     return 0;
 }
@@ -2610,6 +2625,9 @@ int out_of_log_range_follower_grants_prevote_after_leader_loss_test(
     hh.join();
     CHK_Z( hh.getResult() );
 
+    c.shutdown();
+
+
     return 0;
 }
 
@@ -3170,7 +3188,6 @@ int snapshot_null_snapshot_join_test() {
     std::string s3_addr = "S3";
     RaftPkg& s3 = c.add(3);
     CHK_Z( launch_servers( {&s3} ) );
-    pkgs.push_back(&s3);
 
     s1.raftServer->add_srv( *(s3.getTestMgr()->get_srv_config()) );
 
@@ -3405,6 +3422,9 @@ int snapshot_stops_stream_mode_test() {
 
     s1.fNet->makeReqFailAll("S2");
     s1.fNet->makeReqFailAll("S3");
+
+    c.shutdown();
+
 
     return 0;
 }
@@ -3914,6 +3934,9 @@ int snapshot_last_object_saved_during_pause_test(size_t variant) {
     CHK_EQ( applied_idx, s3.raftServer->get_committed_log_idx() );
     CHK_FALSE( s3.raftServer->is_state_machine_execution_paused() );
 
+    c.shutdown();
+
+
     return 0;
 }
 
@@ -4133,6 +4156,9 @@ int queued_snapshot_request_at_other_server_reply_test() {
     CHK_EQ( snp->get_last_log_idx(),
             s3.getTestSm()->last_snapshot()->get_last_log_idx() );
 
+    c.shutdown();
+
+
     return 0;
 }
 
@@ -4274,6 +4300,9 @@ int deny_snapshot_from_invalid_leader_test(bool rejoin) {
         CHK_EQ( msg_type::pre_vote_request,
                 s2.fNet->getFirstPendingReq(s3_addr)->get_type() );
     }
+
+    c.shutdown();
+
 
     return 0;
 }
@@ -6128,6 +6157,9 @@ int snapshot_config_ignores_misplaced_config_test() {
         CHK_EQ( named_idx, snp->get_last_log_idx() );
         CHK_EQ( expected_conf_idx, snp->get_last_config()->get_log_idx() );
     }
+
+    c.shutdown();
+
 
     return 0;
 }

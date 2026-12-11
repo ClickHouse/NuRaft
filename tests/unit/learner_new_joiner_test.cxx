@@ -369,6 +369,9 @@ int learner_to_normal_test() {
     CHK_GT(s3.fNet->getNumPendingReqs(s1_addr), 0);
     CHK_GT(s3.fNet->getNumPendingReqs(s2_addr), 0);
 
+    c.shutdown();
+
+
     return 0;
 }
 
@@ -453,6 +456,8 @@ int rejoin_with_committed_state_test() {
     fake_executer_killer(&exec_args);
     hh.join();
     CHK_Z( hh.getResult() );
+    c.shutdown();
+
     return 0;
 }
 

@@ -116,8 +116,6 @@ static int prepare(std::vector<RaftPkg*>& pkgs) {
 int holds_commit_for_lagging_member_test() {
     FakeCluster c(3);
     RaftPkg& s1 = c[1];
-    RaftPkg& s2 = c[2];
-    RaftPkg& s3 = c[3];
     std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
@@ -153,8 +151,6 @@ int holds_commit_for_lagging_member_test() {
 int learner_is_never_held_test() {
     FakeCluster c(3);
     RaftPkg& s1 = c[1];
-    RaftPkg& s2 = c[2];
-    RaftPkg& s3 = c[3];
     std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
@@ -186,8 +182,6 @@ int learner_is_never_held_test() {
 int not_held_with_custom_quorum_size_test() {
     FakeCluster c(3);
     RaftPkg& s1 = c[1];
-    RaftPkg& s2 = c[2];
-    RaftPkg& s3 = c[3];
     std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
@@ -213,8 +207,6 @@ int not_held_with_custom_quorum_size_test() {
 int rpc_error_alone_releases_lagging_member_test() {
     FakeCluster c(3);
     RaftPkg& s1 = c[1];
-    RaftPkg& s2 = c[2];
-    RaftPkg& s3 = c[3];
     std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
@@ -304,8 +296,6 @@ int never_responded_member_is_not_held_test() {
 int silent_member_is_released_test() {
     FakeCluster c(3);
     RaftPkg& s1 = c[1];
-    RaftPkg& s2 = c[2];
-    RaftPkg& s3 = c[3];
     std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
@@ -336,7 +326,6 @@ int silent_member_is_released_test() {
     while (s1.fNet->execReqResp(s2_addr)) {}
     CHK_NOT_HELD( s1 );
 
-    for (RaftPkg* pkg: pkgs) pkg->raftServer->shutdown();
     return 0;
 }
 
@@ -346,8 +335,6 @@ int silent_member_is_released_test() {
 int no_progress_timeout_zero_waits_indefinitely_test() {
     FakeCluster c(3);
     RaftPkg& s1 = c[1];
-    RaftPkg& s2 = c[2];
-    RaftPkg& s3 = c[3];
     std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
@@ -398,8 +385,6 @@ static cb_func::ReturnCode cb_count_snapshot_chunks(cb_func::Type type,
 int snapshot_receiver_is_held_test() {
     FakeCluster c(3);
     RaftPkg& s1 = c[1];
-    RaftPkg& s2 = c[2];
-    RaftPkg& s3 = c[3];
     std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
@@ -485,8 +470,6 @@ int snapshot_receiver_is_held_test() {
 int reconnected_snapshot_receiver_is_held_test() {
     FakeCluster c(3);
     RaftPkg& s1 = c[1];
-    RaftPkg& s2 = c[2];
-    RaftPkg& s3 = c[3];
     std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
@@ -581,7 +564,6 @@ int reconnected_snapshot_receiver_is_held_test() {
 int out_of_log_range_member_is_not_held_test() {
     FakeCluster c(3);
     RaftPkg& s1 = c[1];
-    RaftPkg& s2 = c[2];
     RaftPkg& s3 = c[3];
     std::vector<RaftPkg*>& pkgs = c.pkgs;
 
@@ -654,10 +636,6 @@ int out_of_log_range_member_is_not_held_test() {
 int holds_at_the_furthest_lagging_member_test() {
     FakeCluster c(5);
     RaftPkg& s1 = c[1];
-    RaftPkg& s2 = c[2];
-    RaftPkg& s3 = c[3];
-    RaftPkg& s4 = c[4];
-    RaftPkg& s5 = c[5];
     std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
@@ -718,8 +696,6 @@ int holds_at_the_furthest_lagging_member_test() {
 int refuses_new_requests_while_active_test() {
     FakeCluster c(3);
     RaftPkg& s1 = c[1];
-    RaftPkg& s2 = c[2];
-    RaftPkg& s3 = c[3];
     std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
@@ -835,8 +811,6 @@ int switched_off_when_leadership_is_lost_test() {
 int resign_keeps_long_election_timeout_test() {
     FakeCluster c(3);
     RaftPkg& s1 = c[1];
-    RaftPkg& s2 = c[2];
-    RaftPkg& s3 = c[3];
     std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     CHK_Z( launch_servers(pkgs) );

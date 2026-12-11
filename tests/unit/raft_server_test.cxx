@@ -128,6 +128,8 @@ int blocking_commit_timeout_result_test() {
     CHK_Z(commit_result);
     CHK_EQ(cmd_result_code::TIMEOUT, result_code);
     CHK_NULL(result_value.get());
+    c.shutdown();
+
     return 0;
 }
 
@@ -166,6 +168,8 @@ int wait_for_sm_exec_early_wakeup_test() {
     waker.join();
 
     CHK_Z( rc );
+    c.shutdown();
+
     return 0;
 }
 
@@ -233,18 +237,11 @@ int make_group_test() {
     // State machine should be identical.
     CHK_OK( s2.getTestSm()->isSame( *s1.getTestSm() ) );
     CHK_OK( s3.getTestSm()->isSame( *s1.getTestSm() ) );
-
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
+    c.shutdown();
 
     fake_executer_killer(&exec_args);
     hh.join();
     CHK_Z( hh.getResult() );
-
-    c.f_base->destroy();
 
     return 0;
 }
@@ -505,6 +502,9 @@ int add_node_error_cases_test() {
         CHK_TRUE(join_error_callback_fired);
         CHK_EQ(nonexistent.myId, join_error_srv_id);
     }
+
+    for (RaftPkg* pp: pkgs) pp->raftServer->shutdown();
+    f_base->destroy();
 
     return 0;
 }
@@ -1597,6 +1597,9 @@ static int stale_term_join_mutual_add(bool s2_join_first)
     CHK_EQ( s2_term, s1.raftServer->get_term() );
     CHK_EQ( s2.myId, s1.raftServer->get_leader() );
 
+    c.shutdown();
+
+
     return 0;
 }
 
@@ -1679,6 +1682,9 @@ static int stale_term_join_mutual_add_after_election()
     CHK_EQ( s1_term, s2.raftServer->get_term() );
     CHK_EQ( s1.myId, s2.raftServer->get_leader() );
     CHK_EQ( 1, s1_join_failed.load() );
+
+    c.shutdown();
+
 
     return 0;
 }
@@ -1765,6 +1771,9 @@ int stale_term_join_higher_term_joiner_test()
     CHK_EQ( s1.raftServer->get_committed_log_idx(),
             s2.raftServer->get_committed_log_idx() );
 
+    c.shutdown();
+
+
     return 0;
 }
 
@@ -1797,6 +1806,9 @@ int stale_term_join_refusal_from_other_server_test()
     CHK_EQ( s1_term, s1.raftServer->get_term() );
     CHK_EQ( s1_term, s1.getTestMgr()->read_state()->get_term() );
     CHK_TRUE( s3.raftServer->is_leader() );
+
+    c.shutdown();
+
 
     return 0;
 }
@@ -3817,6 +3829,9 @@ int join_at_other_server_endpoint_test()
     CHK_EQ( next_idx, joiner->get_next_log_idx() );
     CHK_EQ( matched_idx, joiner->get_matched_idx() );
 
+    c.shutdown();
+
+
     return 0;
 }
 
@@ -3912,6 +3927,9 @@ int vote_from_other_server_at_member_endpoint_test()
     CHK_EQ( s1_term, s1.raftServer->get_term() );
     CHK_EQ( s1_term, s1.getTestMgr()->read_state()->get_term() );
 
+    c.shutdown();
+
+
     return 0;
 }
 
@@ -3998,6 +4016,9 @@ int leave_and_log_sync_to_other_server_test()
     CHK_TRUE( resp->get_accepted() );
     CHK_EQ( 2, s4.fNet->getStepsToDown(s4.raftServer.get()) );
 
+    c.shutdown();
+
+
     return 0;
 }
 
@@ -4082,6 +4103,9 @@ int request_to_other_server_test()
     CHK_NULL( s1.fNet->gotMsg(own_append).get() );
     CHK_EQ( 1, own_appends.load() );
 
+    c.shutdown();
+
+
     return 0;
 }
 
@@ -4158,21 +4182,23 @@ int leave_refused_by_other_server_test()
     CHK_TRUE( s1.raftServer->is_leader() );
     CHK_EQ( term, s1.raftServer->get_term() );
 
+    c.shutdown();
+
+
     return 0;
 }
 
 int new_joiner_elected_before_sm_catches_up_keeps_itself_in_config_test()
 {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
 
     removed_servers.clear();
 
-    RaftPkg s1(f_base, 1, "S1");
-    RaftPkg s2(f_base, 2, "S2");
-    RaftPkg s3(f_base, 3, "S3");
     std::vector<RaftPkg*> pkgs_12 = {&s1, &s2};
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     CHK_Z( launch_servers( pkgs_12 ) );
     CHK_Z( make_group( pkgs_12 ) );
@@ -4849,6 +4875,9 @@ int auto_forwarding_client_creation_failure_test() {
     CHK_Z( forward_succeeds() );
     CHK_TRUE( s2.fNet->findClient("S1") != idle_client );
 
+    c.shutdown();
+
+
     return 0;
 }
 
@@ -5360,6 +5389,7 @@ int forwarded_reply_from_other_server_test() {
     CHK_EQ( 2, num_failed );
     CHK_TRUE( s2.fNet->findClient("S1") == inner );
     CHK_EQ( 0, s2.fNet->getNumPendingReqs("S1") );
+    s3.raftServer->shutdown();
 
     return 0;
 }
@@ -6138,18 +6168,11 @@ int follower_reconnect_test() {
     // State machine should be identical.
     CHK_OK( s2.getTestSm()->isSame( *s1.getTestSm() ) );
     CHK_OK( s3.getTestSm()->isSame( *s1.getTestSm() ) );
-
-    print_stats(pkgs);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
+    c.shutdown();
 
     fake_executer_killer(&exec_args);
     hh.join();
     CHK_Z( hh.getResult() );
-
-    c.f_base->destroy();
 
     return 0;
 }
@@ -6303,16 +6326,11 @@ int join_empty_node_test() {
 
     // For S3, do not check pre-commit list.
     CHK_OK( s3.getTestSm()->isSame( *s1.getTestSm() ) );
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
+    c.shutdown();
 
     fake_executer_killer(&exec_args);
     hh.join();
     CHK_Z( hh.getResult() );
-
-    c.f_base->destroy();
 
     return 0;
 }
@@ -6506,6 +6524,9 @@ int async_append_handler_cancel_test() {
         };
         ret->when_ready( fail_handler );
     }
+
+    c.shutdown();
+
 
     return 0;
 }
@@ -6848,6 +6869,7 @@ int apply_config_test() {
     CHK_Z( memcmp( s1_conf_buf->data_begin(),
                    s3_conf_buf->data_begin(),
                    s1_conf_buf->size() ) );
+    s4.raftServer->shutdown();
 
     return 0;
 }
@@ -6910,8 +6932,11 @@ int custom_term_counter_test() {
 }
 
 int config_log_replay_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(4);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    RaftPkg& s4 = c[4];
 
     removed_servers.clear();
 
@@ -6920,11 +6945,7 @@ int config_log_replay_test() {
     std::string s3_addr = "S3";
     std::string s4_addr = "S4";
 
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    RaftPkg s4(f_base, 4, s4_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3, &s4};
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
     std::vector<RaftPkg*> pkgs_123 = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers( pkgs ) );
@@ -7157,6 +7178,9 @@ int full_consensus_synth_test() {
     CHK_GT( s1.raftServer->get_last_log_idx(),
             s1.raftServer->get_target_committed_log_idx() );
 
+    c.shutdown();
+
+
     return 0;
 }
 
@@ -7237,6 +7261,9 @@ int extended_append_entries_api_test() {
     // Callback should have invoked with correct context
     CHK_Z( num_context_mismatch );
 
+    c.shutdown();
+
+
     return 0;
 }
 
@@ -7287,6 +7314,8 @@ int uncommitted_log_entry_limit_rejects_whole_batch_test() {
     rejected = append_one(s1, 1);
     CHK_FALSE( rejected->get_accepted() );
     CHK_EQ( cmd_result_code::TIMEOUT, rejected->get_result_code() );
+    c.shutdown();
+
     return 0;
 }
 
