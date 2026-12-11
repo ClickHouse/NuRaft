@@ -1216,6 +1216,12 @@ protected:
 
     bool handle_snapshot_sync_req(snapshot_sync_req& req,
                                   std::unique_lock<std::recursive_mutex>& guard);
+    // `system_exit` with `N13_snapshot_install_failed`.
+    void exit_on_snapshot_install_failure();
+    bool install_received_snapshot(snapshot_sync_req& req,
+                                   std::unique_lock<std::recursive_mutex>& guard);
+    bool prepare_log_for_snapshot(snapshot& snp, bool& discarded);
+    bool apply_received_snapshot(snapshot& snp, bool discarded);
 
     // Sets `code` as the result of every append that waits for the log store.
     void fail_pending_follower_resps(cmd_result_code code);
@@ -1823,9 +1829,11 @@ protected:
     std::atomic<ulong> et_cnt_receiving_snapshot_;
 
     /**
-     * Number of saved last snapshot objects, protected by `lock_`.
+     * Number of the last saved last snapshot object, protected by `lock_`.
+     * An install whose number is not the current one when it takes `lock_`
+     * again was superseded by a later last object.
      */
-    ulong last_snp_obj_saves_;
+    ulong last_obj_save_seq_;
 
     /**
      * (Read-only)
