@@ -1252,6 +1252,8 @@ protected:
                       ptr<req_msg>& msg,
                       rpc_handler& m_handler,
                       bool streaming = false);
+    // `true` if `p` is the object in `peers_` for its server.
+    bool is_current_peer(const ptr<peer>& p) const;
     bool is_stale_rpc_result(ptr<resp_msg>& resp, ptr<rpc_exception>& err);
     bool is_resp_from_other_server(ptr<resp_msg>& resp);
     void handle_peer_resp(ptr<resp_msg>& resp, ptr<rpc_exception>& err);
