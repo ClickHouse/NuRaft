@@ -1318,10 +1318,10 @@ int snapshot_context_timeout_normal_test() {
     // Stop S3 again, and wait.
     s3.raftServer->shutdown();
     s3.stopAsio();
-    TestSuite::sleep_ms(RaftAsioPkg::HEARTBEAT_MS * 25, "stop S3");
-
-    // User snapshot ctx should be empty.
-    CHK_Z(s1.getTestSm()->getNumOpenedUserCtxs());
+    // User snapshot ctx should be empty once the transfer is given up.
+    CHK_TRUE( wait_until(
+        [&]() { return s1.getTestSm()->getNumOpenedUserCtxs() == 0; },
+        RaftAsioPkg::HEARTBEAT_MS * 50 ) );
 
     // Clear snapshot delay for S3 and restart.
     s3.getTestSm()->setSnpDelay(0);
@@ -1490,13 +1490,16 @@ int snapshot_context_timeout_removed_server_test() {
 
     // Now remove S3 from the group while it is still receiving snapshot.
     s1.raftServer->remove_srv(3);
-    TestSuite::sleep_sec(1, "removing S3");
 
-    // S3 shouldn't exist in the group.
-    CHK_NULL( s1.raftServer->get_srv_config(3).get() );
-
-    // User snapshot ctx should be empty.
-    CHK_Z(s1.getTestSm()->getNumOpenedUserCtxs());
+    // S3 shouldn't exist in the group. Its removal config only closes the
+    // running transfer: S1 keeps S3 as a peer and opens a new context on the
+    // next heartbeat, until the heartbeat count removes the peer as well.
+    // The user snapshot ctx is empty only after that.
+    CHK_TRUE( wait_until(
+        [&]() { return !s1.raftServer->get_srv_config(3) &&
+                       s1.raftServer->get_peer_info(3).id_ == -1 &&
+                       s1.getTestSm()->getNumOpenedUserCtxs() == 0; },
+        5000 ) );
 
     s1.raftServer->shutdown();
     s2.raftServer->shutdown();
