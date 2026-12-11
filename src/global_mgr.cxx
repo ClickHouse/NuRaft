@@ -237,6 +237,13 @@ void nuraft_global_mgr::request_append(ptr<raft_server> server) {
 }
 
 void nuraft_global_mgr::request_commit(ptr<raft_server> server) {
+    if (server->stopping_) {
+        // A stopping server commits nothing, and `commit_in_bg_exec` returns
+        // that it did not finish. Queuing it again would spin the worker and
+        // keep the server alive through the queue's reference.
+        return;
+    }
+
     {
         std::lock_guard<std::mutex> l(commit_queue_lock_);
         // First search the set if the server is duplicate.
