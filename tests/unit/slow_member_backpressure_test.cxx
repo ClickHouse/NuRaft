@@ -114,17 +114,15 @@ static int prepare(std::vector<RaftPkg*>& pkgs) {
 // even though the other members form a majority. There is no threshold: the
 // commit index follows the slowest member entry by entry.
 int holds_commit_for_lagging_member_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( prepare(pkgs) );
 
@@ -148,26 +146,20 @@ int holds_commit_for_lagging_member_test() {
         s1.fNet->execReqResp(s3_addr);
     }
     CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
-    CHK_EQ( last_log_idx, s1.raftServer->get_committed_log_idx() );
-
-    for (RaftPkg* pkg: pkgs) pkg->raftServer->shutdown();
-    f_base->destroy();
-    return 0;
+    CHK_EQ( last_log_idx, s1.raftServer->get_committed_log_idx() );    return 0;
 }
 
 // A learner is not part of the quorum, so the leader must never wait for it.
 int learner_is_never_held_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     auto init_cb = [&](RaftPkg* pp) {
         if (pp->myId == 3) {
@@ -186,27 +178,21 @@ int learner_is_never_held_test() {
     // The learner falls far behind, and the two voting members commit anyway.
     append_and_deliver_to(s1, LAG * 2, {s2_addr}, "learner");
     CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
-    CHK_EQ( tail(s1), s1.raftServer->get_committed_log_idx() );
-
-    for (RaftPkg* pkg: pkgs) pkg->raftServer->shutdown();
-    f_base->destroy();
-    return 0;
+    CHK_EQ( tail(s1), s1.raftServer->get_committed_log_idx() );    return 0;
 }
 
 // While a custom commit quorum size is in force the quorum is overridden on
 // purpose, so nothing may be held back.
 int not_held_with_custom_quorum_size_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( prepare(pkgs) );
 
@@ -216,11 +202,7 @@ int not_held_with_custom_quorum_size_test() {
 
     append_and_deliver_to(s1, LAG * 2, {s2_addr}, "custom");
     CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
-    CHK_EQ( tail(s1), s1.raftServer->get_committed_log_idx() );
-
-    for (RaftPkg* pkg: pkgs) pkg->raftServer->shutdown();
-    f_base->destroy();
-    return 0;
+    CHK_EQ( tail(s1), s1.raftServer->get_committed_log_idx() );    return 0;
 }
 
 // A member whose requests fail cannot catch up by being waited for, so the
@@ -229,17 +211,15 @@ int not_held_with_custom_quorum_size_test() {
 // by an accepted response, so a member that has just stopped still looks busy
 // until the no progress timeout passes.
 int rpc_error_alone_releases_lagging_member_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( prepare(pkgs) );
 
@@ -267,11 +247,7 @@ int rpc_error_alone_releases_lagging_member_test() {
     // S3 is unreachable, so it must not be waited for anymore.
     s1.fNet->handleRespFrom(s2_addr);
     CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
-    CHK_EQ( tail(s1), s1.raftServer->get_committed_log_idx() );
-
-    for (RaftPkg* pkg: pkgs) pkg->raftServer->shutdown();
-    f_base->destroy();
-    return 0;
+    CHK_EQ( tail(s1), s1.raftServer->get_committed_log_idx() );    return 0;
 }
 
 // A member that has never acknowledged anything (matched index zero) must not
@@ -280,19 +256,17 @@ int rpc_error_alone_releases_lagging_member_test() {
 // member anyway, hiding a bug in the matched-index check, so this member is
 // freshly added instead: healthy connection, no errors, no acknowledgements.
 int never_responded_member_is_not_held_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(4);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    RaftPkg& s4 = c[4];
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
     std::string s4_addr = "S4";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    RaftPkg s4(f_base, 4, s4_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( prepare(pkgs) );
     std::vector<RaftPkg*> pkgs4 = {&s4};
@@ -321,12 +295,7 @@ int never_responded_member_is_not_held_test() {
     append_and_deliver_to(s1, LAG * 2, {s2_addr, s3_addr}, "fresh");
     CHK_Z( wait_for_sm_exec(pkgs_no_s4, COMMIT_TIMEOUT_SEC) );
     CHK_EQ( tail(s1), s1.raftServer->get_committed_log_idx() );
-    CHK_EQ( 0, matched_idx_of(s1, 4) );
-
-    for (RaftPkg* pkg: pkgs) pkg->raftServer->shutdown();
-    s4.raftServer->shutdown();
-    f_base->destroy();
-    return 0;
+    CHK_EQ( 0, matched_idx_of(s1, 4) );    return 0;
 }
 
 // A member that goes silent without its requests failing must be released too:
@@ -335,17 +304,15 @@ int never_responded_member_is_not_held_test() {
 // error and a matched index already known, which is what every other test
 // conflates.
 int silent_member_is_released_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( prepare(pkgs) );
     for (RaftPkg* pkg: pkgs) {
@@ -372,7 +339,6 @@ int silent_member_is_released_test() {
     CHK_NOT_HELD( s1 );
 
     for (RaftPkg* pkg: pkgs) pkg->raftServer->shutdown();
-    f_base->destroy();
     return 0;
 }
 
@@ -380,17 +346,15 @@ int silent_member_is_released_test() {
 // still reach is waited for however long it takes. An operator who asks for
 // that has to be able to rely on it: nothing but `bpof` should end it.
 int no_progress_timeout_zero_waits_indefinitely_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( prepare(pkgs) );
     for (RaftPkg* pkg: pkgs) {
@@ -408,11 +372,7 @@ int no_progress_timeout_zero_waits_indefinitely_test() {
     TestSuite::sleep_ms(300, "stay silent");
     append_and_deliver_to(s1, 1, {s2_addr}, "still_forever");
     while (s1.fNet->execReqResp(s2_addr)) {}
-    CHK_HELD( s1 );
-
-    for (RaftPkg* pkg: pkgs) pkg->raftServer->shutdown();
-    f_base->destroy();
-    return 0;
+    CHK_HELD( s1 );    return 0;
 }
 
 // Counts snapshot chunks saved by any receiver, so that
@@ -438,17 +398,15 @@ static cb_func::ReturnCode cb_count_snapshot_chunks(cb_func::Type type,
 // leader would hand the state machine a commit index below the one it has
 // already applied.
 int snapshot_receiver_is_held_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     num_snapshot_chunks_saved = 0;
     CHK_Z( launch_servers(pkgs, nullptr, false, cb_count_snapshot_chunks) );
@@ -511,11 +469,7 @@ int snapshot_receiver_is_held_test() {
         while (s1.fNet->execReqResp(s2_addr)) {}
         CHK_EQ( frozen_at, s1.raftServer->get_target_committed_log_idx() );
     }
-    CHK_HELD( s1 );
-
-    for (RaftPkg* pkg: pkgs) pkg->raftServer->shutdown();
-    f_base->destroy();
-    return 0;
+    CHK_HELD( s1 );    return 0;
 }
 
 // The same as `snapshot_receiver_is_held_test`, except that the member loses
@@ -531,17 +485,15 @@ int snapshot_receiver_is_held_test() {
 // out is what lets the leader outrun a snapshot receiver and make it need
 // another snapshot as soon as the first one lands.
 int reconnected_snapshot_receiver_is_held_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     num_snapshot_chunks_saved = 0;
     CHK_Z( launch_servers(pkgs, nullptr, false, cb_count_snapshot_chunks) );
@@ -615,11 +567,7 @@ int reconnected_snapshot_receiver_is_held_test() {
         while (s1.fNet->execReqResp(s2_addr)) {}
         CHK_EQ( frozen_at, s1.raftServer->get_target_committed_log_idx() );
     }
-    CHK_HELD( s1 );
-
-    for (RaftPkg* pkg: pkgs) pkg->raftServer->shutdown();
-    f_base->destroy();
-    return 0;
+    CHK_HELD( s1 );    return 0;
 }
 
 // A member that is out of the leader's log range must be left out. The
@@ -633,17 +581,15 @@ int reconnected_snapshot_receiver_is_held_test() {
 // not fail, so it looks reachable. Waiting for it would pin the commit index
 // until an operator noticed and switched the backpressure off by hand.
 int out_of_log_range_member_is_not_held_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers(pkgs) );
     CHK_Z( make_group(pkgs) );
@@ -702,31 +648,25 @@ int out_of_log_range_member_is_not_held_test() {
     append_and_deliver_to(s1, LAG, {s2_addr}, "after");
     while (s1.fNet->execReqResp(s2_addr)) {}
     CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
-    CHK_NOT_HELD( s1 );
-
-    for (RaftPkg* pkg: pkgs) pkg->raftServer->shutdown();
-    f_base->destroy();
-    return 0;
+    CHK_NOT_HELD( s1 );    return 0;
 }
 
 // With more than one member behind, the commit index must follow the one that
 // is furthest behind, not the nearest one and not the quorum.
 int holds_at_the_furthest_lagging_member_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(5);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    RaftPkg& s4 = c[4];
+    RaftPkg& s5 = c[5];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
     std::string s4_addr = "S4";
     std::string s5_addr = "S5";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    RaftPkg s4(f_base, 4, s4_addr);
-    RaftPkg s5(f_base, 5, s5_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3, &s4, &s5};
 
     CHK_Z( prepare(pkgs) );
     for (RaftPkg* pkg: pkgs) {
@@ -770,11 +710,7 @@ int holds_at_the_furthest_lagging_member_test() {
     append_and_deliver_to(s1, 1, {s2_addr, s3_addr}, "two_c");
     while (s1.fNet->execReqResp(s2_addr)) {}
     while (s1.fNet->execReqResp(s3_addr)) {}
-    CHK_EQ( furthest, s1.raftServer->get_target_committed_log_idx() );
-
-    for (RaftPkg* pkg: pkgs) pkg->raftServer->shutdown();
-    f_base->destroy();
-    return 0;
+    CHK_EQ( furthest, s1.raftServer->get_target_committed_log_idx() );    return 0;
 }
 
 // Holding the commit index does not by itself stop the leader from taking new
@@ -782,17 +718,15 @@ int holds_at_the_furthest_lagging_member_test() {
 // uncommitted. Otherwise the log keeps growing and the member falls even
 // further behind.
 int refuses_new_requests_while_active_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( prepare(pkgs) );
     for (RaftPkg* pkg: pkgs) {
@@ -847,11 +781,7 @@ int refuses_new_requests_while_active_test() {
     }
     CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
     CHK_EQ( cmd_result_code::RESULT_NOT_EXIST_YET,
-            append("accepted")->get_result_code() );
-
-    for (RaftPkg* pkg: pkgs) pkg->raftServer->shutdown();
-    f_base->destroy();
-    return 0;
+            append("accepted")->get_result_code() );    return 0;
 }
 
 // The switch lasts for one leadership, and a server that stops leading must
@@ -859,17 +789,15 @@ int refuses_new_requests_while_active_test() {
 // that kept a stale `true` would tell an operator the cluster is throttled
 // when it is not - and `mntr` is read exactly when that matters.
 int switched_off_when_leadership_is_lost_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers(pkgs) );
     CHK_Z( make_group(pkgs) );
@@ -898,11 +826,7 @@ int switched_off_when_leadership_is_lost_test() {
     CHK_FALSE( s1.raftServer->get_current_params()
                    .slow_member_backpressure_enabled_ );
     CHK_FALSE( s3.raftServer->get_current_params()
-                   .slow_member_backpressure_enabled_ );
-
-    for (RaftPkg* pkg: pkgs) pkg->raftServer->shutdown();
-    f_base->destroy();
-    return 0;
+                   .slow_member_backpressure_enabled_ );    return 0;
 }
 
 // A graceful handover arms the resigning leader's election timer with a
@@ -911,13 +835,11 @@ int switched_off_when_leadership_is_lost_test() {
 // parameters, which re-randomizes that timeout, so the long one must be set
 // after the server became a follower.
 int resign_keeps_long_election_timeout_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
-
-    RaftPkg s1(f_base, 1, "S1");
-    RaftPkg s2(f_base, 2, "S2");
-    RaftPkg s3(f_base, 3, "S3");
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     CHK_Z( launch_servers(pkgs) );
     CHK_Z( make_group(pkgs) );
@@ -944,11 +866,7 @@ int resign_keeps_long_election_timeout_test() {
                    .slow_member_backpressure_enabled_ );
 
     // The last timer S1 armed is its election timer, with the long timeout.
-    CHK_EQ( lower + upper, s1.fTimer->getLastScheduleDelay() );
-
-    for (RaftPkg* pkg: pkgs) pkg->raftServer->shutdown();
-    f_base->destroy();
-    return 0;
+    CHK_EQ( lower + upper, s1.fTimer->getLastScheduleDelay() );    return 0;
 }
 
 // The switch itself: off by default, a follower's request reaches the leader,
@@ -956,17 +874,15 @@ int resign_keeps_long_election_timeout_test() {
 // else in this file covers the switch, so without this test the whole switch
 // could be removed and every other test would still pass.
 int runtime_toggle_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     CHK_Z( launch_servers(pkgs) );
     CHK_Z( make_group(pkgs) );
@@ -1026,11 +942,7 @@ int runtime_toggle_test() {
         while (s1.fNet->execReqResp(s2_addr)) {}
     }
     CHK_EQ( last_log_idx, s1.raftServer->get_target_committed_log_idx() );
-    CHK_GT( last_log_idx - matched_idx_of(s1, 3), LAG );
-
-    for (RaftPkg* pkg: pkgs) pkg->raftServer->shutdown();
-    f_base->destroy();
-    return 0;
+    CHK_GT( last_log_idx - matched_idx_of(s1, 3), LAG );    return 0;
 }
 
 }  // namespace slow_member_backpressure_test
