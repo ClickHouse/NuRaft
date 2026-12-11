@@ -1315,6 +1315,9 @@ protected:
     bool snapshot_and_compact(ulong committed_idx, bool forced_creation = false);
     bool update_term(ulong term);
     void drop_unfinished_snapshot_transfer();
+    // The term has changed: no vote and no election round in it yet, and no
+    // unfinished snapshot transfer of an earlier term.
+    void reset_term_state();
     void reconfigure(const ptr<cluster_config>& new_config);
     void update_target_priority();
     void decay_target_priority();

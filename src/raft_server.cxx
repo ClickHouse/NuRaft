@@ -1996,6 +1996,14 @@ void raft_server::drop_unfinished_snapshot_transfer() {
     state_->set_receiving_snapshot(false);
 }
 
+void raft_server::reset_term_state() {
+    state_->set_voted_for(-1);
+    drop_unfinished_snapshot_transfer();
+    election_completed_ = false;
+    votes_granted_ = 0;
+    votes_responded_ = 0;
+}
+
 bool raft_server::update_term(ulong term) {
     if (term > state_->get_term()) {
         {
@@ -2018,12 +2026,8 @@ bool raft_server::update_term(ulong term) {
             if (leader_ == id_) leader_ = -1;
             state_->set_term(term);
         }
-        state_->set_voted_for(-1);
         state_->allow_election_timer(true);
-        drop_unfinished_snapshot_transfer();
-        election_completed_ = false;
-        votes_granted_ = 0;
-        votes_responded_ = 0;
+        reset_term_state();
         ctx_->state_mgr_->save_state(*state_);
         become_follower();
         return true;
