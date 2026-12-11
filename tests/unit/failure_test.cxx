@@ -330,52 +330,11 @@ static int send_custom_notification(RaftPkg& from,
                                     ptr<buffer> ctx,
                                     bool parse_fails = false)
 {
-    custom_notification_msg msg(type);
-    msg.ctx_ = ctx;
-
-    ptr<req_msg> req = cs_new<req_msg>(term,
-                                       msg_type::custom_notification_request,
-                                       from.myId,
-                                       to.myId,
-                                       0,
-                                       from.raftServer->get_last_log_idx(),
-                                       from.raftServer->get_committed_log_idx());
-    req->log_entries().push_back(
-        cs_new<log_entry>(0, msg.serialize(), log_val_type::custom));
-
-    bool responded = false;
-    rpc_handler handler = [&](ptr<resp_msg>& resp, ptr<rpc_exception>&) {
-        responded = resp != nullptr;
-    };
-    ptr<FakeClient> client = from.fNet->findClient(to.myEndpoint);
-    CHK_NONNULL( client.get() );
-    CHK_EQ( 0, from.fNet->getNumPendingReqs(to.myEndpoint) );
-    client->send(req, handler);
+    ptr<req_msg> req = make_notification_req(from, to, term, type, ctx);
     if (parse_fails) {
-        bool thrown = false;
-        try {
-            from.fNet->delieverReqTo(to.myEndpoint);
-        } catch (const std::overflow_error&) {
-            thrown = true;
-        }
-        CHK_TRUE( thrown );
-        // A request whose processing threw stays queued.
-        CHK_TRUE( from.fNet->makeReqFail(to.myEndpoint) );
-        CHK_FALSE( responded );
-        return 0;
+        return deliver_by_hand_parse_fails(from, to, req);
     }
-    CHK_TRUE( from.fNet->delieverReqTo(to.myEndpoint) );
-    CHK_TRUE( from.fNet->handleRespFrom(to.myEndpoint) );
-    CHK_TRUE( responded );
-
-    return 0;
-}
-
-// Returns a copy of `buf` without its last byte.
-static ptr<buffer> drop_last_byte(ptr<buffer> buf) {
-    ptr<buffer> ret = buffer::alloc(buf->size() - 1);
-    memcpy(ret->data_begin(), buf->data_begin(), ret->size());
-    return ret;
+    return deliver_by_hand(from, to, req);
 }
 
 int custom_notification_context_test() {

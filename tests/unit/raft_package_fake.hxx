@@ -18,6 +18,7 @@ limitations under the License.
 #pragma once
 
 #include "fake_network.hxx"
+#include "handle_custom_notification.hxx"
 #include "raft_functional_common.hxx"
 
 #include "event_awaiter.hxx"
@@ -372,6 +373,132 @@ static ptr< cmd_result< ptr<buffer> > > ATTR_UNUSED
     append_test_msg(RaftPkg& leader, const std::string& text = "test")
 {
     return leader.raftServer->append_entries( { make_test_msg(text) } );
+}
+
+// === Requests built and delivered by hand ===
+//
+// A test uses these to deliver a request that a server would not send by
+// itself: one of an old term, from another server, or with a payload that
+// cannot be parsed.
+
+// A join request from `src` in `term`, carrying `src`'s configuration.
+static ptr<req_msg> ATTR_UNUSED make_join_req(RaftPkg& src, RaftPkg& dst, ulong term)
+{
+    ptr<req_msg> req = cs_new<req_msg>(
+        term,
+        msg_type::join_cluster_request,
+        src.myId,
+        dst.myId,
+        0,
+        src.raftServer->get_last_log_idx(),
+        src.raftServer->get_committed_log_idx());
+    req->log_entries().push_back(
+        cs_new<log_entry>(term,
+                          src.raftServer->get_config()->serialize(),
+                          log_val_type::conf));
+    return req;
+}
+
+// A vote request from `src` in `term`, at the log position of `dst`.
+static ptr<req_msg> ATTR_UNUSED make_vote_req(RaftPkg& src, RaftPkg& dst, ulong term)
+{
+    ulong last_idx = dst.raftServer->get_last_log_idx();
+    ulong last_term = dst.raftServer->get_last_log_term();
+    // A log store compacted up to its last entry has only a dummy entry.
+    ptr<snapshot> snp = dst.sm->last_snapshot();
+    if (snp && snp->get_last_log_idx() == last_idx) {
+        last_term = snp->get_last_log_term();
+    }
+    return cs_new<req_msg>(term,
+                           msg_type::request_vote_request,
+                           src.myId,
+                           dst.myId,
+                           last_term,
+                           last_idx,
+                           dst.raftServer->get_committed_log_idx());
+}
+
+// A custom notification from `src` in `term`, built as the leader builds it.
+// `with_last_log_term`: carry the term of `src`'s last log entry, as the
+// leadership takeover, the leadership request and the backpressure
+// notification do. No handler reads it.
+static ptr<req_msg> ATTR_UNUSED make_notification_req(
+        RaftPkg& src,
+        RaftPkg& dst,
+        ulong term,
+        custom_notification_msg::type type,
+        ptr<buffer> ctx = nullptr,
+        bool with_last_log_term = false)
+{
+    ptr<req_msg> req = cs_new<req_msg>(
+        term,
+        msg_type::custom_notification_request,
+        src.myId,
+        dst.myId,
+        with_last_log_term ? src.raftServer->get_last_log_term() : 0,
+        src.raftServer->get_last_log_idx(),
+        src.raftServer->get_committed_log_idx());
+    ptr<custom_notification_msg> msg = cs_new<custom_notification_msg>(type);
+    msg->ctx_ = ctx;
+    req->log_entries().push_back(
+        cs_new<log_entry>(0, msg->serialize(), log_val_type::custom));
+    return req;
+}
+
+// Delivers `req` from `src` to `dst` the way a delayed packet arrives, and
+// handles the response. `accepted`, if given, gets the response's flag.
+static int ATTR_UNUSED deliver_by_hand(RaftPkg& src,
+                                       RaftPkg& dst,
+                                       ptr<req_msg> req,
+                                       bool* accepted = nullptr)
+{
+    bool responded = false;
+    rpc_handler handler = [&](ptr<resp_msg>& resp, ptr<rpc_exception>&) {
+        responded = resp != nullptr;
+        if (accepted) *accepted = resp && resp->get_accepted();
+    };
+    ptr<FakeClient> client = src.fNet->findClient(dst.myEndpoint);
+    CHK_NONNULL( client.get() );
+    CHK_EQ( 0, src.fNet->getNumPendingReqs(dst.myEndpoint) );
+    client->send(req, handler);
+    CHK_TRUE( src.fNet->delieverReqTo(dst.myEndpoint) );
+    CHK_TRUE( src.fNet->handleRespFrom(dst.myEndpoint) );
+    CHK_TRUE( responded );
+    return 0;
+}
+
+// The same, for a `req` whose payload `dst` cannot parse: the delivery
+// throws, and the request stays queued.
+static int ATTR_UNUSED deliver_by_hand_parse_fails(RaftPkg& src,
+                                                   RaftPkg& dst,
+                                                   ptr<req_msg> req)
+{
+    bool responded = false;
+    rpc_handler handler = [&](ptr<resp_msg>& resp, ptr<rpc_exception>&) {
+        responded = resp != nullptr;
+    };
+    ptr<FakeClient> client = src.fNet->findClient(dst.myEndpoint);
+    CHK_NONNULL( client.get() );
+    CHK_EQ( 0, src.fNet->getNumPendingReqs(dst.myEndpoint) );
+    client->send(req, handler);
+    bool thrown = false;
+    try {
+        src.fNet->delieverReqTo(dst.myEndpoint);
+    } catch (const std::overflow_error&) {
+        thrown = true;
+    }
+    CHK_TRUE( thrown );
+    // A request whose processing threw stays queued.
+    CHK_TRUE( src.fNet->makeReqFail(dst.myEndpoint) );
+    CHK_FALSE( responded );
+    return 0;
+}
+
+// Returns a copy of `buf` without its last byte.
+static ptr<buffer> ATTR_UNUSED drop_last_byte(ptr<buffer> buf) {
+    ptr<buffer> shorter = buffer::alloc(buf->size() - 1);
+    memcpy(shorter->data_begin(), buf->data_begin(), buf->size() - 1);
+    return shorter;
 }
 
 // The servers of a test, with the setup and the teardown that each test
