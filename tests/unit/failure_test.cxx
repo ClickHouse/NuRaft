@@ -60,9 +60,7 @@ int simple_conflict_test() {
 
     // Append messages asynchronously.
     for (size_t ii=0; ii<NUM; ++ii) {
-        std::string test_msg = "test" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("test" + std::to_string(ii));
         s1.raftServer->append_entries( {msg} );
     }
 
@@ -89,9 +87,7 @@ int simple_conflict_test() {
     // Append more messages to S1.
     const size_t MORE1 = 10;
     for (size_t ii=NUM; ii<NUM+MORE1; ++ii) {
-        std::string test_msg = "more" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("more" + std::to_string(ii));
         s1.raftServer->append_entries( {msg} );
     }
 
@@ -118,9 +114,7 @@ int simple_conflict_test() {
     s2.dbgLog(" --- Append diverged logs to S2 ---");
     const size_t MORE2 = 5;
     for (size_t ii=NUM; ii<NUM+MORE2; ++ii) {
-        std::string test_msg = "diverged" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("diverged" + std::to_string(ii));
         s2.raftServer->append_entries( {msg} );
     }
 
@@ -296,9 +290,7 @@ int force_log_compaction_test() {
 
     // Append messages asynchronously.
     for (size_t ii=0; ii<NUM_APPENDS; ++ii) {
-        std::string test_msg = "test" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("test" + std::to_string(ii));
         s1.raftServer->append_entries( {msg} );
     }
 
@@ -544,9 +536,7 @@ int corrupted_config_entry_rollback_test() {
 
     // S1 appends an entry that reaches neither S2 nor S3.
     ulong old_term = s1.raftServer->get_term();
-    std::string test_msg = "old";
-    ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-    msg->put(test_msg);
+    ptr<buffer> msg = make_test_msg("old");
     CHK_TRUE( s1.raftServer->append_entries( {msg} )->get_accepted() );
     s1.fNet->makeReqFailAll( s2_addr );
     s1.fNet->makeReqFailAll( s3_addr );
@@ -618,67 +608,20 @@ int corrupted_config_entry_rollback_test() {
 // one byte short. S2 must still reject the leader for its term.
 int corrupted_config_entry_committed_rollback_test() {
     FakeCluster c(3);
-    RaftPkg& s1 = c[1];
     RaftPkg& s2 = c[2];
     RaftPkg& s3 = c[3];
-    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
 
     size_t num_rejections = 0;
-    auto callback = [&](cb_func::Type type, cb_func::Param* param) {
-        if ( type == cb_func::Type::RejectedCommittedLogRollback &&
-             param->myId == 2 ) {
-            num_rejections++;
-        }
-        return cb_default(type, param);
-    };
-
-    raft_params custom_params;
-    custom_params.election_timeout_lower_bound_ = 0;
-    custom_params.election_timeout_upper_bound_ = 1000;
-    custom_params.heart_beat_interval_ = 500;
-    CHK_Z( launch_servers( pkgs, &custom_params, false, callback ) );
-    CHK_Z( make_group( pkgs ) );
-
-    for (RaftPkg* pp: pkgs) {
-        raft_params param = pp->raftServer->get_current_params();
-        param.return_method_ = raft_params::async_handler;
-        pp->raftServer->update_params(param);
-    }
-
-    // S1 commits logs with S2 only.
-    uint64_t s3_last_idx = s3.raftServer->get_last_log_idx();
-    for (size_t ii = 0; ii < 3; ++ii) {
-        std::string test_msg = "test" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
-        CHK_TRUE( s1.raftServer->append_entries( {msg} )->get_accepted() );
-    }
-    uint64_t s1_last_idx = s1.raftServer->get_last_log_idx();
-    for (size_t ii = 0;
-         ii < 10 && s2.raftServer->get_committed_log_idx() < s1_last_idx;
-         ++ii) {
-        s1.fNet->execReqResp( s2_addr );
-        CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
-    }
-    s1.fNet->makeReqFailAll( s3_addr );
+    invalid_leader_state ils;
+    CHK_Z( start_invalid_leader_s3(c, 3, num_rejections, ils) );
+    uint64_t s3_last_idx = ils.s3_last_idx;
+    uint64_t s2_commit_idx = ils.s2_commit_idx;
     uint64_t s2_last_idx = s2.raftServer->get_last_log_idx();
-    uint64_t s2_commit_idx = s2.raftServer->get_committed_log_idx();
-    CHK_EQ( s3_last_idx + 3, s2_commit_idx );
 
-    // S1 goes away, and S3 wins a new term alone, as in a force recovery.
-    s1.fNet->goesOffline();
-    {
-        raft_params param = s3.raftServer->get_current_params();
-        param.custom_commit_quorum_size_ = 1;
-        param.custom_election_quorum_size_ = 1;
-        s3.raftServer->update_params(param);
-    }
-    s3.fTimer->invoke( timer_task_type::election_timer );
-    CHK_TRUE( s3.raftServer->is_leader() );
 
     // S3's first append to S2 would roll back committed logs, and its config
     // entry is one byte short.
@@ -757,9 +700,7 @@ int uncommitted_conf_new_leader_test() {
 
     // Append 3 messages.
     for (size_t ii=0; ii<NUM_APPENDS_1; ++ii) {
-        std::string test_msg = "test" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("test" + std::to_string(ii));
         s1.raftServer->append_entries( {msg} );
     }
     // Replicate to all.
@@ -771,9 +712,7 @@ int uncommitted_conf_new_leader_test() {
 
     // Append 3 more messages.
     for (size_t ii=NUM_APPENDS_1; ii<NUM_APPENDS_2; ++ii) {
-        std::string test_msg = "test" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("test" + std::to_string(ii));
         s1.raftServer->append_entries( {msg} );
     }
     // Replicate to S2 and S3 only.
@@ -918,9 +857,7 @@ static int start_group_for_leave_test(const std::vector<RaftPkg*>& pkgs, uint64_
     }
 
     for (size_t ii = 0; ii < 3; ++ii) {
-        std::string msg_str = "base" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(msg_str.size() + 1);
-        msg->put(msg_str);
+        ptr<buffer> msg = make_test_msg("base" + std::to_string(ii));
         s1.raftServer->append_entries( {msg} );
     }
     b = s1.raftServer->get_last_log_idx();
@@ -1543,9 +1480,7 @@ int leaving_server_early_ack_in_stream_mode_test() {
     }
 
     // S3 is replicated in stream mode.
-    std::string test_msg = "test";
-    ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-    msg->put(test_msg);
+    ptr<buffer> msg = make_test_msg("test");
     s1.raftServer->append_entries( {msg} );
     CHK_GT( drain_peer(s1, s2_addr, 100), -1 );
     CHK_GT( drain_peer(s1, s3_addr, 100), -1 );
@@ -1612,9 +1547,7 @@ int leaving_server_catches_up_test(bool no_progress) {
     // S1 commits K entries with S2, S3 has none of them.
     const uint64_t K = 2 * leave_limit;
     for (uint64_t ii = 0; ii < K; ++ii) {
-        std::string msg_str = "lag" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(msg_str.size() + 1);
-        msg->put(msg_str);
+        ptr<buffer> msg = make_test_msg("lag" + std::to_string(ii));
         s1.raftServer->append_entries( {msg} );
     }
     CHK_GT( drain_peer(s1, s2.myEndpoint, 3 * K), -1 );
@@ -2095,9 +2028,7 @@ int leaving_server_wait_cap_test() {
     // S1 commits K entries with S2, S3 has none of them.
     const uint64_t K = 2 * response_limit;
     for (uint64_t ii = 0; ii < K; ++ii) {
-        std::string msg_str = "lag" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(msg_str.size() + 1);
-        msg->put(msg_str);
+        ptr<buffer> msg = make_test_msg("lag" + std::to_string(ii));
         s1.raftServer->append_entries( {msg} );
     }
     CHK_GT( drain_peer(s1, s2.myEndpoint, 3 * K), -1 );
@@ -2432,67 +2363,18 @@ static int wait_for_join(RaftPkg& s1,
 
 int deny_leave_from_invalid_leader_test(bool leave_first) {
     FakeCluster c(3);
-    RaftPkg& s1 = c[1];
     RaftPkg& s2 = c[2];
     RaftPkg& s3 = c[3];
-    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
 
     size_t num_rejections = 0;
-    auto callback = [&](cb_func::Type type, cb_func::Param* param) {
-        if ( type == cb_func::Type::RejectedCommittedLogRollback &&
-             param->myId == 2 ) {
-            num_rejections++;
-        }
-        return cb_default(type, param);
-    };
+    invalid_leader_state ils;
+    CHK_Z( start_invalid_leader_s3(c, 5, num_rejections, ils) );
+    uint64_t s2_commit_idx = ils.s2_commit_idx;
 
-    raft_params custom_params;
-    custom_params.election_timeout_lower_bound_ = 0;
-    custom_params.election_timeout_upper_bound_ = 1000;
-    custom_params.heart_beat_interval_ = 500;
-    CHK_Z( launch_servers( pkgs, &custom_params, false, callback ) );
-    CHK_Z( make_group( pkgs ) );
-
-    for (auto& entry: pkgs) {
-        RaftPkg* pp = entry;
-        raft_params param = pp->raftServer->get_current_params();
-        param.return_method_ = raft_params::async_handler;
-        pp->raftServer->update_params(param);
-    }
-
-    // S1 commits logs with S2 only.
-    uint64_t s3_last_idx = s3.raftServer->get_last_log_idx();
-    for (size_t ii = 0; ii < 5; ++ii) {
-        std::string test_msg = "test" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
-        CHK_TRUE( s1.raftServer->append_entries( {msg} )->get_accepted() );
-    }
-    uint64_t s1_last_idx = s1.raftServer->get_last_log_idx();
-    for (size_t ii = 0;
-         ii < 10 && s2.raftServer->get_committed_log_idx() < s1_last_idx;
-         ++ii) {
-        s1.fNet->execReqResp( s2_addr );
-        CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
-    }
-    s1.fNet->makeReqFailAll( s3_addr );
-    uint64_t s2_commit_idx = s2.raftServer->get_committed_log_idx();
-    CHK_EQ( s3_last_idx + 5, s2_commit_idx );
-
-    // S1 goes away, and S3 wins a new term alone, as in a force recovery.
-    s1.fNet->goesOffline();
-    {
-        raft_params param = s3.raftServer->get_current_params();
-        param.custom_commit_quorum_size_ = 1;
-        param.custom_election_quorum_size_ = 1;
-        s3.raftServer->update_params(param);
-    }
-    s3.fTimer->invoke( timer_task_type::election_timer );
-    CHK_TRUE( s3.raftServer->is_leader() );
 
     // S3's first append would roll back S2's committed logs.
     s3.fTimer->invoke( timer_task_type::heartbeat_timer );
@@ -2510,9 +2392,7 @@ int deny_leave_from_invalid_leader_test(bool leave_first) {
 
     // S3 commits logs alone, so that it can change the configuration.
     for (size_t ii = 0; ii < 3; ++ii) {
-        std::string test_msg = "invalid" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("invalid" + std::to_string(ii));
         CHK_TRUE( s3.raftServer->append_entries( {msg} )->get_accepted() );
         if (leave_first) {
             s3.fNet->makeReqFailAll( s2_addr );
@@ -2588,7 +2468,8 @@ int deny_leave_from_invalid_leader_test(bool leave_first) {
     // Then from its peers, once S2 has not answered for `leave_limit_`
     // heartbeat intervals, and sends nothing more to it.
     TestSuite::sleep_ms( raft_server::get_raft_limits().leave_limit_ *
-                         custom_params.heart_beat_interval_ + 100 );
+                         s3.raftServer->get_current_params()
+                             .heart_beat_interval_ + 100 );
     s3.fTimer->invoke( timer_task_type::heartbeat_timer );
     s3.fNet->makeReqFailAll( s1_addr );
     CHK_EQ( -1, s3.raftServer->get_peer_info(2).id_ );
@@ -2626,65 +2507,18 @@ int deny_warning_from_invalid_leader_test(bool warning_first) {
     // keep the server out of elections, whether it arrives before or after
     // the append that the server refuses.
     FakeCluster c(3);
-    RaftPkg& s1 = c[1];
     RaftPkg& s2 = c[2];
     RaftPkg& s3 = c[3];
-    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
 
     size_t num_rejections = 0;
-    auto callback = [&](cb_func::Type type, cb_func::Param* param) {
-        if ( type == cb_func::Type::RejectedCommittedLogRollback &&
-             param->myId == 2 ) {
-            num_rejections++;
-        }
-        return cb_default(type, param);
-    };
+    invalid_leader_state ils;
+    CHK_Z( start_invalid_leader_s3(c, 5, num_rejections, ils) );
+    uint64_t s1_last_idx = ils.s1_last_idx;
 
-    raft_params custom_params;
-    custom_params.election_timeout_lower_bound_ = 0;
-    custom_params.election_timeout_upper_bound_ = 1000;
-    custom_params.heart_beat_interval_ = 500;
-    CHK_Z( launch_servers( pkgs, &custom_params, false, callback ) );
-    CHK_Z( make_group( pkgs ) );
-
-    for (RaftPkg* pp: pkgs) {
-        raft_params param = pp->raftServer->get_current_params();
-        param.return_method_ = raft_params::async_handler;
-        pp->raftServer->update_params(param);
-    }
-
-    // S1 commits logs with S2 only.
-    uint64_t s3_last_idx = s3.raftServer->get_last_log_idx();
-    for (size_t ii = 0; ii < 5; ++ii) {
-        std::string test_msg = "test" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
-        CHK_TRUE( s1.raftServer->append_entries( {msg} )->get_accepted() );
-    }
-    uint64_t s1_last_idx = s1.raftServer->get_last_log_idx();
-    for (size_t ii = 0;
-         ii < 10 && s2.raftServer->get_committed_log_idx() < s1_last_idx;
-         ++ii) {
-        s1.fNet->execReqResp( s2_addr );
-        CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
-    }
-    s1.fNet->makeReqFailAll( s3_addr );
-    CHK_EQ( s3_last_idx + 5, s2.raftServer->get_committed_log_idx() );
-
-    // S1 goes away, and S3 wins a new term alone, as in a force recovery.
-    s1.fNet->goesOffline();
-    {
-        raft_params param = s3.raftServer->get_current_params();
-        param.custom_commit_quorum_size_ = 1;
-        param.custom_election_quorum_size_ = 1;
-        s3.raftServer->update_params(param);
-    }
-    s3.fTimer->invoke( timer_task_type::election_timer );
-    CHK_TRUE( s3.raftServer->is_leader() );
     const uint64_t rejected_term = s3.raftServer->get_term();
     out_of_log_msg ool_msg;
     ool_msg.start_idx_of_leader_ = s3.raftServer->get_last_log_idx();
@@ -2789,9 +2623,7 @@ int invalid_leave_keeps_committed_removal_test() {
 
     // S1 commits logs with S2 and S4 only.
     for (size_t ii = 0; ii < 5; ++ii) {
-        std::string test_msg = "test" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("test" + std::to_string(ii));
         CHK_TRUE( s1.raftServer->append_entries( {msg} )->get_accepted() );
     }
     uint64_t s1_last_idx = s1.raftServer->get_last_log_idx();
@@ -2847,9 +2679,7 @@ int invalid_leave_keeps_committed_removal_test() {
     s3.fNet->makeReqFailAll( s2_addr );
     s3.fNet->makeReqFailAll( s4_addr );
     for (size_t ii = 0; ii < 3; ++ii) {
-        std::string test_msg = "invalid" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("invalid" + std::to_string(ii));
         CHK_TRUE( s3.raftServer->append_entries( {msg} )->get_accepted() );
         s3.fNet->makeReqFailAll( s1_addr );
         s3.fNet->makeReqFailAll( s2_addr );
@@ -2947,9 +2777,7 @@ int retry_join_after_rpc_error_test(bool log_sync) {
     if (log_sync) {
         // Committed entries S2 lacks: the join is followed by a log sync.
         for (size_t ii = 0; ii < 5; ++ii) {
-            std::string test_msg = "test" + std::to_string(ii);
-            ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-            msg->put(test_msg);
+            ptr<buffer> msg = make_test_msg("test" + std::to_string(ii));
             ptr< cmd_result< ptr<buffer> > > ret =
                 s1.raftServer->append_entries( {msg} );
             CHK_TRUE( ret->get_accepted() );

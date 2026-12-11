@@ -39,9 +39,7 @@ int append_logs(size_t num_appends,
     // Append messages asynchronously.
     std::list< ptr< cmd_result< ptr<buffer> > > > handlers;
     for (size_t ii = 0; ii < num_appends; ++ii) {
-        std::string test_msg = "test" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("test" + std::to_string(ii));
         ptr< cmd_result< ptr<buffer> > > ret =
             leader.raftServer->append_entries( {msg} );
         CHK_TRUE( ret->get_accepted() );
@@ -90,17 +88,14 @@ int add_new_joiner(RaftPkg& leader,
 }
 
 int basic_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-
     // Exclude s3 at first.
     std::vector<RaftPkg*> pkgs_old = {&s1, &s2};
     std::vector<RaftPkg*> pkgs_new = {&s1, &s2, &s3};
@@ -137,31 +132,20 @@ int basic_test() {
     CHK_FALSE( s2.raftServer->get_srv_config(3)->is_new_joiner() );
     CHK_FALSE( s3.raftServer->get_srv_config(3)->is_new_joiner() );
 
-    print_stats(pkgs_new);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 int initiate_vote_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(4);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    RaftPkg& s4 = c[4];
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
     std::string s4_addr = "S4";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    RaftPkg s4(f_base, 4, s4_addr);
-
     // Exclude s3 at first.
     std::vector<RaftPkg*> pkgs_quorum = {&s1, &s2};
     std::vector<RaftPkg*> pkgs_old = {&s1, &s2, &s3};
@@ -190,9 +174,7 @@ int initiate_vote_test() {
     // It should be able to commit even with 2 servers, as S4 is still new joiner.
     std::list< ptr< cmd_result< ptr<buffer> > > > handlers;
     for (size_t ii = 0; ii < NUM; ++ii) {
-        std::string test_msg = "test" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("test" + std::to_string(ii));
         ptr< cmd_result< ptr<buffer> > > ret =
             s1.raftServer->append_entries( {msg} );
         CHK_TRUE( ret->get_accepted() );
@@ -254,31 +236,20 @@ int initiate_vote_test() {
     CHK_TRUE( s3.raftServer->is_leader() );
     CHK_EQ(3, s2.raftServer->get_leader() );
 
-    print_stats(pkgs_new);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 int new_joiner_take_over_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(4);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    RaftPkg& s4 = c[4];
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
     std::string s4_addr = "S4";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    RaftPkg s4(f_base, 4, s4_addr);
-
     // Exclude s3 at first.
     std::vector<RaftPkg*> pkgs_quorum = {&s1, &s2};
     std::vector<RaftPkg*> pkgs_old = {&s1, &s2, &s3};
@@ -330,30 +301,18 @@ int new_joiner_take_over_test() {
         CHK_FALSE( ss->raftServer->get_srv_config(4)->is_new_joiner() );
     }
 
-    print_stats(pkgs_new);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 int learner_to_normal_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
 
     // Initialization callback: make S3 as a learner.
     auto init_cb = [&](RaftPkg* pp) {
@@ -410,26 +369,18 @@ int learner_to_normal_test() {
     CHK_GT(s3.fNet->getNumPendingReqs(s1_addr), 0);
     CHK_GT(s3.fNet->getNumPendingReqs(s2_addr), 0);
 
-    print_stats(pkgs);
+    c.shutdown();
 
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
 
     return 0;
 }
 
-
 int rejoin_with_committed_state_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
-
-    RaftPkg s1(f_base, 1, "S1");
-    RaftPkg s2(f_base, 2, "S2");
-    RaftPkg s3(f_base, 3, "S3");
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
     std::vector<RaftPkg*> remaining = {&s1, &s2};
 
     CHK_Z( launch_servers( pkgs ) );
@@ -450,9 +401,7 @@ int rejoin_with_committed_state_test() {
 
     auto commit_some = [&](size_t count) -> int {
         for (size_t ii = 0; ii < count; ++ii) {
-            std::string test_msg = "test" + std::to_string(ii);
-            ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-            msg->put(test_msg);
+            ptr<buffer> msg = make_test_msg("test" + std::to_string(ii));
             ptr< cmd_result< ptr<buffer> > > ret = s1.raftServer->append_entries( {msg} );
             CHK_TRUE( ret->get_accepted() );
             s1.fNet->execReqResp();
@@ -504,13 +453,11 @@ int rejoin_with_committed_state_test() {
     CHK_EQ( s1.raftServer->get_committed_log_idx(),
             s3.raftServer->get_committed_log_idx() );
 
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
     fake_executer_killer(&exec_args);
     hh.join();
     CHK_Z( hh.getResult() );
-    f_base->destroy();
+    c.shutdown();
+
     return 0;
 }
 
@@ -523,12 +470,10 @@ using namespace learner_new_joiner_test;
 // Retains all logs and pushes the snapshot out of reach so the join is served
 // from the LOG rather than from a snapshot -- that is the branch that was broken.
 int log_sync_with_async_snapshot_io_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
-
-    RaftPkg s1(f_base, 1, "S1");
-    RaftPkg s2(f_base, 2, "S2");
-    RaftPkg s3(f_base, 3, "S3");
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
     std::vector<RaftPkg*> pkgs_old = {&s1, &s2};
     std::vector<RaftPkg*> pkgs_new = {&s1, &s2, &s3};
 
@@ -550,9 +495,7 @@ int log_sync_with_async_snapshot_io_test() {
     }
 
     for (size_t ii = 0; ii < 10; ++ii) {
-        std::string test_msg = "test" + std::to_string(ii);
-        ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-        msg->put(test_msg);
+        ptr<buffer> msg = make_test_msg("test" + std::to_string(ii));
         ptr< cmd_result< ptr<buffer> > > ret = s1.raftServer->append_entries( {msg} );
         CHK_TRUE( ret->get_accepted() );
         s1.fNet->execReqResp();
@@ -579,28 +522,21 @@ int log_sync_with_async_snapshot_io_test() {
     CHK_NONNULL( s1.raftServer->get_srv_config(3).get() );
     CHK_GTEQ( s3.raftServer->get_last_log_idx(), leader_last - 1 );
 
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
     fake_executer_killer(&exec_args);
     hh.join();
     CHK_Z( hh.getResult() );
-    f_base->destroy();
     return 0;
 }
 
 int promotion_keeps_pending_user_ctx_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-
     // Exclude s3 at first.
     std::vector<RaftPkg*> pkgs_old = {&s1, &s2};
     std::vector<RaftPkg*> pkgs_new = {&s1, &s2, &s3};
@@ -655,31 +591,20 @@ int promotion_keeps_pending_user_ctx_test() {
         CHK_EQ( std::string("ctx"), pp->raftServer->get_user_ctx() );
     }
 
-    print_stats(pkgs_new);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 int promotion_waits_for_leave_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    FakeCluster c(4);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    RaftPkg& s4 = c[4];
 
     std::string s1_addr = "S1";
     std::string s2_addr = "S2";
     std::string s3_addr = "S3";
     std::string s4_addr = "S4";
-
-    RaftPkg s1(f_base, 1, s1_addr);
-    RaftPkg s2(f_base, 2, s2_addr);
-    RaftPkg s3(f_base, 3, s3_addr);
-    RaftPkg s4(f_base, 4, s4_addr);
-
     // Exclude s4 at first.
     std::vector<RaftPkg*> pkgs_old = {&s1, &s2, &s3};
     std::vector<RaftPkg*> pkgs_new = {&s1, &s2, &s3, &s4};
@@ -731,15 +656,6 @@ int promotion_waits_for_leave_test() {
         CHK_FALSE( pp->raftServer->get_srv_config(4)->is_new_joiner() );
     }
 
-    print_stats(pkgs_new);
-
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-    s4.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
@@ -761,10 +677,7 @@ static size_t deliver_to(RaftPkg& from, const std::string& to, size_t max) {
 }
 
 static ptr<raft_result> append_one(RaftPkg& leader) {
-    std::string test_msg = "test";
-    ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-    msg->put(test_msg);
-    return leader.raftServer->append_entries( {msg} );
+    return append_test_msg(leader);
 }
 
 // S1 makes S3 a learner and commits the change.
@@ -844,13 +757,11 @@ static bool is_s3_new_joiner(RaftPkg& s1) {
 // S3 is a learner, the server being removed or a new joiner, and receives a
 // snapshot. The commit quorum of S1 and S2 must not change.
 int non_voter_snapshot_keeps_commit_quorum_test(size_t kind) {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
-
-    RaftPkg s1(f_base, 1, "S1");
-    RaftPkg s2(f_base, 2, "S2");
-    RaftPkg s3(f_base, 3, "S3");
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     CHK_Z( launch_servers( pkgs ) );
     if (kind == NEW_JOINER) {
@@ -950,26 +861,17 @@ int non_voter_snapshot_keeps_commit_quorum_test(size_t kind) {
     CHK_EQ( kind == NEW_JOINER, is_s3_new_joiner(s1) );
     CHK_EQ( voter_snp_idx, s1.raftServer->get_target_committed_log_idx() );
 
-    fail_pending_requests(pkgs);
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 // S1 removes S3, a learner or a new joiner. S3 does not vote, so while S2
 // receives a snapshot, S1 commits alone before S3 has left.
 int non_voter_removal_keeps_snapshot_exclusion_test(size_t kind) {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
-
-    RaftPkg s1(f_base, 1, "S1");
-    RaftPkg s2(f_base, 2, "S2");
-    RaftPkg s3(f_base, 3, "S3");
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     CHK_Z( launch_servers( pkgs ) );
     if (kind == NEW_JOINER) {
@@ -1032,26 +934,17 @@ int non_voter_removal_keeps_snapshot_exclusion_test(size_t kind) {
             s1.raftServer->get_target_committed_log_idx() );
     CHK_TRUE( to_leave == s1.fNet->getSrvToLeave(s1.raftServer.get()) );
 
-    fail_pending_requests(pkgs);
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 // A learner, the server being removed or a new joiner that lags behind is
 // not a stale peer.
 int non_voter_is_not_a_stale_peer_test(size_t kind) {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
-
-    RaftPkg s1(f_base, 1, "S1");
-    RaftPkg s2(f_base, 2, "S2");
-    RaftPkg s3(f_base, 3, "S3");
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     CHK_Z( launch_servers( pkgs ) );
     if (kind == NEW_JOINER) {
@@ -1102,13 +995,6 @@ int non_voter_is_not_a_stale_peer_test(size_t kind) {
     CHK_EQ( kind == NEW_JOINER, is_s3_new_joiner(s1) );
     CHK_EQ( (size_t)1, s1.fNet->getNumStalePeers(s1.raftServer.get()) );
 
-    fail_pending_requests(pkgs);
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
@@ -1116,13 +1002,11 @@ int non_voter_is_not_a_stale_peer_test(size_t kind) {
 // new joiner whose state machine lags behind does not hold back the result
 // of a write, while a voter does.
 int non_voter_does_not_hold_back_result_test(size_t kind) {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
-
-    RaftPkg s1(f_base, 1, "S1");
-    RaftPkg s2(f_base, 2, "S2");
-    RaftPkg s3(f_base, 3, "S3");
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     CHK_Z( launch_servers( pkgs ) );
     if (kind == NEW_JOINER) {
@@ -1281,13 +1165,6 @@ int non_voter_does_not_hold_back_result_test(size_t kind) {
         s3.raftServer->resume_state_machine_execution();
     }
 
-    fail_pending_requests(pkgs);
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
@@ -1348,13 +1225,11 @@ static int launch_s1_s2_s3(RaftPkg& s1,
 // adjustment for two voters set, also after the parameters were read and
 // written back, and only once.
 int non_voter_does_not_keep_adjusted_quorum_test(size_t kind) {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
-
-    RaftPkg s1(f_base, 1, "S1");
-    RaftPkg s2(f_base, 2, "S2");
-    RaftPkg s3(f_base, 3, "S3");
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     CHK_Z( launch_s1_s2_s3(s1, s2, s3, kind) );
     CHK_Z( s2_adjusts_quorum_and_leads(s2) );
@@ -1381,11 +1256,6 @@ int non_voter_does_not_keep_adjusted_quorum_test(size_t kind) {
     } else {
         fail_pending_requests(pkgs);
     }
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
 
     return 0;
 }
@@ -1394,12 +1264,10 @@ int non_voter_does_not_keep_adjusted_quorum_test(size_t kind) {
 // leader (mode 0), or a commit and an election quorum of which at least one
 // is not 1, written over an automatic adjustment (modes 1 to 3).
 int hand_set_quorum_stays_test(size_t mode) {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
-
-    RaftPkg s1(f_base, 1, "S1");
-    RaftPkg s2(f_base, 2, "S2");
-    std::vector<RaftPkg*> pkgs = {&s1, &s2};
+    FakeCluster c(2);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -1424,25 +1292,16 @@ int hand_set_quorum_stays_test(size_t mode) {
     CHK_EQ( election_q[mode],
             leader.raftServer->get_current_params().custom_election_quorum_size_ );
 
-    fail_pending_requests(pkgs);
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
 // S2 leads with the adjusted quorum 1, and S3 is a learner. Once S2 makes
 // S3 a voter, the adjusted quorum does not stay for three voters.
 int adjusted_quorum_ends_when_voters_change_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
-
-    RaftPkg s1(f_base, 1, "S1");
-    RaftPkg s2(f_base, 2, "S2");
-    RaftPkg s3(f_base, 3, "S3");
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
 
     CHK_Z( launch_s1_s2_s3(s1, s2, s3, LEARNER) );
     CHK_Z( s2_adjusts_quorum_and_leads(s2) );
@@ -1472,13 +1331,6 @@ int adjusted_quorum_ends_when_voters_change_test() {
     CHK_EQ( 3, s2.fNet->getNumVotingMembers(s2.raftServer.get()) );
     CHK_EQ( 0, s2.raftServer->get_current_params().custom_commit_quorum_size_ );
     CHK_EQ( 0, s2.raftServer->get_current_params().custom_election_quorum_size_ );
-
-    fail_pending_requests(pkgs);
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
 
     return 0;
 }
