@@ -1900,13 +1900,19 @@ void raft_server::handle_append_entries_resp(resp_msg& resp) {
              reelection_timer_.get_us());
         leader_ = -1;
 
+        become_follower();
+
         // To avoid this node becomes next leader again, set timeout
         // value bigger than any others, just once at this time.
+        // `become_follower` arms the election timer, and it can set the
+        // timeout again itself (it switches off the slow member
+        // backpressure, which updates the parameters), so the long timeout
+        // is set and armed after it.
         rand_timeout_ = [this]() -> int32 {
             return this->ctx_->get_params()->election_timeout_upper_bound_ +
                    this->ctx_->get_params()->election_timeout_lower_bound_;
         };
-        become_follower();
+        restart_election_timer();
         update_rand_timeout();
 
         // Clear live flag to avoid pre-vote rejection.
