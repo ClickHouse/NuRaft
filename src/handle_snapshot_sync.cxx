@@ -757,36 +757,26 @@ void raft_server::handle_install_snapshot_resp_new_member(resp_msg& resp) {
     sync_log_to_new_srv(srv_to_join_->get_next_log_idx());
 }
 
-bool raft_server::handle_snapshot_sync_req(snapshot_sync_req& req, std::unique_lock<std::recursive_mutex>& guard) {
- const auto handle_install_failure = [&]
- {
+void raft_server::exit_on_snapshot_install_failure() {
     ctx_->state_mgr_->system_exit(raft_err::N13_snapshot_install_failed);
     _sys_exit(-1);
- };
+}
 
+bool raft_server::handle_snapshot_sync_req(snapshot_sync_req& req, std::unique_lock<std::recursive_mutex>& guard) {
  try {
     // if offset == 0, it is the first object.
     bool is_first_obj = (req.get_offset()) ? false : true;
     bool is_last_obj = req.is_done();
-    if (is_first_obj || is_last_obj) {
-        // INFO level: log only first and last object.
-        p_in("save snapshot (idx %" PRIu64 ", term %" PRIu64 ") offset 0x%" PRIx64
-             ", %s %s",
-             req.get_snapshot().get_last_log_idx(),
-             req.get_snapshot().get_last_log_term(),
-             req.get_offset(),
-             (is_first_obj) ? "first obj" : "",
-             (is_last_obj)  ? "last obj"  : "" );
-    } else {
-        // above DEBUG: log all.
-        p_db("save snapshot (idx %" PRIu64 ", term %" PRIu64 ") offset 0x%" PRIx64
-             ", %s %s",
-             req.get_snapshot().get_last_log_idx(),
-             req.get_snapshot().get_last_log_term(),
-             req.get_offset(),
-             (is_first_obj) ? "first obj" : "",
-             (is_last_obj)  ? "last obj"  : "" );
-    }
+    // The first and the last object at INFO level, the others at DEBUG.
+    int obj_log_lv = (is_first_obj || is_last_obj) ? L_INFO : L_DEBUG;
+    p_lv( obj_log_lv,
+          "save snapshot (idx %" PRIu64 ", term %" PRIu64 ") offset 0x%" PRIx64
+          ", %s %s",
+          req.get_snapshot().get_last_log_idx(),
+          req.get_snapshot().get_last_log_term(),
+          req.get_offset(),
+          (is_first_obj) ? "first obj" : "",
+          (is_last_obj)  ? "last obj"  : "" );
 
     cb_func::Param param(id_, leader_);
     param.ctx = &req;
@@ -839,181 +829,206 @@ bool raft_server::handle_snapshot_sync_req(snapshot_sync_req& req, std::unique_l
     }
 
     if (is_last_obj) {
-        ulong last_obj_save = ++last_snp_obj_saves_;
-
-        // let's pause committing in backgroud so it doesn't access logs
-        // while they are being compacted
-        guard.unlock();
-        snp_install_pauses_++;
-        size_t wait_count = 0;
-        while (!wait_for_state_machine_pause(500)) {
-            p_in("waiting for state machine pause before applying snapshot: count %zu",
-                 ++wait_count);
-        }
-        
-        guard.lock();
-
-        struct ExecAutoResume {
-            explicit ExecAutoResume(std::function<void()> func) : clean_func_(func) {}
-            ~ExecAutoResume() { clean_func_(); }
-            std::function<void()> clean_func_;
-        } exec_auto_resume([this](){
-            snp_install_pauses_--;
-            wake_up_sm_commit();
-        });
-
-        // `lock_` was released above, `shutdown()` may have run meanwhile.
-        if (stopping_) {
-            p_wn("server is shutting down, do not apply the snapshot");
-            return false;
-        }
-
-        if (req.get_snapshot().get_last_log_idx() <= quick_commit_index_) {
-            p_wn( "snapshot (idx %" PRIu64 ", term %" PRIu64 ") is already "
-                  "covered by current commit idx %" PRIu64 ", skip applying it",
-                  req.get_snapshot().get_last_log_idx(),
-                  req.get_snapshot().get_last_log_term(),
-                  quick_commit_index_.load() );
-            return true;
-        }
-
-        if (last_snp_obj_saves_ != last_obj_save || role_ != srv_role::follower) {
-            p_wn( "another snapshot's last object was saved after this one, or "
-                  "this server is not a follower anymore, skip applying snapshot "
-                  "(idx %" PRIu64 ", term %" PRIu64 ")",
-                  req.get_snapshot().get_last_log_idx(),
-                  req.get_snapshot().get_last_log_term() );
-            return false;
-        }
-
-        state_->set_receiving_snapshot(false);
-        ctx_->state_mgr_->save_state(*state_);
-        p_in("clear receiving snapshot flag");
-
-        p_in( "successfully receive a snapshot (idx %" PRIu64 " term %" PRIu64
-              ") from leader",
-              req.get_snapshot().get_last_log_idx(),
-              req.get_snapshot().get_last_log_term() );
-
-        // Raft keeps the log entries following the snapshot only if the log
-        // has an entry with the snapshot's last index and term.
-        ulong snp_idx = req.get_snapshot().get_last_log_idx();
-        ulong snp_term = req.get_snapshot().get_last_log_term();
-        bool discard = snp_idx < log_store_->next_slot() &&
-                       term_for_log(snp_idx) != snp_term;
-        bool log_ready = false;
-        if (!discard) {
-            log_ready = log_store_->compact(snp_idx);
-        } else {
-            ulong last_idx = log_store_->next_slot() - 1;
-            p_wn( "log entry %" PRIu64 " has term %" PRIu64 ", snapshot term %"
-                  PRIu64 ", will discard logs %" PRIu64 " - %" PRIu64,
-                  snp_idx, term_for_log(snp_idx), snp_term,
-                  log_store_->start_index(), last_idx );
-
-            // Roll back while the entries are still in the log, as the
-            // overwrite path in `handle_append_entries` does, and before
-            // `apply_snapshot`, where a state machine may re-apply its
-            // uncommitted entries after the snapshot (Keeper does).
-            fail_pending_follower_resps(cmd_result_code::TERM_MISMATCH);
-            rollback_log_range(snp_idx + 1, last_idx);
-            log_ready = log_store_->discard_all(snp_idx);
-        }
-
-        if (log_ready) {
-            // The log entries after the snapshot are not committed yet, so a
-            // config change is pending only if one of them is a config.
-            config_changing_ = false;
-            for (ulong idx = snp_idx + 1; idx < log_store_->next_slot(); ++idx) {
-                if (log_store_->is_conf(idx)) {
-                    config_changing_ = true;
-                    break;
-                }
-            }
-
-            // The state machine will not be able to commit anything before the
-            // snapshot is applied, so make this synchronously with election
-            // timer stopped as usually applying a snapshot may take a very
-            // long time
-            stop_election_timer();
-            p_in("successfully %s the log store, will now ask the "
-                 "statemachine to apply the snapshot",
-                 discard ? "discarded" : "compacted");
-            if (!state_machine_->apply_snapshot(req.get_snapshot())) {
-                // LCOV_EXCL_START
-                p_er("failed to apply the snapshot after log compacted, "
-                     "to ensure the safety, will shutdown the system");
-                ctx_->state_mgr_->system_exit(raft_err::N12_apply_snapshot_failed);
-                _sys_exit(-1);
-                return false;
-                // LCOV_EXCL_STOP
-            }
-
-            auto snap_conf = req.get_snapshot().get_last_config();
-            ptr<cluster_config> c_conf = get_config();
-            if (snap_conf->get_log_idx() > c_conf->get_log_idx()) {
-                ctx_->state_mgr_->save_config(*snap_conf);
-                reconfigure(snap_conf);
-                c_conf = get_config();
-            } else {
-                p_in("snapshot config idx %" PRIu64 " prev idx %" PRIu64
-                     " is not newer than "
-                     "current config idx %" PRIu64 " prev idx %" PRIu64
-                     ", will not apply it",
-                     snap_conf->get_log_idx(),
-                     snap_conf->get_prev_log_idx(),
-                     c_conf->get_log_idx(),
-                     c_conf->get_prev_log_idx());
-            }
-
-            precommit_index_ = req.get_snapshot().get_last_log_idx();
-            sm_commit_index_ = req.get_snapshot().get_last_log_idx();
-            quick_commit_index_ = req.get_snapshot().get_last_log_idx();
-            lagging_sm_target_index_ = req.get_snapshot().get_last_log_idx();
-
-            ctx_->state_mgr_->save_state(*state_);
-
-            ptr<snapshot> new_snp = cs_new<snapshot>
-                                    ( req.get_snapshot().get_last_log_idx(),
-                                      req.get_snapshot().get_last_log_term(),
-                                      c_conf,
-                                      req.get_snapshot().size(),
-                                      req.get_snapshot().get_type() );
-            set_last_snapshot(new_snp);
-
-            restart_election_timer();
-            p_in("snapshot idx %" PRIu64 " term %" PRIu64 " is successfully applied, "
-                 "log start %" PRIu64 " last idx %" PRIu64,
-                 new_snp->get_last_log_idx(),
-                 new_snp->get_last_log_term(),
-                 log_store_->start_index(),
-                 log_store_->next_slot() - 1);
-
-        } else {
-            // LCOV_EXCL_START
-            p_er("failed to %s the log store after a snapshot is received, "
-                 "to ensure the safety, will shutdown the system",
-                 discard ? "discard" : "compact");
-            handle_install_failure();
-            return false;
-            // LCOV_EXCL_STOP
-        }
+        return install_received_snapshot(req, guard);
     }
 
  } catch (const std::exception & e) {
     // LCOV_EXCL_START
     p_er("failed to handle snapshot installation due to error: %s", e.what());
-    handle_install_failure();
+    exit_on_snapshot_install_failure();
     return false;
     // LCOV_EXCL_STOP
  } catch (...) {
     // LCOV_EXCL_START
     p_er("failed to handle snapshot installation due to system errors");
-    handle_install_failure();
+    exit_on_snapshot_install_failure();
     return false;
     // LCOV_EXCL_STOP
  }
 
+    return true;
+}
+
+// The last object of a snapshot is saved: install the snapshot. `guard`
+// (`lock_`) is released while the state machine pauses its commit.
+bool raft_server::install_received_snapshot
+     ( snapshot_sync_req& req,
+       std::unique_lock<std::recursive_mutex>& guard )
+{
+    ulong save_seq = ++last_obj_save_seq_;
+
+    // let's pause committing in backgroud so it doesn't access logs
+    // while they are being compacted
+    guard.unlock();
+    snp_install_pauses_++;
+    size_t wait_count = 0;
+    while (!wait_for_state_machine_pause(500)) {
+        p_in("waiting for state machine pause before applying snapshot: count %zu",
+             ++wait_count);
+    }
+
+    guard.lock();
+
+    // Resumes the commit of the state machine when this function returns.
+    struct install_resume {
+        explicit install_resume(raft_server& srv) : srv_(srv) {}
+        ~install_resume() {
+            srv_.snp_install_pauses_--;
+            srv_.wake_up_sm_commit();
+        }
+        raft_server& srv_;
+    } resume(*this);
+
+    // `lock_` was released above, `shutdown()` may have run meanwhile.
+    if (stopping_) {
+        p_wn("server is shutting down, do not apply the snapshot");
+        return false;
+    }
+
+    if (req.get_snapshot().get_last_log_idx() <= quick_commit_index_) {
+        p_wn( "snapshot (idx %" PRIu64 ", term %" PRIu64 ") is already "
+              "covered by current commit idx %" PRIu64 ", skip applying it",
+              req.get_snapshot().get_last_log_idx(),
+              req.get_snapshot().get_last_log_term(),
+              quick_commit_index_.load() );
+        return true;
+    }
+
+    if (last_obj_save_seq_ != save_seq || role_ != srv_role::follower) {
+        p_wn( "another snapshot's last object was saved after this one, or "
+              "this server is not a follower anymore, skip applying snapshot "
+              "(idx %" PRIu64 ", term %" PRIu64 ")",
+              req.get_snapshot().get_last_log_idx(),
+              req.get_snapshot().get_last_log_term() );
+        return false;
+    }
+
+    state_->set_receiving_snapshot(false);
+    ctx_->state_mgr_->save_state(*state_);
+    p_in("clear receiving snapshot flag");
+
+    p_in( "successfully receive a snapshot (idx %" PRIu64 " term %" PRIu64
+          ") from leader",
+          req.get_snapshot().get_last_log_idx(),
+          req.get_snapshot().get_last_log_term() );
+
+    bool discarded = false;
+    if (!prepare_log_for_snapshot(req.get_snapshot(), discarded)) {
+        // LCOV_EXCL_START
+        p_er("failed to %s the log store after a snapshot is received, "
+             "to ensure the safety, will shutdown the system",
+             discarded ? "discard" : "compact");
+        exit_on_snapshot_install_failure();
+        return false;
+        // LCOV_EXCL_STOP
+    }
+    return apply_received_snapshot(req.get_snapshot(), discarded);
+}
+
+// Raft keeps the log entries following the snapshot only if the log has an
+// entry with the snapshot's last index and term. Compacts the log up to the
+// snapshot, or discards it all (`discarded`): then it first fails the pending
+// follower responses and rolls back the discarded entries. Then it recomputes
+// `config_changing_` from the entries after the snapshot. `false` if the log
+// store fails.
+bool raft_server::prepare_log_for_snapshot(snapshot& snp, bool& discarded) {
+    ulong snp_idx = snp.get_last_log_idx();
+    ulong snp_term = snp.get_last_log_term();
+    discarded = snp_idx < log_store_->next_slot() &&
+                term_for_log(snp_idx) != snp_term;
+    bool log_ready = false;
+    if (!discarded) {
+        log_ready = log_store_->compact(snp_idx);
+    } else {
+        ulong last_idx = log_store_->next_slot() - 1;
+        p_wn( "log entry %" PRIu64 " has term %" PRIu64 ", snapshot term %"
+              PRIu64 ", will discard logs %" PRIu64 " - %" PRIu64,
+              snp_idx, term_for_log(snp_idx), snp_term,
+              log_store_->start_index(), last_idx );
+
+        // Roll back while the entries are still in the log, as the
+        // overwrite path in `handle_append_entries` does, and before
+        // `apply_snapshot`, where a state machine may re-apply its
+        // uncommitted entries after the snapshot (Keeper does).
+        fail_pending_follower_resps(cmd_result_code::TERM_MISMATCH);
+        rollback_log_range(snp_idx + 1, last_idx);
+        log_ready = log_store_->discard_all(snp_idx);
+    }
+    if (!log_ready) return false;
+
+    // The log entries after the snapshot are not committed yet, so a
+    // config change is pending only if one of them is a config.
+    config_changing_ = false;
+    for (ulong idx = snp_idx + 1; idx < log_store_->next_slot(); ++idx) {
+        if (log_store_->is_conf(idx)) {
+            config_changing_ = true;
+            break;
+        }
+    }
+    return true;
+}
+
+// Applies the snapshot to the state machine, takes its config if it is newer
+// than the current one, and takes its last index as this server's commit
+// state. `discarded`: the log was discarded, for the log line.
+bool raft_server::apply_received_snapshot(snapshot& snp, bool discarded) {
+    // The state machine will not be able to commit anything before the
+    // snapshot is applied, so make this synchronously with election
+    // timer stopped as usually applying a snapshot may take a very
+    // long time
+    stop_election_timer();
+    p_in("successfully %s the log store, will now ask the "
+         "statemachine to apply the snapshot",
+         discarded ? "discarded" : "compacted");
+    if (!state_machine_->apply_snapshot(snp)) {
+        // LCOV_EXCL_START
+        p_er("failed to apply the snapshot after log compacted, "
+             "to ensure the safety, will shutdown the system");
+        ctx_->state_mgr_->system_exit(raft_err::N12_apply_snapshot_failed);
+        _sys_exit(-1);
+        return false;
+        // LCOV_EXCL_STOP
+    }
+
+    auto snap_conf = snp.get_last_config();
+    ptr<cluster_config> c_conf = get_config();
+    if (snap_conf->get_log_idx() > c_conf->get_log_idx()) {
+        ctx_->state_mgr_->save_config(*snap_conf);
+        reconfigure(snap_conf);
+        c_conf = get_config();
+    } else {
+        p_in("snapshot config idx %" PRIu64 " prev idx %" PRIu64
+             " is not newer than "
+             "current config idx %" PRIu64 " prev idx %" PRIu64
+             ", will not apply it",
+             snap_conf->get_log_idx(),
+             snap_conf->get_prev_log_idx(),
+             c_conf->get_log_idx(),
+             c_conf->get_prev_log_idx());
+    }
+
+    precommit_index_ = snp.get_last_log_idx();
+    sm_commit_index_ = snp.get_last_log_idx();
+    quick_commit_index_ = snp.get_last_log_idx();
+    lagging_sm_target_index_ = snp.get_last_log_idx();
+
+    ctx_->state_mgr_->save_state(*state_);
+
+    ptr<snapshot> new_snp = cs_new<snapshot>
+                            ( snp.get_last_log_idx(),
+                              snp.get_last_log_term(),
+                              c_conf,
+                              snp.size(),
+                              snp.get_type() );
+    set_last_snapshot(new_snp);
+
+    restart_election_timer();
+    p_in("snapshot idx %" PRIu64 " term %" PRIu64 " is successfully applied, "
+         "log start %" PRIu64 " last idx %" PRIu64,
+         new_snp->get_last_log_idx(),
+         new_snp->get_last_log_term(),
+         log_store_->start_index(),
+         log_store_->next_slot() - 1);
     return true;
 }
 

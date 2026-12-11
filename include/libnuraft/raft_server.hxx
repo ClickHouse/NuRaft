@@ -1216,6 +1216,12 @@ protected:
 
     bool handle_snapshot_sync_req(snapshot_sync_req& req,
                                   std::unique_lock<std::recursive_mutex>& guard);
+    // `system_exit` with `N13_snapshot_install_failed`.
+    void exit_on_snapshot_install_failure();
+    bool install_received_snapshot(snapshot_sync_req& req,
+                                   std::unique_lock<std::recursive_mutex>& guard);
+    bool prepare_log_for_snapshot(snapshot& snp, bool& discarded);
+    bool apply_received_snapshot(snapshot& snp, bool discarded);
 
     // Sets `code` as the result of every append that waits for the log store.
     void fail_pending_follower_resps(cmd_result_code code);
@@ -1252,6 +1258,8 @@ protected:
                       ptr<req_msg>& msg,
                       rpc_handler& m_handler,
                       bool streaming = false);
+    // `true` if `p` is the object in `peers_` for its server.
+    bool is_current_peer(const ptr<peer>& p) const;
     bool is_stale_rpc_result(ptr<resp_msg>& resp, ptr<rpc_exception>& err);
     bool is_resp_from_other_server(ptr<resp_msg>& resp);
     void handle_peer_resp(ptr<resp_msg>& resp, ptr<rpc_exception>& err);
@@ -1307,6 +1315,9 @@ protected:
     bool snapshot_and_compact(ulong committed_idx, bool forced_creation = false);
     bool update_term(ulong term);
     void drop_unfinished_snapshot_transfer();
+    // The term has changed: no vote and no election round in it yet, and no
+    // unfinished snapshot transfer of an earlier term.
+    void reset_term_state();
     void reconfigure(const ptr<cluster_config>& new_config);
     void update_target_priority();
     void decay_target_priority();
@@ -1418,6 +1429,11 @@ protected:
 
     // `fail_auto_fwd_reqs` with `CANCELLED`. Hold no lock.
     size_t cancel_auto_fwd_reqs(const std::list<auto_fwd_req_resp>& reqs);
+
+    // The queue is shared by all packages, and a client in use pops it when
+    // it is released. Fails the queued requests with `NOT_LEADER` only if no
+    // client is in use, and returns their number. Hold no lock.
+    size_t fail_auto_fwd_reqs_without_client();
 
     void set_config(const ptr<cluster_config>& new_config);
     ptr<snapshot> get_last_snapshot() const;
@@ -1821,9 +1837,11 @@ protected:
     std::atomic<ulong> et_cnt_receiving_snapshot_;
 
     /**
-     * Number of saved last snapshot objects, protected by `lock_`.
+     * Number of the last saved last snapshot object, protected by `lock_`.
+     * An install whose number is not the current one when it takes `lock_`
+     * again was superseded by a later last object.
      */
-    ulong last_snp_obj_saves_;
+    ulong last_obj_save_seq_;
 
     /**
      * (Read-only)

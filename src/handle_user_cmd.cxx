@@ -456,8 +456,20 @@ ptr< cmd_result< ptr<buffer> > > raft_server::send_msg_to_leader
     return presult;
 }
 
+namespace {
+
 // The new client whose first `send` in `auto_fwd_release_rpc_cli` runs on this thread.
-static thread_local const rpc_client* replacement_in_send = nullptr;
+thread_local const rpc_client* replacement_in_send = nullptr;
+
+// Sets `replacement_in_send` to `cli` for its scope.
+struct replacement_send_scope {
+    explicit replacement_send_scope(const rpc_client* cli)
+        : prev_(replacement_in_send) { replacement_in_send = cli; }
+    ~replacement_send_scope() { replacement_in_send = prev_; }
+    const rpc_client* prev_;
+};
+
+} // namespace
 
 void raft_server::auto_fwd_release_rpc_cli( ptr<auto_fwd_pkg> cur_pkg,
                                             ptr<rpc_client> rpc_cli )
@@ -515,30 +527,12 @@ void raft_server::auto_fwd_release_rpc_cli( ptr<auto_fwd_pkg> cur_pkg,
             }
             if (!rpc_cli) {
                 l.unlock();
-                // The queue is shared by all packages, and a client in use pops
-                // it when it is released, so it fails only if none is in use.
-                std::list<auto_fwd_req_resp> failed_reqs;
-                {   auto_lock(rpc_clients_lock_);
-                    std::vector<std::unique_lock<std::mutex>> pkg_locks;
-                    bool client_in_use = false;
-                    for (auto& entry: auto_fwd_pkgs_) {
-                        pkg_locks.emplace_back(entry.second->lock_);
-                        if (!entry.second->rpc_client_in_use_.empty()) {
-                            client_in_use = true;
-                            break;
-                        }
-                    }
-                    if (!client_in_use) {
-                        failed_reqs = take_auto_fwd_reqs();
-                    }
+                size_t num_failed = fail_auto_fwd_reqs_without_client();
+                if (num_failed) {
+                    p_wn( "no client to leader %d (current leader %d), "
+                          "%zu waiting requests failed",
+                          cur_pkg->leader_id_, leader_.load(), num_failed );
                 }
-                if (failed_reqs.empty()) return;
-                // These requests were never sent.
-                size_t num_failed = fail_auto_fwd_reqs
-                    (failed_reqs, cmd_result_code::NOT_LEADER, nullptr);
-                p_wn( "no client to leader %d (current leader %d), "
-                      "%zu waiting requests failed",
-                      cur_pkg->leader_id_, leader_.load(), num_failed );
                 return;
             }
             cur_pkg->rpc_client_in_use_.insert(rpc_cli);
@@ -564,12 +558,8 @@ void raft_server::auto_fwd_release_rpc_cli( ptr<auto_fwd_pkg> cur_pkg,
             // Should be unlocked before calling `send`, as resp handler can be
             // invoked in the same thread in case of error.
             l.unlock();
-            struct send_marker {
-                explicit send_marker(const rpc_client* cli)
-                    : prev_(replacement_in_send) { replacement_in_send = cli; }
-                ~send_marker() { replacement_in_send = prev_; }
-                const rpc_client* prev_;
-            } marker(replaced ? rpc_cli.get() : replacement_in_send);
+            replacement_send_scope marker
+                ( replaced ? rpc_cli.get() : replacement_in_send );
             rpc_cli->send(entry.req, handler, params->auto_forwarding_req_timeout_);
 
         } else {
@@ -614,6 +604,26 @@ size_t raft_server::fail_auto_fwd_reqs(const std::list<auto_fwd_req_resp>& reqs,
         ee.resp->set_result(no_ctx, ee_err, code);
     }
     return reqs.size();
+}
+
+size_t raft_server::fail_auto_fwd_reqs_without_client() {
+    std::list<auto_fwd_req_resp> failed_reqs;
+    {   auto_lock(rpc_clients_lock_);
+        std::vector<std::unique_lock<std::mutex>> pkg_locks;
+        bool client_in_use = false;
+        for (auto& entry: auto_fwd_pkgs_) {
+            pkg_locks.emplace_back(entry.second->lock_);
+            if (!entry.second->rpc_client_in_use_.empty()) {
+                client_in_use = true;
+                break;
+            }
+        }
+        if (!client_in_use) {
+            failed_reqs = take_auto_fwd_reqs();
+        }
+    }
+    // These requests were never sent.
+    return fail_auto_fwd_reqs(failed_reqs, cmd_result_code::NOT_LEADER, nullptr);
 }
 
 std::list<raft_server::auto_fwd_req_resp> raft_server::take_auto_fwd_reqs() {

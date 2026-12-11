@@ -134,7 +134,7 @@ struct Cluster {
     void end_window(uint64_t window_ms) {
         uint64_t past_us =
             timer_helper::get_timeofday_us() - (window_ms + 60000) * 1000;
-        peer2()->set_long_pause_window_start_us(past_us);
+        peer2()->long_pause().set_window_start_us(past_us);
     }
 
     // S1 steps down and leads again: `become_leader()` runs on the same
@@ -210,12 +210,12 @@ int budget_per_window_test() {
     CHK_Z( c.tick(1) );
     CHK_EQ( c.limit, c.count(SKIPPED) );
     CHK_EQ( 1, c.count(SUPPRESSED) );
-    CHK_TRUE( c.peer2()->is_long_pause_suppressed() );
+    CHK_TRUE( c.peer2()->long_pause().is_suppressed() );
 
     CHK_Z( c.tick(1000) );
     CHK_EQ( c.limit, c.count(SKIPPED) );
     CHK_EQ( 1, c.count(SUPPRESSED) );
-    CHK_EQ( c.limit, c.peer2()->get_long_puase_warnings() );
+    CHK_EQ( c.limit, c.peer2()->long_pause().warnings() );
 
     c.finish();
     return 0;
@@ -237,16 +237,16 @@ int window_refill_test() {
     CHK_EQ( 2 * c.limit, c.count(SKIPPED) );
     CHK_EQ( 1, c.count(SUPPRESSED) );
     CHK_EQ( 0, c.count(RECOVERED) );
-    CHK_TRUE( c.peer2()->is_long_pause_suppressed() );
+    CHK_TRUE( c.peer2()->long_pause().is_suppressed() );
 
     CHK_Z( c.tick(1) );
     CHK_EQ( 2 * c.limit, c.count(SKIPPED) );
 
     CHK_Z( c.fast_reply() );
     CHK_EQ( 1, c.count(RECOVERED) );
-    CHK_FALSE( c.peer2()->is_long_pause_suppressed() );
+    CHK_FALSE( c.peer2()->long_pause().is_suppressed() );
     // The reply does not refill the budget.
-    CHK_EQ( c.limit, c.peer2()->get_long_puase_warnings() );
+    CHK_EQ( c.limit, c.peer2()->long_pause().warnings() );
 
     CHK_Z( c.fast_reply() );
     CHK_EQ( 1, c.count(RECOVERED) );
@@ -280,7 +280,7 @@ int slow_reply_test() {
         std::chrono::milliseconds(2 * STALL_HB_MS) );
     CHK_TRUE( c.s1.fNet->handleRespFrom(S2_ADDR) );
     CHK_EQ( 0, c.count(RECOVERED) );
-    CHK_TRUE( c.peer2()->is_long_pause_suppressed() );
+    CHK_TRUE( c.peer2()->long_pause().is_suppressed() );
 
     c.finish();
     return 0;
@@ -297,8 +297,8 @@ int reconnect_test() {
     CHK_EQ( 1, c.count(SUPPRESSED) );
 
     CHK_TRUE( c.s1.fNet->forceRecreatePeerRpc(c.s1.raftServer.get(), 2) );
-    CHK_TRUE( c.peer2()->is_long_pause_suppressed() );
-    CHK_EQ( c.limit, c.peer2()->get_long_puase_warnings() );
+    CHK_TRUE( c.peer2()->long_pause().is_suppressed() );
+    CHK_EQ( c.limit, c.peer2()->long_pause().warnings() );
 
     CHK_Z( c.fast_reply() );
     CHK_EQ( 1, c.count(RECOVERED) );
@@ -349,7 +349,7 @@ int zero_limit_test() {
 
     CHK_Z( c.fast_reply() );
     CHK_EQ( 0, c.count(RECOVERED) );
-    CHK_FALSE( c.peer2()->is_long_pause_suppressed() );
+    CHK_FALSE( c.peer2()->long_pause().is_suppressed() );
 
     c.finish();
     return 0;
@@ -371,7 +371,7 @@ int silent_after_recovery_test() {
     CHK_Z( c.tick(10) );
     CHK_EQ( c.limit, c.count(SKIPPED) );
     CHK_EQ( 1, c.count(SUPPRESSED) );
-    CHK_FALSE( c.peer2()->is_long_pause_suppressed() );
+    CHK_FALSE( c.peer2()->long_pause().is_suppressed() );
 
     CHK_Z( c.fast_reply() );
     CHK_EQ( 1, c.count(RECOVERED) );
@@ -381,7 +381,7 @@ int silent_after_recovery_test() {
     CHK_Z( c.tick(c.limit + 1) );
     CHK_EQ( 2 * c.limit, c.count(SKIPPED) );
     CHK_EQ( 2, c.count(SUPPRESSED) );
-    CHK_TRUE( c.peer2()->is_long_pause_suppressed() );
+    CHK_TRUE( c.peer2()->long_pause().is_suppressed() );
     CHK_Z( c.fast_reply() );
     CHK_EQ( 2, c.count(RECOVERED) );
 
@@ -401,8 +401,8 @@ int leadership_change_fresh_budget_test() {
     CHK_EQ( 1, c.count(SUPPRESSED) );
 
     CHK_Z( c.change_leadership() );
-    CHK_FALSE( c.peer2()->is_long_pause_suppressed() );
-    CHK_EQ( 0, c.peer2()->get_long_puase_warnings() );
+    CHK_FALSE( c.peer2()->long_pause().is_suppressed() );
+    CHK_EQ( 0, c.peer2()->long_pause().warnings() );
     CHK_EQ( c.limit, c.count(SKIPPED) );
 
     c.set_hb(STALL_HB_MS);
@@ -415,7 +415,7 @@ int leadership_change_fresh_budget_test() {
     CHK_Z( c.tick(1) );
     CHK_EQ( 2 * c.limit, c.count(SKIPPED) );
     CHK_EQ( 2, c.count(SUPPRESSED) );
-    CHK_TRUE( c.peer2()->is_long_pause_suppressed() );
+    CHK_TRUE( c.peer2()->long_pause().is_suppressed() );
     CHK_EQ( 0, c.count(RECOVERED) );
 
     c.finish();
@@ -493,14 +493,14 @@ int stream_mode_late_reply_test() {
     CHK_TRUE( c.s1.fNet->delieverReqTo(S2_ADDR) );
     CHK_TRUE( c.s1.fNet->handleRespFrom(S2_ADDR) );
     CHK_EQ( 0, c.count(RECOVERED) );
-    CHK_TRUE( p2->is_long_pause_suppressed() );
+    CHK_TRUE( p2->long_pause().is_suppressed() );
 
     std::this_thread::sleep_for(
         std::chrono::milliseconds(2 * STALL_HB_MS) );
     CHK_TRUE( c.s1.fNet->delieverReqTo(S2_ADDR) );
     CHK_TRUE( c.s1.fNet->handleRespFrom(S2_ADDR) );
     CHK_EQ( 0, c.count(RECOVERED) );
-    CHK_TRUE( p2->is_long_pause_suppressed() );
+    CHK_TRUE( p2->long_pause().is_suppressed() );
 
     CHK_Z( c.fast_reply() );
     CHK_EQ( 1, c.count(RECOVERED) );
