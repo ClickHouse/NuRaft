@@ -12,7 +12,7 @@ function(unit_test)
     endif()
 
     add_executable(${arg_NAME} ${arg_SOURCES})
-    target_link_libraries(${arg_NAME} ${LIBRARY_NAME})
+    target_link_libraries(${arg_NAME} ${LIBRARY_NAME} ${LIBEXECINFO})
     add_dependencies(${arg_NAME} build_ssl_key)
     if(NOT arg_SKIP)
         add_test(NAME ${arg_NAME}

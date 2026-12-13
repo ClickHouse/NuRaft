@@ -611,7 +611,7 @@ static VOID_UNUSED reset_log_files() {
     std::stringstream ss;
     ss << "srv*.log* ";
 
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
     std::string cmd = "rm -f base.log " + ss.str() + "2> /dev/null";
     FILE* fp = popen(cmd.c_str(), "r");
     int r = pclose(fp);
