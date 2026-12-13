@@ -98,7 +98,7 @@ void raft_server::commit(ulong target_idx) {
 
 void raft_server::commit_in_bg() {
     std::string thread_name = "nuraft_commit";
-#ifdef __linux__
+#if defined(__linux__) || defined(__FreeBSD__)
     pthread_setname_np(pthread_self(), thread_name.c_str());
 #elif __APPLE__
     pthread_setname_np(thread_name.c_str());

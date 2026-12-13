@@ -277,7 +277,7 @@ void nuraft_global_mgr::request_commit(ptr<raft_server> server) {
 
 void nuraft_global_mgr::commit_worker_loop(ptr<worker_handle> handle) {
     std::string thread_name = "nuraft_g_c" + std::to_string(handle->id_);
-#ifdef __linux__
+#if defined(__linux__) || defined(__FreeBSD__)
     pthread_setname_np(pthread_self(), thread_name.c_str());
 #elif __APPLE__
     pthread_setname_np(thread_name.c_str());
@@ -353,7 +353,7 @@ void nuraft_global_mgr::commit_worker_loop(ptr<worker_handle> handle) {
 
 void nuraft_global_mgr::append_worker_loop(ptr<worker_handle> handle) {
     std::string thread_name = "nuraft_g_a" + std::to_string(handle->id_);
-#ifdef __linux__
+#if defined(__linux__) || defined(__FreeBSD__)
     pthread_setname_np(pthread_self(), thread_name.c_str());
 #elif __APPLE__
     pthread_setname_np(thread_name.c_str());

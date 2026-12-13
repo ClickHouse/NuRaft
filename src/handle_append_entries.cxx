@@ -139,7 +139,7 @@ const static int32 APPEND_ENTRIES_SAME_START_THROTTLE_THRESHOLD = 5;
 
 void raft_server::append_entries_in_bg() {
     std::string thread_name = "nuraft_append";
-#ifdef __linux__
+#if defined(__linux__) || defined(__FreeBSD__)
     pthread_setname_np(pthread_self(), thread_name.c_str());
 #elif __APPLE__
     pthread_setname_np(thread_name.c_str());
