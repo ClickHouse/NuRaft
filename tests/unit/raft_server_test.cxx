@@ -7111,6 +7111,83 @@ int tracked_write_committed_during_append_test(bool use_global_mgr) {
     return 0;
 }
 
+int async_write_committed_during_append_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    // S1 commits and applies the write inside its `AppendLogs` callback.
+    ulong idx = 0;
+    bool commit_in_append = false;
+    int in_append_logs_rc = -1;
+    auto commit_on_s1 = [&]() -> int {
+        for (size_t ii = 0; ii < 3; ++ii) {
+            if (s1.raftServer->get_target_committed_log_idx() == idx) {
+                break;
+            }
+            s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+            CHK_TRUE( s1.fNet->execReqResp() );
+        }
+        CHK_EQ( idx, s1.raftServer->get_target_committed_log_idx() );
+        CHK_Z( wait_for_sm_exec({&s1}, COMMIT_TIMEOUT_SEC) );
+        CHK_EQ( idx, s1.raftServer->get_committed_log_idx() );
+        return 0;
+    };
+    cb_func::func_type cb = [&](cb_func::Type type, cb_func::Param* param) {
+        if (type == cb_func::Type::AppendLogs && commit_in_append) {
+            commit_in_append = false;
+            in_append_logs_rc = commit_on_s1();
+        }
+        return cb_default(type, param);
+    };
+
+    TestSuite::GcFunc teardown([&]() {
+        for (RaftPkg* pp: pkgs) {
+            if (pp->raftServer) pp->raftServer->shutdown();
+        }
+        f_base->destroy();
+    });
+
+    CHK_Z( launch_servers( pkgs, nullptr, false, cb ) );
+    CHK_Z( make_group( pkgs ) );
+
+    for (auto& entry: pkgs) {
+        RaftPkg* pp = entry;
+        raft_params param = pp->raftServer->get_current_params();
+        param.locking_method_type_ = raft_params::dual_mutex;
+        param.return_method_ = raft_params::async_handler;
+        pp->raftServer->update_params(param);
+    }
+
+    idx = s1.raftServer->get_last_log_idx() + 1;
+    std::string test_msg = "test";
+    ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
+    msg->put(test_msg);
+    commit_in_append = true;
+    ptr< cmd_result< ptr<buffer> > > ret =
+        s1.raftServer->append_entries( {msg} );
+    CHK_FALSE( commit_in_append );
+    CHK_Z( in_append_logs_rc );
+    CHK_TRUE( ret->get_accepted() );
+    CHK_TRUE( ret->has_result() );
+    CHK_EQ( cmd_result_code::OK, ret->get_result_code() );
+    CHK_NONNULL( ret->get().get() );
+
+    // Nothing holds the result once the client drops it.
+    ret.reset();
+    CHK_NULL( s1.getTestSm()->getHeldCommitResult(idx).get() );
+
+    return 0;
+}
+
 // `mode` bit 0: S1 applies the write before its callback aborts it.
 // Bit 1: with `track_peers_sm_commit_idx_`.
 // Bit 2: the callback throws instead of returning `ReturnNull`.
@@ -8476,6 +8553,9 @@ int main(int argc, char** argv) {
     ts.doTest( "tracked write committed during append test",
                tracked_write_committed_during_append_test,
                TestRange<bool>({false, true}) );
+
+    ts.doTest( "async write committed during append test",
+               async_write_committed_during_append_test );
 
     ts.doTest( "append logs abort releases result test",
                append_logs_abort_releases_result_test,
