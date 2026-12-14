@@ -28,6 +28,7 @@ limitations under the License.
 #include <algorithm>
 #include <iterator>
 #include <set>
+#include <stdexcept>
 #include <stdio.h>
 #include <string>
 
@@ -7110,7 +7111,13 @@ int tracked_write_committed_during_append_test(bool use_global_mgr) {
     return 0;
 }
 
-int append_logs_abort_releases_result_test(bool commit_before_abort) {
+// `mode` bit 0: S1 applies the write before its callback aborts it.
+// Bit 1: with `track_peers_sm_commit_idx_`.
+// Bit 2: the callback throws instead of returning `ReturnNull`.
+int append_logs_abort_releases_result_test(int mode) {
+    const bool commit_before_abort = mode & 1;
+    const bool track_sm_commit = mode & 2;
+    const bool throw_in_callback = mode & 4;
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
 
@@ -7139,13 +7146,16 @@ int append_logs_abort_releases_result_test(bool commit_before_abort) {
         return 0;
     };
 
-    // S1's `AppendLogs` callback of the write returns `ReturnNull`.
+    // S1's `AppendLogs` callback of the write aborts it.
     bool abort_append = false;
     int in_append_logs_rc = -1;
     cb_func::func_type cb = [&](cb_func::Type type, cb_func::Param* param) {
         if (type == cb_func::Type::AppendLogs && abort_append) {
             abort_append = false;
             in_append_logs_rc = commit_before_abort ? commit_on_s1() : 0;
+            if (throw_in_callback) {
+                throw std::runtime_error("AppendLogs aborts the write");
+            }
             return cb_func::ReturnCode::ReturnNull;
         }
         return cb_default(type, param);
@@ -7166,7 +7176,21 @@ int append_logs_abort_releases_result_test(bool commit_before_abort) {
         raft_params param = pp->raftServer->get_current_params();
         param.locking_method_type_ = raft_params::dual_mutex;
         param.return_method_ = raft_params::blocking;
+        param.track_peers_sm_commit_idx_ = track_sm_commit;
         pp->raftServer->update_params(param);
+    }
+
+    ptr<peer> s2_peer = s1.fNet->getPeer(s1.raftServer.get(), s2.myId);
+    ptr<peer> s3_peer = s1.fNet->getPeer(s1.raftServer.get(), s3.myId);
+    CHK_NONNULL( s2_peer.get() );
+    CHK_NONNULL( s3_peer.get() );
+    if (track_sm_commit) {
+        // S2 and S3 report their state machine commit index, so that the
+        // notify target stays below the write until they apply it.
+        s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+        CHK_TRUE( s1.fNet->execReqResp() );
+        CHK_GT( s2_peer->get_sm_committed_idx(), (uint64_t)0 );
+        CHK_GT( s3_peer->get_sm_committed_idx(), (uint64_t)0 );
     }
 
     idx = s1.raftServer->get_last_log_idx() + 1;
@@ -7174,17 +7198,59 @@ int append_logs_abort_releases_result_test(bool commit_before_abort) {
     ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
     msg->put(test_msg);
     abort_append = true;
-    ptr< cmd_result< ptr<buffer> > > ret =
-        s1.raftServer->append_entries( {msg} );
+    ptr< cmd_result< ptr<buffer> > > ret;
+    bool thrown = false;
+    try {
+        ret = s1.raftServer->append_entries( {msg} );
+    } catch (const std::runtime_error&) {
+        thrown = true;
+    }
     CHK_FALSE( abort_append );
     CHK_Z( in_append_logs_rc );
-    CHK_EQ( cmd_result_code::BAD_REQUEST, ret->get_result_code() );
+    CHK_EQ( throw_in_callback, thrown );
+    if (!throw_in_callback) {
+        CHK_EQ( cmd_result_code::BAD_REQUEST, ret->get_result_code() );
+    }
     if (!commit_before_abort) {
         CHK_Z( commit_on_s1() );
     }
-
-    // Nobody waits for the result, so nothing holds it once it is applied.
     CHK_NONNULL( s1.getTestSm()->getData(idx).get() );
+
+    if (track_sm_commit && !commit_before_abort) {
+        // The commit keeps the result for the scan.
+        CHK_NONNULL( s1.getTestSm()->getHeldCommitResult(idx).get() );
+
+        // S2 and S3 apply the write and report it, so that the scan passes it.
+        for (size_t ii = 0; ii < 3; ++ii) {
+            if (s2.raftServer->get_target_committed_log_idx() == idx &&
+                s3.raftServer->get_target_committed_log_idx() == idx) {
+                break;
+            }
+            s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+            CHK_TRUE( s1.fNet->execReqResp() );
+        }
+        CHK_EQ( idx, s2.raftServer->get_target_committed_log_idx() );
+        CHK_EQ( idx, s3.raftServer->get_target_committed_log_idx() );
+        CHK_Z( wait_for_sm_exec({&s2, &s3}, COMMIT_TIMEOUT_SEC) );
+        for (size_t ii = 0; ii < 3; ++ii) {
+            if (s2_peer->get_sm_committed_idx() == idx &&
+                s3_peer->get_sm_committed_idx() == idx) {
+                break;
+            }
+            s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+            CHK_TRUE( s1.fNet->execReqResp() );
+        }
+        CHK_EQ( idx, s2_peer->get_sm_committed_idx() );
+        CHK_EQ( idx, s3_peer->get_sm_committed_idx() );
+
+        // The scan runs in S1's commit thread.
+        TestSuite::Timer timer(COMMIT_TIMEOUT_SEC * 1000);
+        while (s1.getTestSm()->getHeldCommitResult(idx) && !timer.timeout()) {
+            TestSuite::sleep_ms(10);
+        }
+    }
+
+    // Nobody waits for the result, so nothing holds it once it is erased.
     CHK_NULL( s1.getTestSm()->getHeldCommitResult(idx).get() );
 
     return 0;
@@ -8413,7 +8479,7 @@ int main(int argc, char** argv) {
 
     ts.doTest( "append logs abort releases result test",
                append_logs_abort_releases_result_test,
-               TestRange<bool>({false, true}) );
+               TestRange<int>({0, 1, 2, 3, 4, 5, 6, 7}) );
 
     ts.doTest( "async append handler cancel test",
                async_append_handler_cancel_test );

@@ -425,8 +425,8 @@ int async_append_handler_with_order_inversion_test() {
         pp->raftServer->update_params(param);
     }
 
-    // Set debugging parameter to inject sleep so as to mimic the thread
-    // execution order inversion.
+    // Set debugging parameter to inject sleep after the result is registered,
+    // so that the write is committed before `append_entries` returns.
     debugging_options::get_instance().handle_cli_req_sleep_us_ =
         RaftAsioPkg::HEARTBEAT_MS * 1500;
 
