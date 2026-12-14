@@ -7776,10 +7776,10 @@ int shutdown_cancels_tracked_result_handler_write_test() {
     std::thread writer;
     bool s1_stopped = false;
 
-    // Holds the armed write after its log append, before its result is
+    // Holds the armed write before its log append, so before its result is
     // registered, until `shutdown` has dropped the pending results.
     auto hold_write = [&](cb_func::Type t, cb_func::Param* p) -> cb_func::ReturnCode {
-        if (t == cb_func::Type::AppendLogs && hook_armed.exchange(false)) {
+        if (t == cb_func::Type::PreAppendLogLeader && hook_armed.exchange(false)) {
             in_window = true;
             ea_in_window.invoke();
             ea_dropped.wait_ms(COMMIT_TIMEOUT_SEC * 1000);
