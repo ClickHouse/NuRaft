@@ -902,26 +902,11 @@ int learner_designated_as_yield_successor_test() {
 // Delivers a leadership takeover request from `src` to `dst` in `term`,
 // as a resigning leader sends it.
 static int send_leadership_takeover(RaftPkg& src, RaftPkg& dst, ulong term) {
-    ptr<req_msg> req = cs_new<req_msg>
-                       ( term,
-                         msg_type::custom_notification_request,
-                         src.myId,
-                         dst.myId,
-                         src.raftServer->get_last_log_term(),
-                         src.raftServer->get_last_log_idx(),
-                         src.raftServer->get_committed_log_idx() );
-    ptr<custom_notification_msg> custom_noti =
-        cs_new<custom_notification_msg>
-        ( custom_notification_msg::leadership_takeover );
-    req->log_entries().push_back
-        ( cs_new<log_entry>(0, custom_noti->serialize(), log_val_type::custom) );
-
-    rpc_handler ignore_response =
-        [](ptr<resp_msg>&, ptr<rpc_exception>&) { return 0; };
-    src.fNet->findClient(dst.myEndpoint)->send(req, ignore_response);
-    CHK_TRUE( src.fNet->delieverReqTo(dst.myEndpoint) );
-    CHK_TRUE( src.fNet->handleRespFrom(dst.myEndpoint) );
-    return 0;
+    return deliver_by_hand(
+        src, dst,
+        make_notification_req( src, dst, term,
+                               custom_notification_msg::leadership_takeover,
+                               nullptr, true ) );
 }
 
 int learner_ignores_leadership_takeover_test() {

@@ -1188,9 +1188,7 @@ int join_snapshot_resp_before_io_batch_ends_test() {
     // removes it from its own queue, so the test thread touches the fake
     // network only after that.
     auto wait_for_io_thread = [&]() {
-        for (size_t ii = 0; ii < 1000 && io_queue_has_s5(); ++ii) {
-            TestSuite::sleep_ms(10);
-        }
+        wait_until( [&]() -> bool { return !( io_queue_has_s5() ); }, 10000 );
         return io_queue_has_s5() ? -1 : 0;
     };
 
@@ -1204,9 +1202,7 @@ int join_snapshot_resp_before_io_batch_ends_test() {
              first_obj_answered ) {
             return;
         }
-        for (size_t ii = 0; ii < 1000 && !test_thread_out; ++ii) {
-            TestSuite::sleep_ms(10);
-        }
+        wait_until( [&]() -> bool { return test_thread_out; }, 10000 );
         if (test_thread_out) {
             s1.fNet->execReqResp(s5_addr);
         }
@@ -1217,9 +1213,7 @@ int join_snapshot_resp_before_io_batch_ends_test() {
                   ->get_accepted() );
     CHK_TRUE( s1.fNet->execReqResp(s5_addr) );
     test_thread_out = true;
-    for (size_t ii = 0; ii < 1000 && !first_obj_answered; ++ii) {
-        TestSuite::sleep_ms(10);
-    }
+    wait_until( [&]() -> bool { return first_obj_answered; }, 10000 );
     CHK_TRUE( first_obj_answered );
     CHK_Z( wait_for_io_thread() );
     s1.fNet->setSendHook(nullptr);
@@ -4241,9 +4235,10 @@ int deny_snapshot_from_invalid_leader_test(bool rejoin) {
             CHK_Z( wait_for_sm_exec({&s3}, COMMIT_TIMEOUT_SEC) );
         }
         CHK_NULL( s3.raftServer->get_srv_config(2).get() );
-        TestSuite::sleep_ms( raft_server::get_raft_limits().leave_limit_ *
-                             s3.raftServer->get_current_params()
-                                 .heart_beat_interval_ + 100 );
+        s3.fNet->agePeerResponse( s3.raftServer.get(), 2,
+                                  raft_server::get_raft_limits().leave_limit_ *
+                                  s3.raftServer->get_current_params()
+                                      .heart_beat_interval_ + 100 );
         for (size_t ii = 0; ii < 10 && s3.raftServer->get_peer_info(2).id_ == 2; ++ii) {
             s3.fTimer->invoke( timer_task_type::heartbeat_timer );
             s3.fNet->makeReqFailAll( s1_addr );

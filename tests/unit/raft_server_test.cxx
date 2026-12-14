@@ -1375,87 +1375,6 @@ static int hand_leadership_to_s2(const std::vector<RaftPkg*>& pkgs,
     return 0;
 }
 
-// Delivers `req` from `src` to `dst` the way a delayed packet arrives, and
-// handles the response.
-static int deliver_by_hand(RaftPkg& src,
-                           RaftPkg& dst,
-                           ptr<req_msg> req,
-                           bool& accepted)
-{
-    bool responded = false;
-    rpc_handler handler = [&](ptr<resp_msg>& resp, ptr<rpc_exception>&) {
-        responded = resp != nullptr;
-        accepted = resp && resp->get_accepted();
-    };
-    ptr<FakeClient> client = src.fNet->findClient(dst.myEndpoint);
-    CHK_NONNULL( client.get() );
-    CHK_EQ( 0, src.fNet->getNumPendingReqs(dst.myEndpoint) );
-    client->send(req, handler);
-    CHK_TRUE( src.fNet->delieverReqTo(dst.myEndpoint) );
-    CHK_TRUE( src.fNet->handleRespFrom(dst.myEndpoint) );
-    CHK_TRUE( responded );
-    return 0;
-}
-
-// A join request from `src` in `term`, carrying `src`'s configuration.
-static ptr<req_msg> make_join_req(RaftPkg& src, RaftPkg& dst, ulong term)
-{
-    ptr<req_msg> req = cs_new<req_msg>(
-        term,
-        msg_type::join_cluster_request,
-        src.myId,
-        dst.myId,
-        0,
-        src.raftServer->get_last_log_idx(),
-        src.raftServer->get_committed_log_idx());
-    req->log_entries().push_back(
-        cs_new<log_entry>(term,
-                          src.raftServer->get_config()->serialize(),
-                          log_val_type::conf));
-    return req;
-}
-
-// A vote request from `src` in `term`, at the log position of `dst`.
-static ptr<req_msg> make_vote_req(RaftPkg& src, RaftPkg& dst, ulong term)
-{
-    ulong last_idx = dst.raftServer->get_last_log_idx();
-    ulong last_term = dst.raftServer->get_last_log_term();
-    // A log store compacted up to its last entry has only a dummy entry.
-    ptr<snapshot> snp = dst.sm->last_snapshot();
-    if (snp && snp->get_last_log_idx() == last_idx) {
-        last_term = snp->get_last_log_term();
-    }
-    return cs_new<req_msg>(term,
-                           msg_type::request_vote_request,
-                           src.myId,
-                           dst.myId,
-                           last_term,
-                           last_idx,
-                           dst.raftServer->get_committed_log_idx());
-}
-
-// A custom notification from `src` in `term`, built as the leader builds it.
-static ptr<req_msg> make_notification_req(RaftPkg& src,
-                                          RaftPkg& dst,
-                                          ulong term,
-                                          custom_notification_msg::type type,
-                                          ptr<buffer> ctx = nullptr)
-{
-    ptr<req_msg> req = cs_new<req_msg>(
-        term,
-        msg_type::custom_notification_request,
-        src.myId,
-        dst.myId,
-        0,
-        src.raftServer->get_last_log_idx(),
-        src.raftServer->get_committed_log_idx());
-    ptr<custom_notification_msg> msg = cs_new<custom_notification_msg>(type);
-    msg->ctx_ = ctx;
-    req->log_entries().push_back(
-        cs_new<log_entry>(0, msg->serialize(), log_val_type::custom));
-    return req;
-}
-
 int stale_term_join_request_test()
 {
     FakeCluster c(3);
@@ -1471,7 +1390,7 @@ int stale_term_join_request_test()
     // S1's join request from `old_term`, sent before S1 lost leadership,
     // arrives at S3. S3 keeps its term, its vote and its leader.
     bool accepted = true;
-    CHK_Z( deliver_by_hand(s1, s3, make_join_req(s1, s3, old_term), accepted) );
+    CHK_Z( deliver_by_hand(s1, s3, make_join_req(s1, s3, old_term), &accepted) );
     CHK_EQ( new_term, s3.raftServer->get_term() );
     CHK_EQ( new_term, s3.getTestMgr()->read_state()->get_term() );
     CHK_EQ( s2.myId, s3.getTestMgr()->read_state()->get_voted_for() );
@@ -1481,9 +1400,9 @@ int stale_term_join_request_test()
     // S3 cannot vote twice in `new_term`: it denies S1 first, then grants S2,
     // which it voted for, a request with the same log position, so the denial
     // is not the log check.
-    CHK_Z( deliver_by_hand(s1, s3, make_vote_req(s1, s3, new_term), accepted) );
+    CHK_Z( deliver_by_hand(s1, s3, make_vote_req(s1, s3, new_term), &accepted) );
     CHK_FALSE( accepted );
-    CHK_Z( deliver_by_hand(s2, s3, make_vote_req(s2, s3, new_term), accepted) );
+    CHK_Z( deliver_by_hand(s2, s3, make_vote_req(s2, s3, new_term), &accepted) );
     CHK_TRUE( accepted );
 
     return 0;
@@ -1512,7 +1431,7 @@ int leader_id_after_higher_term_test()
                                             s1.raftServer->get_last_log_idx(),
                                             s1.raftServer->get_committed_log_idx());
     bool accepted = false;
-    CHK_Z( deliver_by_hand(s2, s1, vote_req, accepted) );
+    CHK_Z( deliver_by_hand(s2, s1, vote_req, &accepted) );
     CHK_EQ( term + 1, s1.raftServer->get_term() );
     CHK_FALSE( s1.raftServer->is_leader() );
     CHK_FALSE( s1.raftServer->is_leader_alive() );
@@ -1599,7 +1518,6 @@ static int stale_term_join_mutual_add(bool s2_join_first)
 
     c.shutdown();
 
-
     return 0;
 }
 
@@ -1684,7 +1602,6 @@ static int stale_term_join_mutual_add_after_election()
     CHK_EQ( 1, s1_join_failed.load() );
 
     c.shutdown();
-
 
     return 0;
 }
@@ -1773,7 +1690,6 @@ int stale_term_join_higher_term_joiner_test()
 
     c.shutdown();
 
-
     return 0;
 }
 
@@ -1809,7 +1725,6 @@ int stale_term_join_refusal_from_other_server_test()
 
     c.shutdown();
 
-
     return 0;
 }
 
@@ -1837,35 +1752,12 @@ int stale_term_join_while_adding_test()
     // S1's join request from `old_term` comes from a lower ID than S2's, but
     // S2 is not adding S1, so S2 keeps its leadership and its term.
     bool accepted = true;
-    CHK_Z( deliver_by_hand(s1, s2, make_join_req(s1, s2, old_term), accepted) );
+    CHK_Z( deliver_by_hand(s1, s2, make_join_req(s1, s2, old_term), &accepted) );
     CHK_TRUE( s2.raftServer->is_leader() );
     CHK_EQ( new_term, s2.raftServer->get_term() );
     CHK_EQ( voted_for, s2.getTestMgr()->read_state()->get_voted_for() );
     CHK_FALSE( accepted );
 
-    return 0;
-}
-
-// Delivers `req` by hand and expects its processing to throw
-// `std::overflow_error`, which `rpc_session` would catch.
-static int deliver_by_hand_parse_fails(RaftPkg& src,
-                                       RaftPkg& dst,
-                                       ptr<req_msg> req)
-{
-    rpc_handler handler = [](ptr<resp_msg>&, ptr<rpc_exception>&) {};
-    ptr<FakeClient> client = src.fNet->findClient(dst.myEndpoint);
-    CHK_NONNULL( client.get() );
-    CHK_EQ( 0, src.fNet->getNumPendingReqs(dst.myEndpoint) );
-    client->send(req, handler);
-    bool thrown = false;
-    try {
-        src.fNet->delieverReqTo(dst.myEndpoint);
-    } catch (const std::overflow_error&) {
-        thrown = true;
-    }
-    CHK_TRUE( thrown );
-    // A request whose processing threw stays queued.
-    CHK_TRUE( src.fNet->makeReqFail(dst.myEndpoint) );
     return 0;
 }
 
@@ -1897,9 +1789,7 @@ int join_request_with_bad_config_test()
     // A join request from S1, which has the lower ID, in a newer term,
     // with the last byte of its configuration cut off.
     s1.fNet->create_client(s2.myEndpoint);
-    ptr<buffer> conf = s1.raftServer->get_config()->serialize();
-    ptr<buffer> cut = buffer::alloc(conf->size() - 1);
-    memcpy(cut->data_begin(), conf->data_begin(), cut->size());
+    ptr<buffer> cut = drop_last_byte(s1.raftServer->get_config()->serialize());
     ptr<req_msg> bad_req = make_join_req(s1, s2, term + 1);
     bad_req->log_entries()[0] =
         cs_new<log_entry>(term + 1, cut, log_val_type::conf);
@@ -1920,7 +1810,7 @@ int join_request_with_bad_config_test()
     // The same request with the whole configuration is accepted: S2 yields
     // its add to the lower ID and follows S1 in the newer term.
     bool accepted = false;
-    CHK_Z( deliver_by_hand(s1, s2, make_join_req(s1, s2, term + 1), accepted) );
+    CHK_Z( deliver_by_hand(s1, s2, make_join_req(s1, s2, term + 1), &accepted) );
     CHK_TRUE( accepted );
     CHK_FALSE( s2.raftServer->is_leader() );
     CHK_EQ( s1.myId, s2.raftServer->get_leader() );
@@ -1978,7 +1868,7 @@ int stale_term_catch_up_requests_test()
                                        s1_log->next_slot() - last_idx - 1),
                           log_val_type::log_pack));
     bool accepted = true;
-    CHK_Z( deliver_by_hand(s1, s4, sync_req, accepted) );
+    CHK_Z( deliver_by_hand(s1, s4, sync_req, &accepted) );
     CHK_EQ( last_idx, s4.raftServer->get_last_log_idx() );
     CHK_EQ( commit_idx, s4.raftServer->get_target_committed_log_idx() );
     CHK_FALSE( accepted );
@@ -2008,7 +1898,7 @@ int stale_term_catch_up_requests_test()
                           log_val_type::snp_sync_req));
     CHK_FALSE( s4.getTestMgr()->read_state()->is_receiving_snapshot() );
     accepted = true;
-    CHK_Z( deliver_by_hand(s1, s4, snp_req, accepted) );
+    CHK_Z( deliver_by_hand(s1, s4, snp_req, &accepted) );
     CHK_FALSE( s4.getTestMgr()->read_state()->is_receiving_snapshot() );
     CHK_FALSE( accepted );
 
@@ -2123,9 +2013,9 @@ int equal_term_join_keeps_vote_test()
     // it voted for, a request with the same log position, so the denial is
     // not the log check.
     bool accepted = true;
-    CHK_Z( deliver_by_hand(s1, s3, make_vote_req(s1, s3, new_term), accepted) );
+    CHK_Z( deliver_by_hand(s1, s3, make_vote_req(s1, s3, new_term), &accepted) );
     CHK_FALSE( accepted );
-    CHK_Z( deliver_by_hand(s2, s3, make_vote_req(s2, s3, new_term), accepted) );
+    CHK_Z( deliver_by_hand(s2, s3, make_vote_req(s2, s3, new_term), &accepted) );
     CHK_TRUE( accepted );
 
     // S3 finishes catching up and is in S2's configuration again.
@@ -2180,7 +2070,7 @@ int stale_term_leave_request_test()
         s1.raftServer->get_last_log_idx(),
         s1.raftServer->get_committed_log_idx());
     bool accepted = true;
-    CHK_Z( deliver_by_hand(s1, s3, leave_req, accepted) );
+    CHK_Z( deliver_by_hand(s1, s3, leave_req, &accepted) );
     CHK_EQ( 0, s3.fNet->getStepsToDown(s3.raftServer.get()) );
     s3.fTimer->invoke(timer_task_type::election_timer);
     s3.fTimer->invoke(timer_task_type::election_timer);
@@ -2211,8 +2101,7 @@ int stale_term_leader_notifications_test()
                s1, s3,
                make_notification_req(s1, s3, old_term,
                                      custom_notification_msg::out_of_log_range_warning,
-                                     ool_msg.serialize()),
-               accepted) );
+                                     ool_msg.serialize()), &accepted) );
     CHK_FALSE( s3.fNet->isServerOutOfLogRange(s3.raftServer.get()) );
 
     // S1's leadership takeover request from `old_term` does not make S3 start
@@ -2222,8 +2111,7 @@ int stale_term_leader_notifications_test()
     CHK_Z( deliver_by_hand(
                s1, s3,
                make_notification_req(s1, s3, old_term,
-                                     custom_notification_msg::leadership_takeover),
-               accepted) );
+                                     custom_notification_msg::leadership_takeover), &accepted) );
     CHK_EQ( new_term, s3.raftServer->get_term() );
     CHK_FALSE( s3.raftServer->is_leader() );
     CHK_EQ( 0, s3.fNet->getNumPendingReqs(s1.myEndpoint) );
@@ -3831,7 +3719,6 @@ int join_at_other_server_endpoint_test()
 
     c.shutdown();
 
-
     return 0;
 }
 
@@ -3929,7 +3816,6 @@ int vote_from_other_server_at_member_endpoint_test()
 
     c.shutdown();
 
-
     return 0;
 }
 
@@ -4018,7 +3904,6 @@ int leave_and_log_sync_to_other_server_test()
 
     c.shutdown();
 
-
     return 0;
 }
 
@@ -4105,7 +3990,6 @@ int request_to_other_server_test()
 
     c.shutdown();
 
-
     return 0;
 }
 
@@ -4183,7 +4067,6 @@ int leave_refused_by_other_server_test()
     CHK_EQ( term, s1.raftServer->get_term() );
 
     c.shutdown();
-
 
     return 0;
 }
@@ -4690,7 +4573,7 @@ int priority_change_after_losing_leadership_test() {
                               s1.raftServer->get_last_log_term(), last_idx,
                               s1.raftServer->get_committed_log_idx() );
     bool accepted = true;
-    CHK_Z( deliver_by_hand(s2, s1, vote_req, accepted) );
+    CHK_Z( deliver_by_hand(s2, s1, vote_req, &accepted) );
     CHK_EQ( term + 1, s1.raftServer->get_term() );
     CHK_FALSE( s1.raftServer->is_leader() );
 
@@ -4712,7 +4595,7 @@ int priority_change_after_losing_leadership_test() {
     prio_req->log_entries().push_back
         ( cs_new<log_entry>(term, buf, log_val_type::custom) );
     accepted = true;
-    CHK_Z( deliver_by_hand(s3, s1, prio_req, accepted) );
+    CHK_Z( deliver_by_hand(s3, s1, prio_req, &accepted) );
     CHK_FALSE( accepted );
     CHK_EQ( last_idx, s1.raftServer->get_last_log_idx() );
 
@@ -4876,7 +4759,6 @@ int auto_forwarding_client_creation_failure_test() {
     CHK_TRUE( s2.fNet->findClient("S1") != idle_client );
 
     c.shutdown();
-
 
     return 0;
 }
@@ -5796,7 +5678,7 @@ int pending_removal_config_is_a_copy_test() {
         cs_new<log_entry>( s1.raftServer->get_term(), buf,
                            log_val_type::custom ) );
     bool accepted = false;
-    CHK_Z( deliver_by_hand(s2, s1, req, accepted) );
+    CHK_Z( deliver_by_hand(s2, s1, req, &accepted) );
     CHK_TRUE( accepted );
     CHK_EQ( old_priority + 10,
             s1.raftServer->get_config()->get_server(2)->get_priority() );
@@ -6198,7 +6080,7 @@ int reconnect_request_without_leader_test() {
                                             s1.raftServer->get_last_log_idx(),
                                             s1.raftServer->get_committed_log_idx());
     bool accepted = false;
-    CHK_Z( deliver_by_hand(s2, s1, vote_req, accepted) );
+    CHK_Z( deliver_by_hand(s2, s1, vote_req, &accepted) );
     CHK_FALSE( s1.raftServer->is_leader() );
     size_t to_s2 = s1.fNet->getNumPendingReqs(s2.myEndpoint);
     size_t to_s3 = s1.fNet->getNumPendingReqs(s3.myEndpoint);
@@ -6244,7 +6126,7 @@ int reconnect_request_to_unknown_leader_test() {
                                               s2.raftServer->get_last_log_idx(),
                                               s2.raftServer->get_committed_log_idx());
     bool accepted = false;
-    CHK_Z( deliver_by_hand(s4, s2, append_req, accepted) );
+    CHK_Z( deliver_by_hand(s4, s2, append_req, &accepted) );
     CHK_TRUE( accepted );
     CHK_EQ( s4.myId, s2.raftServer->get_leader() );
 
@@ -6527,7 +6409,6 @@ int async_append_handler_cancel_test() {
 
     c.shutdown();
 
-
     return 0;
 }
 
@@ -6573,9 +6454,7 @@ int global_commit_worker_drops_stopped_server_test() {
 
     // The worker must have dropped its reference. With the server queued
     // again and again, it never does.
-    for (size_t ii = 0; ii < 200 && !weak_server.expired(); ++ii) {
-        TestSuite::sleep_ms(10);
-    }
+    wait_until( [&]() -> bool { return weak_server.expired(); }, 2000 );
     CHK_TRUE( weak_server.expired() );
     return 0;
 }
@@ -7180,7 +7059,6 @@ int full_consensus_synth_test() {
 
     c.shutdown();
 
-
     return 0;
 }
 
@@ -7262,7 +7140,6 @@ int extended_append_entries_api_test() {
     CHK_Z( num_context_mismatch );
 
     c.shutdown();
-
 
     return 0;
 }
