@@ -1780,13 +1780,11 @@ int snapshot_receiver_left_out_in_taken_over_removal_test() {
 // term: S2 (kind 1: after a restart), or S1, the leader (kind 3). Kind 4:
 // S2 has the config adding S3 in its log, not applied, and grants it.
 int voter_refuses_non_voter_test(int kind) {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
-
-    RaftPkg s1(f_base, 1, "S1");
-    RaftPkg s2(f_base, 2, "S2");
-    RaftPkg s3(f_base, 3, "S3");
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     uint64_t b = 0;
     if (kind == 4) {
@@ -1884,12 +1882,6 @@ int voter_refuses_non_voter_test(int kind) {
     if (kind == 4) {
         s2.raftServer->resume_state_machine_execution();
     }
-    fail_pending_requests(pkgs);
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
 
     return 0;
 }
@@ -1898,13 +1890,10 @@ int voter_refuses_non_voter_test(int kind) {
 // before it sends that config. S1's config still has three voters, so S1
 // grants S3 its vote although the newest config in its log has two.
 int voter_grants_voter_of_applied_config_test(int kind) {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
-
-    RaftPkg s1(f_base, 1, "S1");
-    RaftPkg s2(f_base, 2, "S2");
-    RaftPkg s3(f_base, 3, "S3");
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     uint64_t b = 0;
     CHK_Z( start_group_for_leave_test(pkgs, b) );
@@ -1949,13 +1938,6 @@ int voter_grants_voter_of_applied_config_test(int kind) {
                          s1.raftServer->get_last_log_idx(), 0 );
     CHK_TRUE( s1.fNet->gotMsg(req)->get_accepted() );
 
-    fail_pending_requests(pkgs);
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-
-    f_base->destroy();
-
     return 0;
 }
 
@@ -1963,14 +1945,12 @@ int voter_grants_voter_of_applied_config_test(int kind) {
 // receives it. S2's config has three voters, so S2 grants S3 its vote, as
 // without the option.
 int voter_admits_voter_of_unseen_add_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
-
-    RaftPkg s1(f_base, 1, "S1");
-    RaftPkg s2(f_base, 2, "S2");
-    RaftPkg s3(f_base, 3, "S3");
-    RaftPkg s4(f_base, 4, "S4");
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3, &s4};
+    FakeCluster c(4);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    RaftPkg& s4 = c[4];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     uint64_t b = 0;
     CHK_Z( start_group_for_leave_test({&s1, &s2, &s4}, b, {&s3}) );
@@ -2012,14 +1992,6 @@ int voter_admits_voter_of_unseen_add_test() {
         return s2.fNet->gotMsg(req)->get_accepted();
     };
     CHK_TRUE( vote(3) );
-
-    fail_pending_requests(pkgs);
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-    s4.raftServer->shutdown();
-
-    f_base->destroy();
 
     return 0;
 }

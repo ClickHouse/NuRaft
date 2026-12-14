@@ -581,13 +581,11 @@ int snapshot_receiver_left_out_before_removed_server_leaves_test() {
 // config before it, as after a crash inside a snapshot install (kind 2).
 // While S2 receives a snapshot, S1 does not commit alone.
 int snapshot_receiver_waits_for_applied_config_test(int kind) {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
-
-    RaftPkg s1(f_base, 1, "S1");
-    RaftPkg s2(f_base, 2, "S2");
-    RaftPkg s3(f_base, 3, "S3");
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -687,10 +685,6 @@ int snapshot_receiver_waits_for_applied_config_test(int kind) {
     }
     s1.fNet->makeReqFailAll(s2.myEndpoint);
     s1.fNet->makeReqFailAll(s3.myEndpoint);
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-    f_base->destroy();
 
     return 0;
 }
@@ -698,13 +692,11 @@ int snapshot_receiver_waits_for_applied_config_test(int kind) {
 // S1 adds S3 to S1 and S2, and commits the add with S2 before its own state
 // machine applies it. While S2 receives a snapshot, S1 does not commit alone.
 int snapshot_receiver_waits_for_applied_add_test() {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
-
-    RaftPkg s1(f_base, 1, "S1");
-    RaftPkg s2(f_base, 2, "S2");
-    RaftPkg s3(f_base, 3, "S3");
-    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( {&s1, &s2} ) );
@@ -762,10 +754,6 @@ int snapshot_receiver_waits_for_applied_add_test() {
     s1.raftServer->resume_state_machine_execution();
     s1.fNet->makeReqFailAll(s2.myEndpoint);
     s1.fNet->makeReqFailAll(s3.myEndpoint);
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    s3.raftServer->shutdown();
-    f_base->destroy();
 
     return 0;
 }
@@ -776,12 +764,10 @@ int snapshot_receiver_waits_for_applied_add_test() {
 // 2, in kind 2 no longer once a request to S2 fails, and in kind 3 not at
 // all, as S1 replaces its connection to S2 before the snapshot.
 int snapshot_receiver_waits_for_vote_rule_test(int kind) {
-    reset_log_files();
-    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
-
-    RaftPkg s1(f_base, 1, "S1");
-    RaftPkg s2(f_base, 2, "S2");
-    std::vector<RaftPkg*> pkgs = {&s1, &s2};
+    FakeCluster c(2);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
 
     CHK_Z( launch_servers( pkgs ) );
     CHK_Z( make_group( pkgs ) );
@@ -857,9 +843,6 @@ int snapshot_receiver_waits_for_vote_rule_test(int kind) {
     }
 
     s1.fNet->makeReqFailAll(s2.myEndpoint);
-    s1.raftServer->shutdown();
-    s2.raftServer->shutdown();
-    f_base->destroy();
 
     return 0;
 }
