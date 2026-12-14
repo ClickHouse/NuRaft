@@ -27,6 +27,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <iterator>
+#include <limits>
 #include <set>
 #include <stdexcept>
 #include <stdio.h>
@@ -1902,6 +1903,96 @@ int stale_term_catch_up_requests_test()
     CHK_Z( deliver_by_hand(s1, s4, snp_req, &accepted) );
     CHK_FALSE( s4.getTestMgr()->read_state()->is_receiving_snapshot() );
     CHK_FALSE( accepted );
+
+    return 0;
+}
+
+// Counts the `SaveSnapshot` callbacks of S3, which declines every snapshot.
+static std::atomic<size_t> s3_save_snapshot_count(0);
+
+static cb_func::ReturnCode s3_save_snapshot_cb(cb_func::Type type,
+                                               cb_func::Param* param)
+{
+    if (type == cb_func::Type::SaveSnapshot && param && param->myId == 3) {
+        ++s3_save_snapshot_count;
+        return cb_func::ReturnCode::ReturnNull;
+    }
+    return cb_default(type, param);
+}
+
+int snapshot_without_next_index_test()
+{
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
+
+    s3_save_snapshot_count = 0;
+    CHK_Z( launch_servers( pkgs, nullptr, false, s3_save_snapshot_cb ) );
+    CHK_Z( make_group( pkgs ) );
+
+    raft_params param = s1.raftServer->get_current_params();
+    param.return_method_ = raft_params::async_handler;
+    s1.raftServer->update_params(param);
+
+    CHK_TRUE( append_test_msg(s1, "before")->get_accepted() );
+    s1.fNet->execReqResp();
+    s1.fNet->execReqResp();
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+
+    ulong term = s1.raftServer->get_term();
+    ulong last_idx = s3.raftServer->get_last_log_idx();
+    ulong commit_idx = s3.raftServer->get_target_committed_log_idx();
+    ulong start_idx = s3.getTestMgr()->load_log_store()->start_index();
+    ptr<snapshot> last_snp = s3.getTestSm()->last_snapshot();
+    CHK_FALSE( s3.getTestMgr()->read_state()->is_receiving_snapshot() );
+    CHK_EQ( 0, s3_save_snapshot_count.load() );
+
+    // The leader sends, in its term, the objects of a snapshot whose index
+    // has no next index.
+    ulong snp_idx = std::numeric_limits<ulong>::max();
+    ptr<snapshot> snp = cs_new<snapshot>(snp_idx,
+                                         term,
+                                         s1.raftServer->get_config());
+    std::vector< std::pair<ulong, bool> > objects =
+        { {0, false}, {0, true}, {1, false}, {1, true} };
+    for (auto& obj: objects) {
+        ptr<buffer> snp_data = buffer::alloc(sizeof(ulong) * 2);
+        buffer_serializer bs(snp_data);
+        bs.put_u64(1);
+        bs.put_u64(snp_idx);
+        snapshot_sync_req snp_sync(snp, obj.first, snp_data, obj.second);
+        ptr<req_msg> snp_req = cs_new<req_msg>(
+            term,
+            msg_type::install_snapshot_request,
+            s1.myId,
+            s3.myId,
+            snp->get_last_log_term(),
+            snp->get_last_log_idx(),
+            s1.raftServer->get_committed_log_idx());
+        snp_req->log_entries().push_back(
+            cs_new<log_entry>(term,
+                              snp_sync.serialize(),
+                              log_val_type::snp_sync_req));
+        bool accepted = true;
+        CHK_Z( deliver_by_hand(s1, s3, snp_req, &accepted) );
+        CHK_EQ( 0, s3_save_snapshot_count.load() );
+        CHK_FALSE( accepted );
+        CHK_FALSE( s3.getTestMgr()->read_state()->is_receiving_snapshot() );
+        CHK_EQ( last_idx, s3.raftServer->get_last_log_idx() );
+        CHK_EQ( commit_idx, s3.raftServer->get_target_committed_log_idx() );
+        CHK_EQ( start_idx, s3.getTestMgr()->load_log_store()->start_index() );
+        CHK_TRUE( last_snp == s3.getTestSm()->last_snapshot() );
+    }
+
+    // S3 still replicates from S1.
+    CHK_TRUE( append_test_msg(s1, "after")->get_accepted() );
+    s1.fNet->execReqResp();
+    s1.fNet->execReqResp();
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    CHK_GT( s3.raftServer->get_target_committed_log_idx(), commit_idx );
+    CHK_EQ( s1.getTestSm()->last_commit_index(),
+            s3.getTestSm()->last_commit_index() );
 
     return 0;
 }
@@ -7755,6 +7846,9 @@ int main(int argc, char** argv) {
 
     ts.doTest( "stale term catch up requests test",
                stale_term_catch_up_requests_test );
+
+    ts.doTest( "snapshot without next index test",
+               snapshot_without_next_index_test );
 
     ts.doTest( "join drops unfinished snapshot transfer test",
                join_drops_unfinished_snapshot_transfer_test,

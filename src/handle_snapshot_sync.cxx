@@ -431,6 +431,19 @@ ptr<resp_msg> raft_server::handle_install_snapshot_req(req_msg& req, std::unique
 
     ptr<snapshot_sync_req> sync_req =
         snapshot_sync_req::deserialize(entries[0]->get_buf());
+    if ( sync_req->get_snapshot().get_last_log_idx() ==
+             std::numeric_limits<ulong>::max() ) {
+        // A snapshot index must be incrementable.
+        static timer_helper msg_timer(5000000, true);
+        int log_lv = msg_timer.timeout_and_reset() ? L_WARN : L_TRACE;
+        p_lv( log_lv,
+              "received a snapshot (%" PRIu64 ") from peer %d of term %" PRIu64
+              " whose index is not incrementable, decline the request",
+              sync_req->get_snapshot().get_last_log_idx(),
+              req.get_src(),
+              req.get_term() );
+        return resp;
+    }
     bool sync_declined = false;
     if (sync_req->get_snapshot().get_last_log_idx() <= quick_commit_index_) {
         p_wn( "received a snapshot (%" PRIu64 ") that is older than "
