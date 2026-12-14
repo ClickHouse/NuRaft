@@ -485,9 +485,9 @@ int snapshot_receivers_keep_commit_quorum_on_removal_test(size_t variant) {
     return 0;
 }
 
-// S2 receives a snapshot after S1 commits the removal of S3: S1 commits
-// alone only once S3 has left, also an entry it held back.
-int snapshot_receiver_waits_for_removed_server_test() {
+// S2 reports that it applied S1's removal of S3, and receives a snapshot:
+// S1 commits alone before S3 has left, also an entry it held back.
+int snapshot_receiver_left_out_before_removed_server_leaves_test() {
     FakeCluster c(3);
     RaftPkg& s1 = c[1];
     RaftPkg& s2 = c[2];
@@ -533,15 +533,26 @@ int snapshot_receiver_waits_for_removed_server_test() {
     CHK_NULL( s1.raftServer->get_config()->get_server(3).get() );
     CHK_NONNULL( s1.fNet->getSrvToLeave(s1.raftServer.get()).get() );
 
+    // The request with `x` to S2 stays undelivered, and S1 starts a
+    // snapshot to S2. With no new write, the heartbeats commit `x`.
+    CHK_TRUE( append_one(s1)->get_accepted() );
+    ulong x_idx = s1.raftServer->get_last_log_idx();
+    CHK_GT( x_idx, s1.raftServer->get_target_committed_log_idx() );
+    s1.fNet->setPeerFree(s1.raftServer.get(), s2.myId);
     s1.fNet->setPeerSnapshotSyncNeeded(s1.raftServer.get(), s2.myId, true);
     s1.fNet->setPeerNextLogIdx(s1.raftServer.get(), s2.myId, 1);
     s1.fTimer->invoke( timer_task_type::heartbeat_timer );
     CHK_TRUE( s1.fNet->hasPeerSnapshotSyncCtx(s1.raftServer.get(), s2.myId) );
+    if (x_idx > s1.raftServer->get_target_committed_log_idx()) {
+        s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    }
+    CHK_GTEQ( s1.raftServer->get_target_committed_log_idx(), x_idx );
+    CHK_NONNULL( s1.fNet->getSrvToLeave(s1.raftServer.get()).get() );
 
     CHK_TRUE( append_one(s1)->get_accepted() );
-    ulong x_idx = s1.raftServer->get_last_log_idx();
+    CHK_GTEQ( s1.raftServer->get_target_committed_log_idx(),
+              s1.raftServer->get_last_log_idx() );
     CHK_NONNULL( s1.fNet->getSrvToLeave(s1.raftServer.get()).get() );
-    CHK_GT( x_idx, s1.raftServer->get_target_committed_log_idx() );
 
     for (size_t ii = 0; ii < 10; ++ii) {
         if (!s1.fNet->getPeer(s1.raftServer.get(), 3)) break;
@@ -554,10 +565,6 @@ int snapshot_receiver_waits_for_removed_server_test() {
     CHK_NULL( s1.fNet->getPeer(s1.raftServer.get(), 3).get() );
     CHK_TRUE( s1.fNet->hasPeerSnapshotSyncCtx(s1.raftServer.get(), s2.myId) );
 
-    // With no new write, the next heartbeat commits the held-back entry.
-    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
-    CHK_GTEQ( s1.raftServer->get_target_committed_log_idx(), x_idx );
-
     CHK_TRUE( append_one(s1)->get_accepted() );
     CHK_GTEQ( s1.raftServer->get_target_committed_log_idx(),
               s1.raftServer->get_last_log_idx() );
@@ -569,8 +576,10 @@ int snapshot_receiver_waits_for_removed_server_test() {
 }
 
 // S1 removes S3, and S3 leaves, while S2 has not applied the removal: S2
-// does not learn its commit (kind 0), or its state machine has not applied
-// it (kind 1). While S2 receives a snapshot, S1 does not commit alone.
+// does not learn its commit (kind 0), its state machine has not applied it
+// (kind 1), or S2 restarts with its state machine past the removal and the
+// config before it, as after a crash inside a snapshot install (kind 2).
+// While S2 receives a snapshot, S1 does not commit alone.
 int snapshot_receiver_waits_for_applied_config_test(int kind) {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -595,6 +604,8 @@ int snapshot_receiver_waits_for_applied_config_test(int kind) {
     CHK_GT( drain_peer(s1, s2.myEndpoint, 10), -1 );
     CHK_GT( drain_peer(s1, s3.myEndpoint, 10), -1 );
 
+    ptr<cluster_config> old_conf = cluster_config::deserialize
+                                   ( *s2.raftServer->get_config()->serialize() );
     CHK_TRUE( s1.raftServer->remove_srv(3)->get_accepted() );
     ptr<req_msg> leave_req = s1.fNet->getFirstPendingReq(s3.myEndpoint);
     CHK_NONNULL( leave_req.get() );
@@ -615,10 +626,31 @@ int snapshot_receiver_waits_for_applied_config_test(int kind) {
         // would reset S1's progress of S2 on the reconnection.
         s1.fNet->setPeerFree(s1.raftServer.get(), s2.myId);
         CHK_GT( conf_idx, s2.raftServer->get_target_committed_log_idx() );
-    } else {
+    } else if (kind == 1) {
         CHK_GT( drain_peer(s1, s2.myEndpoint, 10), -1 );
         CHK_GTEQ( s2.raftServer->get_target_committed_log_idx(), conf_idx );
         CHK_GT( conf_idx, s2.raftServer->get_committed_log_idx() );
+    } else {
+        CHK_GT( drain_peer(s1, s2.myEndpoint, 10), -1 );
+        CHK_Z( wait_for_sm_exec({&s1, &s2}, COMMIT_TIMEOUT_SEC) );
+        CHK_EQ( conf_idx, s2.raftServer->get_config()->get_log_idx() );
+        s2.getTestMgr()->save_config(*old_conf);
+        raft_params params = s2.raftServer->get_current_params();
+        s2.raftServer->shutdown();
+        raft_server::init_options opt(false, true, true);
+        opt.raft_callback_ = cb_default;
+        s2.restartServer(&params, opt);
+        s2.fNet->listen(s2.raftServer);
+        CHK_GT( conf_idx, s2.raftServer->get_config()->get_log_idx() );
+        CHK_GTEQ( s2.raftServer->get_committed_log_idx(), conf_idx );
+        // S2 reports its state machine index and its old config.
+        if (!s1.fNet->getNumPendingReqs(s2.myEndpoint)) {
+            s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+        }
+        CHK_TRUE( s1.fNet->execReqResp(s2.myEndpoint) );
+        ptr<peer> p2 = s1.fNet->getPeer(s1.raftServer.get(), 2);
+        CHK_GTEQ( p2->get_sm_committed_idx(), conf_idx );
+        CHK_GT( conf_idx, p2->get_reported_config_idx() );
     }
 
     s1.fNet->setPeerSnapshotSyncNeeded(s1.raftServer.get(), s2.myId, true);
@@ -739,10 +771,10 @@ int snapshot_receiver_waits_for_applied_add_test() {
 }
 
 // S2 reports its state machine index with peer tracking but without the
-// option (kind 0), or with the option (kinds 1 to 3). S1 leaves S2 out
-// while it receives a snapshot only in kinds 1 and 2, in kind 2 no longer
-// once a request to S2 fails, and in kind 3 not at all, as S1 replaces its
-// connection to S2 before the snapshot.
+// option (kind 0), or also its config log index with the option (kinds 1
+// to 3). S1 leaves S2 out while it receives a snapshot only in kinds 1 and
+// 2, in kind 2 no longer once a request to S2 fails, and in kind 3 not at
+// all, as S1 replaces its connection to S2 before the snapshot.
 int snapshot_receiver_waits_for_vote_rule_test(int kind) {
     reset_log_files();
     ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
@@ -774,15 +806,19 @@ int snapshot_receiver_waits_for_vote_rule_test(int kind) {
         s1.fTimer->invoke( timer_task_type::heartbeat_timer );
     }
     CHK_TRUE( s1.fNet->execReqResp(s2.myEndpoint) );
-    CHK_GTEQ( s1.fNet->getPeer(s1.raftServer.get(), 2)->get_sm_committed_idx(),
-              s1.raftServer->get_config()->get_log_idx() );
+    ptr<peer> p2 = s1.fNet->getPeer(s1.raftServer.get(), 2);
+    ulong config_idx = s1.raftServer->get_config()->get_log_idx();
+    CHK_GTEQ( p2->get_sm_committed_idx(), config_idx );
+    if (kind == 0) {
+        CHK_Z( p2->get_reported_config_idx() );
+    } else {
+        CHK_EQ( config_idx, p2->get_reported_config_idx() );
+    }
 
     if (kind == 3) {
-        ptr<peer> p2 = s1.fNet->getPeer(s1.raftServer.get(), 2);
-        CHK_TRUE( p2->get_vote_rule_reported() );
         // S1 replaces its connection to S2: S2 may have restarted.
         CHK_TRUE( s1.fNet->forceRecreatePeerRpc(s1.raftServer.get(), 2) );
-        CHK_FALSE( p2->get_vote_rule_reported() );
+        CHK_Z( p2->get_reported_config_idx() );
     }
 
     s1.fNet->setPeerSnapshotSyncNeeded(s1.raftServer.get(), s2.myId, true);
@@ -808,11 +844,8 @@ int snapshot_receiver_waits_for_vote_rule_test(int kind) {
     if (kind == 2) {
         // The snapshot request fails: S2 may have restarted.
         s1.fNet->makeReqFailAll(s2.myEndpoint);
-        CHK_FALSE( s1.fNet->getPeer(s1.raftServer.get(), 2)
-                       ->get_vote_rule_reported() );
-        CHK_GTEQ( s1.fNet->getPeer(s1.raftServer.get(), 2)
-                      ->get_sm_committed_idx(),
-                  s1.raftServer->get_config()->get_log_idx() );
+        CHK_Z( p2->get_reported_config_idx() );
+        CHK_GTEQ( p2->get_sm_committed_idx(), config_idx );
         CHK_TRUE( s1.fNet->hasPeerSnapshotSyncCtx(s1.raftServer.get(),
                                                   s2.myId) );
 
@@ -6448,12 +6481,12 @@ int main(int argc, char* argv[]) {
                snapshot_receivers_keep_commit_quorum_on_removal_test,
                TestRange<size_t>({0, 1, 2}) );
 
-    ts.doTest( "snapshot receiver waits for removed server test",
-               snapshot_receiver_waits_for_removed_server_test );
+    ts.doTest( "snapshot receiver left out before removed server leaves test",
+               snapshot_receiver_left_out_before_removed_server_leaves_test );
 
     ts.doTest( "snapshot receiver waits for applied config test",
                snapshot_receiver_waits_for_applied_config_test,
-               TestRange<int>({0, 1}) );
+               TestRange<int>({0, 1, 2}) );
 
     ts.doTest( "snapshot receiver waits for applied add test",
                snapshot_receiver_waits_for_applied_add_test );

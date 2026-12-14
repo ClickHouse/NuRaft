@@ -835,21 +835,14 @@ int non_voter_snapshot_keeps_commit_quorum_test(size_t kind) {
     deliver_to(s1, "S2", 10);
     CHK_EQ( new_idx, s1.raftServer->get_target_committed_log_idx() );
     CHK_Z( wait_for_sm_exec({&s1, &s2}, COMMIT_TIMEOUT_SEC) );
-
-    // S3, a removed voter, counts as a voter until it has left.
-    if (kind == LEAVING) {
-        for (size_t ii = 0; ii < 100; ++ii) {
-            if (!s1.fNet->getPeer(s1.raftServer.get(), 3)) break;
-            if (!s1.fNet->getNumPendingReqs(s3.myEndpoint)) {
-                s1.fTimer->invoke( timer_task_type::heartbeat_timer );
-            }
-            CHK_TRUE( s1.fNet->execReqResp(s3.myEndpoint) );
-        }
-        CHK_NULL( s1.fNet->getPeer(s1.raftServer.get(), 3).get() );
-        deliver_to(s1, "S2", 10);
+    // S2 reports that it applied S1's config.
+    if (!s1.fNet->getNumPendingReqs("S2")) {
+        s1.fTimer->invoke( timer_task_type::heartbeat_timer );
     }
+    deliver_to(s1, "S2", 10);
 
-    // S2 is a voter: while it receives a snapshot, S1 commits alone.
+    // S2 is a voter: while it receives a snapshot, S1 commits alone, also
+    // before S3 has left (`LEAVING`).
     s1.fNet->setPeerSnapshotSyncNeeded(s1.raftServer.get(), 2, true);
     s1.fNet->setPeerNextLogIdx(s1.raftServer.get(), 2, 1);
     s1.fTimer->invoke( timer_task_type::heartbeat_timer );
@@ -858,6 +851,9 @@ int non_voter_snapshot_keeps_commit_quorum_test(size_t kind) {
     ulong voter_snp_idx = s1.raftServer->get_last_log_idx();
     CHK_EQ( kind == NEW_JOINER, is_s3_new_joiner(s1) );
     CHK_EQ( voter_snp_idx, s1.raftServer->get_target_committed_log_idx() );
+    if (kind == LEAVING) {
+        CHK_NONNULL( s1.fNet->getSrvToLeave(s1.raftServer.get()).get() );
+    }
 
     return 0;
 }

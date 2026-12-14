@@ -37,6 +37,7 @@ limitations under the License.
 #include <deque>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -1240,6 +1241,9 @@ protected:
     // and a snapshot install end the candidacy first).
     ulong get_unapplied_voter_change_idx();
 
+    // IDs of the servers of `conf` that are neither learners nor new joiners.
+    static std::set<int32> get_voter_ids(const ptr<cluster_config>& conf);
+
     // Start of the scan for configs that the state machine has not applied
     // yet and that are newer than the current config at `config_log_idx`:
     // after both, and not before the log start. The current config can be
@@ -1443,6 +1447,9 @@ protected:
     // A copy of `uncommitted_config_` if set, else of the committed config.
     // Caller must hold `lock_`.
     ptr<cluster_config> clone_latest_config() const;
+
+    // The newest config in the log: the current config, or a later entry that
+    // the state machine has not applied yet. Caller must hold `lock_`.
     ptr<cluster_config> get_newest_log_config();
 
     // Appends a config entry with the new priority of `srv_id`. Returns false

@@ -55,7 +55,7 @@ struct resp_appendix {
     resp_appendix()
         : extra_order_(NONE)
         , sm_committed_idx_(0)
-        , vote_rule_(false)
+        , config_idx_(0)
         {}
 
     ptr<buffer> serialize() const {
@@ -63,7 +63,7 @@ struct resp_appendix {
         size_t buf_len = sizeof(CUR_VERSION) + sizeof(extra_order_);
         if (extra_order_ == NOTIFYING_SM_COMMITTED_INDEX) {
             buf_len += sizeof(sm_committed_idx_);
-            if (vote_rule_) buf_len += sizeof(uint8_t);
+            if (config_idx_) buf_len += sizeof(config_idx_);
         }
 
         //  << Format >>
@@ -74,8 +74,8 @@ struct resp_appendix {
         // Format version       1 byte
         // Extra order          1 byte
         // SM committed index   8 bytes
-        // Vote rule flag       1 byte (optional, 1: the sender has the
-        //                      snapshot receiver exclusion)
+        // Config log index     8 bytes (optional, sent by a server with
+        //                      the snapshot receiver exclusion)
 
         ptr<buffer> result = buffer::alloc(buf_len);
         buffer_serializer bs(*result);
@@ -83,7 +83,7 @@ struct resp_appendix {
         bs.put_u8(extra_order_);
         if (extra_order_ == NOTIFYING_SM_COMMITTED_INDEX) {
             bs.put_u64(sm_committed_idx_);
-            if (vote_rule_) bs.put_u8(1);
+            if (config_idx_) bs.put_u64(config_idx_);
         }
 
         return result;
@@ -107,8 +107,8 @@ struct resp_appendix {
         if (res->extra_order_ == NOTIFYING_SM_COMMITTED_INDEX &&
             bs.pos() + sizeof(uint64_t) <= buf.size()) {
             res->sm_committed_idx_ = bs.get_u64();
-            if (bs.pos() + sizeof(uint8_t) <= buf.size()) {
-                res->vote_rule_ = (bs.get_u8() == 1);
+            if (bs.pos() + sizeof(uint64_t) <= buf.size()) {
+                res->config_idx_ = bs.get_u64();
             }
         }
         return res;
@@ -143,9 +143,11 @@ struct resp_appendix {
     uint64_t sm_committed_idx_;
 
     /**
-     * If true, the sender refuses votes as `exclude_snp_receiver_from_quorum_` describes.
+     * If non-zero, the log index of the config of the follower who sent
+     * this response, which refuses votes as
+     * `exclude_snp_receiver_from_quorum_` describes.
      */
-    bool vote_rule_;
+    uint64_t config_idx_;
 };
 
 const static int32 APPEND_ENTRIES_SAME_START_THROTTLE_THRESHOLD = 5;
@@ -1494,7 +1496,9 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
         resp_appendix appendix;
         appendix.extra_order_ = resp_appendix::NOTIFYING_SM_COMMITTED_INDEX;
         appendix.sm_committed_idx_ = sm_commit_index_.load();
-        appendix.vote_rule_ = params->exclude_snp_receiver_from_quorum_;
+        if (params->exclude_snp_receiver_from_quorum_) {
+            appendix.config_idx_ = get_config()->get_log_idx();
+        }
         resp->set_ctx( appendix.serialize() );
         p_tr("appended extra order %s, sm committed index: %" PRIu64,
              resp_appendix::extra_order_msg(appendix.extra_order_),
@@ -1635,8 +1639,9 @@ void raft_server::handle_append_entries_resp(resp_msg& resp) {
                     p_tr("sm committed index of peer %d: %" PRIu64 " -> %" PRIu64,
                          p->get_id(), prev_sm_committed_idx, new_sm_committed_idx);
                     p->set_sm_committed_idx(new_sm_committed_idx);
-                    p->set_vote_rule_rpc_id
-                        ( appendix->vote_rule_ ? resp.get_rpc_client_id() : 0 );
+                    p->set_config_report
+                        ( appendix->config_idx_ ? resp.get_rpc_client_id() : 0,
+                          appendix->config_idx_ );
                     sm_committed_idx_updated = true;
                 }
 
@@ -1656,7 +1661,7 @@ void raft_server::handle_append_entries_resp(resp_msg& resp) {
         }
         if (!sm_committed_idx_updated) {
             p->set_sm_committed_idx(0);
-            p->set_vote_rule_rpc_id(0);
+            p->set_config_report(0, 0);
         }
 
         cb_func::Param param(id_, leader_, p->get_id());

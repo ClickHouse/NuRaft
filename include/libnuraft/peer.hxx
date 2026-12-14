@@ -135,7 +135,8 @@ public:
         , next_log_idx_(0)
         , last_accepted_log_idx_(0)
         , sm_committed_idx_(0)
-        , vote_rule_rpc_id_(0)
+        , reported_config_idx_(0)
+        , config_report_rpc_id_(0)
         , next_batch_size_hint_in_bytes_(0)
         , matched_idx_(0)
         , next_log_idx_floor_(0)
@@ -281,16 +282,21 @@ public:
         sm_committed_idx_ = to;
     }
 
-    // A report holds only for the RPC client that delivered it: a peer
-    // that reconnects may have restarted without the vote rule.
-    bool get_vote_rule_reported() {
+    // The config log index that this peer last reported, or 0. A report
+    // holds only for the RPC client that delivered it: a peer that
+    // reconnects may have restarted without the snapshot receiver exclusion.
+    uint64_t get_reported_config_idx() {
         std::lock_guard<std::mutex> l(rpc_protector_);
-        uint64_t rpc_client_id = vote_rule_rpc_id_;
-        return rpc_client_id && rpc_ && rpc_->get_id() == rpc_client_id;
+        uint64_t rpc_client_id = config_report_rpc_id_;
+        if (!rpc_client_id || !rpc_ || rpc_->get_id() != rpc_client_id) {
+            return 0;
+        }
+        return reported_config_idx_;
     }
 
-    void set_vote_rule_rpc_id(uint64_t rpc_client_id) {
-        vote_rule_rpc_id_ = rpc_client_id;
+    void set_config_report(uint64_t rpc_client_id, uint64_t config_idx) {
+        reported_config_idx_ = config_idx;
+        config_report_rpc_id_ = rpc_client_id;
     }
 
     int64 get_next_batch_size_hint_in_bytes() const {
@@ -659,11 +665,15 @@ private:
     std::atomic<uint64_t> sm_committed_idx_;
 
     /**
-     * ID of the RPC client that delivered the last state machine index
-     * report of this peer, if that report said that it applies the
-     * snapshot receiver exclusion's vote rule, or zero.
+     * Log index of the config of this peer, as its last report says.
      */
-    std::atomic<uint64_t> vote_rule_rpc_id_;
+    std::atomic<uint64_t> reported_config_idx_;
+
+    /**
+     * ID of the RPC client that delivered the last report of this peer,
+     * if that report has its config log index, or zero.
+     */
+    std::atomic<uint64_t> config_report_rpc_id_;
 
     /**
      * Hint of the next log batch size in bytes.

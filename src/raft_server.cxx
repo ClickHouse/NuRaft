@@ -636,20 +636,12 @@ int32 raft_server::get_quorum_for_election() {
 int32 raft_server::get_quorum_for_commit() {
     ptr<raft_params> params = ctx_->get_params();
     int32 num_voting_members = get_num_voting_members();
-    // A leaving voter counts until it has left: it can still elect with the
-    // configuration before its removal.
-    int32 num_voters = num_voting_members;
-    if ( srv_to_leave_ &&
-         !srv_to_leave_->is_learner() &&
-         !srv_to_leave_->is_new_joiner() ) {
-        num_voters++;
-    }
     // Receivers are left out only with two voters that both have to vote,
     // where the leader alone meets every election, once the other voter has
     // applied this config: it then refuses the vote to any other server.
     bool exclude_receivers =
         params->exclude_snp_receiver_from_quorum_ &&
-        num_voters == 2 &&
+        num_voting_members == 2 &&
         get_quorum_for_election() == 1 &&
         !config_changing_ &&
         is_config_applied_by_voters();
@@ -675,8 +667,8 @@ bool raft_server::is_config_applied_by_voters() {
     ulong config_idx = get_config()->get_log_idx();
     bool applied = true;
     for_each_voting_members([&](const ptr<peer>& p, int32_t) {
-        if ( !p->get_vote_rule_reported() ||
-             p->get_sm_committed_idx() < config_idx ) applied = false;
+        uint64_t reported_idx = p->get_reported_config_idx();
+        if (!reported_idx || reported_idx < config_idx) applied = false;
     });
     return applied;
 }
@@ -938,16 +930,13 @@ ptr<resp_msg> raft_server::process_req(req_msg& req,
     if ( req.get_type() == msg_type::request_vote_request &&
          ctx_->get_params()->exclude_snp_receiver_from_quorum_ ) {
         // With two voters, a leader may have committed an entry alone, which
-        // a server that is not a voter of the newest config in this log may
-        // lack. Its term is not taken, so it does not depose a leader either.
-        ptr<cluster_config> newest = get_newest_log_config();
-        int32 num_voters = 0;
-        for (const ptr<srv_config>& s: newest->get_servers()) {
-            if (!s->is_learner() && !s->is_new_joiner()) num_voters++;
-        }
-        ptr<srv_config> s_conf = newest->get_server(req.get_src());
-        if ( num_voters == 2 &&
-             ( !s_conf || s_conf->is_learner() || s_conf->is_new_joiner() ) ) {
+        // a server that is a voter of neither the applied config nor the
+        // newest config in this log may lack. The refusal does not take its
+        // term.
+        std::set<int32> voters = get_voter_ids(get_config());
+        if ( voters.size() == 2 &&
+             !voters.count(req.get_src()) &&
+             !get_voter_ids(get_newest_log_config()).count(req.get_src()) ) {
             p_in("refuse vote request from %d, not a voter of my config",
                  req.get_src());
             return cs_new<resp_msg>( state_->get_term(),
@@ -2346,8 +2335,6 @@ ptr<cluster_config> raft_server::clone_latest_config() const {
     return cluster_config::deserialize(*enc_conf);
 }
 
-// The newest config in the log: the current config, or a later entry that
-// the state machine has not applied yet.
 ptr<cluster_config> raft_server::get_newest_log_config() {
     ptr<cluster_config> last_config = get_config();
 

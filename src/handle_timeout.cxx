@@ -196,7 +196,7 @@ void raft_server::handle_hb_timeout(int32 srv_id) {
         update_target_priority();
         hb_alive_ = true;
         // The leader alone can become enough to commit without a new write,
-        // e.g. when a removed server leaves while a voter receives a snapshot.
+        // e.g. when a voter starts to receive a snapshot after an append.
         uint64_t leader_index = get_current_leader_index();
         if ( get_quorum_for_commit() == 0 &&
              leader_index > quick_commit_index_ ) {
