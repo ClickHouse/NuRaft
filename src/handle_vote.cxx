@@ -79,13 +79,17 @@ ulong raft_server::get_unapplied_voter_change_idx() {
                  "change, treat it as one: %s", ii, ex.what());
             return ii;
         }
-        std::set<int32> voters;
-        for (const ptr<srv_config>& s: conf->get_servers()) {
-            if (!s->is_learner() && !s->is_new_joiner()) voters.insert(s->get_id());
-        }
-        if (voters != counted) return ii;
+        if (get_voter_ids(conf) != counted) return ii;
     }
     return 0;
+}
+
+std::set<int32> raft_server::get_voter_ids(const ptr<cluster_config>& conf) {
+    std::set<int32> voters;
+    for (const ptr<srv_config>& s: conf->get_servers()) {
+        if (!s->is_learner() && !s->is_new_joiner()) voters.insert(s->get_id());
+    }
+    return voters;
 }
 
 void raft_server::request_prevote() {

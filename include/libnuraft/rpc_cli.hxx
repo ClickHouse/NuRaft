@@ -52,6 +52,8 @@ public:
                       rpc_handler& when_done,
                       uint64_t send_timeout_ms = 0) = 0;
 
+    // Unique among the clients that one factory creates: a new connection
+    // gets a new ID.
     virtual uint64_t get_id() const = 0;
 
     virtual bool is_abandoned() const = 0;

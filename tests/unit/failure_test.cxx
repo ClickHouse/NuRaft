@@ -1690,8 +1690,8 @@ int new_leader_takes_over_removal_test(bool silent) {
 }
 
 // As in `new_leader_takes_over_removal_test`, S2 takes over S1's removal of
-// S3. While S1 receives a snapshot, S2 commits alone only once S3 has left.
-int snapshot_receiver_waits_for_taken_over_removal_test() {
+// S3. While S1 receives a snapshot, S2 commits alone before S3 has left.
+int snapshot_receiver_left_out_in_taken_over_removal_test() {
     FakeCluster c(3);
     RaftPkg& s1 = c[1];
     RaftPkg& s2 = c[2];
@@ -1700,11 +1700,16 @@ int snapshot_receiver_waits_for_taken_over_removal_test() {
 
     uint64_t b = 0;
     CHK_Z( start_group_for_leave_test(pkgs, b) );
-    raft_params param = s2.raftServer->get_current_params();
-    param.exclude_snp_receiver_from_quorum_ = true;
-    // S2 keeps its log after its snapshot: only S1 receives the snapshot.
-    param.reserved_log_items_ = 100;
-    s2.raftServer->update_params(param);
+    for (RaftPkg* pp: pkgs) {
+        raft_params param = pp->raftServer->get_current_params();
+        param.exclude_snp_receiver_from_quorum_ = true;
+        if (pp == &s2) {
+            // S2 keeps its log after its snapshot: only S1 receives the
+            // snapshot.
+            param.reserved_log_items_ = 100;
+        }
+        pp->raftServer->update_params(param);
+    }
 
     // S2 is busy with a heartbeat while S1 appends the removal config `T`.
     s1.fTimer->invoke( timer_task_type::heartbeat_timer );
@@ -1730,6 +1735,12 @@ int snapshot_receiver_waits_for_taken_over_removal_test() {
     CHK_TRUE( s2.fNet->execReqResp(s1.myEndpoint) );
     CHK_GT( drain_peer(s2, s1.myEndpoint, 100), -1 );
     CHK_Z( wait_for_sm_exec({&s2}, COMMIT_TIMEOUT_SEC) );
+    // S1 reports that it applied S2's config.
+    CHK_Z( wait_for_sm_exec({&s1}, COMMIT_TIMEOUT_SEC) );
+    if (!s2.fNet->getNumPendingReqs(s1.myEndpoint)) {
+        s2.fTimer->invoke( timer_task_type::heartbeat_timer );
+    }
+    CHK_TRUE( s2.fNet->execReqResp(s1.myEndpoint) );
     CHK_EQ( T + 1, s2.raftServer->get_committed_log_idx() );
     CHK_NULL( s2.raftServer->get_config()->get_server(3).get() );
     CHK_EQ( 2, s2.fNet->getNumVotingMembers(s2.raftServer.get()) );
@@ -1747,7 +1758,8 @@ int snapshot_receiver_waits_for_taken_over_removal_test() {
     msg->put("y");
     CHK_TRUE( s2.raftServer->append_entries( {msg} )->get_accepted() );
     uint64_t y_idx = s2.raftServer->get_last_log_idx();
-    CHK_GT( y_idx, s2.raftServer->get_target_committed_log_idx() );
+    CHK_GTEQ( s2.raftServer->get_target_committed_log_idx(), y_idx );
+    CHK_NONNULL( s2.fNet->getSrvToLeave(s2.raftServer.get()).get() );
 
     for (size_t ii = 0; ii < 10; ++ii) {
         if (!s2.fNet->getPeer(s2.raftServer.get(), 3)) break;
@@ -1760,9 +1772,227 @@ int snapshot_receiver_waits_for_taken_over_removal_test() {
     CHK_NULL( s2.fNet->getPeer(s2.raftServer.get(), 3).get() );
     CHK_TRUE( s2.fNet->hasPeerSnapshotSyncCtx(s2.raftServer.get(), s1.myId) );
 
-    // With no new write, the next heartbeat commits the held-back entry.
-    s2.fTimer->invoke( timer_task_type::heartbeat_timer );
-    CHK_GTEQ( s2.raftServer->get_target_committed_log_idx(), y_idx );
+    return 0;
+}
+
+// S1 removes S3 (kinds 0, 1 and 3) or makes it a learner (kind 2), and S3
+// does not learn it. A server refuses the vote to S3 without taking its
+// term: S2 (kind 1: after a restart), or S1, the leader (kind 3). Kind 4:
+// S2 has the config adding S3 in its log, not applied, and grants it.
+int voter_refuses_non_voter_test(int kind) {
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
+
+    uint64_t b = 0;
+    if (kind == 4) {
+        CHK_Z( start_group_for_leave_test({&s1, &s2}, b, {&s3}) );
+    } else {
+        CHK_Z( start_group_for_leave_test(pkgs, b) );
+    }
+    for (RaftPkg* pp: pkgs) {
+        raft_params param = pp->raftServer->get_current_params();
+        param.exclude_snp_receiver_from_quorum_ = true;
+        pp->raftServer->update_params(param);
+    }
+
+    if (kind == 4) {
+        s2.raftServer->pause_state_machine_execution();
+        CHK_TRUE( s1.raftServer->add_srv( *s3.getTestMgr()->get_srv_config() )
+                      ->get_accepted() );
+        // The join request, then the log sync, until S1 appends the config.
+        for (size_t ii = 0; ii < 10; ++ii) {
+            ptr<cluster_config> c_conf =
+                s1.fNet->getUncommittedConfig(s1.raftServer.get());
+            if (c_conf && c_conf->get_server(3)) break;
+            CHK_TRUE( s1.fNet->execReqResp(s3.myEndpoint) );
+        }
+        ptr<cluster_config> join =
+            s1.fNet->getUncommittedConfig(s1.raftServer.get());
+        CHK_NONNULL( join.get() );
+        CHK_NONNULL( join->get_server(3).get() );
+        CHK_GT( drain_peer(s1, s2.myEndpoint, 100), -1 );
+
+        ulong last_idx = s2.raftServer->get_last_log_idx();
+        ptr<log_entry> last =
+            s2.getTestMgr()->load_log_store()->entry_at(last_idx);
+        CHK_EQ( (int)log_val_type::conf, (int)last->get_val_type() );
+        ptr<cluster_config> s2_newest =
+            cluster_config::deserialize(last->get_buf());
+        CHK_NONNULL( s2_newest->get_server(3).get() );
+        CHK_FALSE( s2_newest->get_server(3)->is_learner() );
+        CHK_NULL( s2.raftServer->get_config()->get_server(3).get() );
+
+    } else {
+        if (kind == 2) {
+            CHK_TRUE( s1.raftServer->flip_learner_flag(3, true)
+                          ->get_accepted() );
+        } else {
+            CHK_TRUE( s1.raftServer->remove_srv(3)->get_accepted() );
+            // The leave request; nothing more goes to S3.
+            CHK_TRUE( s1.fNet->execReqResp(s3.myEndpoint) );
+        }
+        CHK_GT( drain_peer(s1, s2.myEndpoint, 100), -1 );
+        CHK_Z( wait_for_sm_exec({&s1, &s2}, COMMIT_TIMEOUT_SEC) );
+        if (kind == 2) {
+            CHK_TRUE( s2.raftServer->get_config()->get_server(3)
+                          ->is_learner() );
+        } else {
+            CHK_NULL( s2.raftServer->get_config()->get_server(3).get() );
+        }
+    }
+
+    if (kind == 1) {
+        raft_params params = s2.raftServer->get_current_params();
+        s2.raftServer->shutdown();
+        raft_server::init_options opt(false, true, true);
+        opt.raft_callback_ = cb_default;
+        s2.restartServer(&params, opt);
+        s2.fNet->listen(s2.raftServer);
+        CHK_NULL( s2.raftServer->get_config()->get_server(3).get() );
+    }
+
+    // A vote request as up to date as the receiver's log.
+    RaftPkg& r = (kind == 3) ? s1 : s2;
+    auto vote = [&](int32 src) -> bool {
+        ptr<req_msg> req = cs_new<req_msg>
+                           ( r.raftServer->get_term() + 1,
+                             msg_type::request_vote_request,
+                             src, r.myId,
+                             r.raftServer->get_last_log_term(),
+                             r.raftServer->get_last_log_idx(), 0 );
+        return r.fNet->gotMsg(req)->get_accepted();
+    };
+    if (kind == 4) {
+        CHK_TRUE( vote(3) );
+    } else {
+        uint64_t t = r.raftServer->get_term();
+        CHK_FALSE( vote(3) );
+        CHK_EQ( t, r.raftServer->get_term() );
+        if (kind == 3) {
+            CHK_TRUE( s1.raftServer->is_leader() );
+        } else {
+            // S1, a voter, with the same log.
+            CHK_TRUE( vote(1) );
+        }
+    }
+
+    if (kind == 4) {
+        s2.raftServer->resume_state_machine_execution();
+    }
+
+    return 0;
+}
+
+// S1 makes S3 a learner (kind 0) or removes it (kind 1), and restarts
+// before it sends that config. S1's config still has three voters, so S1
+// grants S3 its vote although the newest config in its log has two.
+int voter_grants_voter_of_applied_config_test(int kind) {
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
+
+    uint64_t b = 0;
+    CHK_Z( start_group_for_leave_test(pkgs, b) );
+    for (RaftPkg* pp: pkgs) {
+        raft_params param = pp->raftServer->get_current_params();
+        param.exclude_snp_receiver_from_quorum_ = true;
+        pp->raftServer->update_params(param);
+    }
+
+    if (kind == 0) {
+        CHK_TRUE( s1.raftServer->flip_learner_flag(3, true)->get_accepted() );
+    } else {
+        CHK_TRUE( s1.raftServer->remove_srv(3)->get_accepted() );
+        // The leave request, then S1 appends the removal.
+        CHK_TRUE( s1.fNet->execReqResp(s3.myEndpoint) );
+    }
+    ulong conf_idx = s1.raftServer->get_last_log_idx();
+    CHK_EQ( (int)log_val_type::conf,
+            (int)s1.getTestMgr()->load_log_store()->entry_at(conf_idx)
+                                                 ->get_val_type() );
+    CHK_GT( conf_idx, s1.raftServer->get_target_committed_log_idx() );
+
+    // The config reaches no other server.
+    fail_pending_requests(pkgs);
+    raft_params params = s1.raftServer->get_current_params();
+    s1.raftServer->shutdown();
+    raft_server::init_options opt(false, true, true);
+    opt.raft_callback_ = cb_default;
+    s1.restartServer(&params, opt);
+    s1.fNet->listen(s1.raftServer);
+    CHK_EQ( conf_idx, s1.raftServer->get_last_log_idx() );
+    ptr<srv_config> s3_conf = s1.raftServer->get_config()->get_server(3);
+    CHK_NONNULL( s3_conf.get() );
+    CHK_FALSE( s3_conf->is_learner() );
+
+    // A vote request as up to date as S1's log.
+    ptr<req_msg> req = cs_new<req_msg>
+                       ( s1.raftServer->get_term() + 1,
+                         msg_type::request_vote_request,
+                         3, s1.myId,
+                         s1.raftServer->get_last_log_term(),
+                         s1.raftServer->get_last_log_idx(), 0 );
+    CHK_TRUE( s1.fNet->gotMsg(req)->get_accepted() );
+
+    return 0;
+}
+
+// S1 adds S3 to S1, S2 and S4 and commits the add with S4, while S2 never
+// receives it. S2's config has three voters, so S2 grants S3 its vote, as
+// without the option.
+int voter_admits_voter_of_unseen_add_test() {
+    FakeCluster c(4);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    RaftPkg& s4 = c[4];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
+
+    uint64_t b = 0;
+    CHK_Z( start_group_for_leave_test({&s1, &s2, &s4}, b, {&s3}) );
+    for (RaftPkg* pp: pkgs) {
+        raft_params param = pp->raftServer->get_current_params();
+        param.exclude_snp_receiver_from_quorum_ = true;
+        pp->raftServer->update_params(param);
+    }
+
+    CHK_TRUE( s1.raftServer->add_srv( *s3.getTestMgr()->get_srv_config() )
+                  ->get_accepted() );
+    // The join request, then the log sync, until S1 appends the config.
+    for (size_t ii = 0; ii < 10; ++ii) {
+        ptr<cluster_config> c_conf =
+            s1.fNet->getUncommittedConfig(s1.raftServer.get());
+        if (c_conf && c_conf->get_server(3)) break;
+        CHK_TRUE( s1.fNet->execReqResp(s3.myEndpoint) );
+    }
+    ptr<cluster_config> join =
+        s1.fNet->getUncommittedConfig(s1.raftServer.get());
+    CHK_NONNULL( join.get() );
+    CHK_NONNULL( join->get_server(3).get() );
+    uint64_t add_idx = join->get_log_idx();
+
+    // Nothing is delivered to S2 from here on.
+    CHK_GT( drain_peer(s1, s4.myEndpoint, 100), -1 );
+    CHK_GTEQ( s1.raftServer->get_target_committed_log_idx(), add_idx );
+    CHK_GT( add_idx, s2.raftServer->get_last_log_idx() );
+    CHK_NULL( s2.raftServer->get_config()->get_server(3).get() );
+
+    // A vote request as up to date as S2's log.
+    auto vote = [&](int32 src) -> bool {
+        ptr<req_msg> req = cs_new<req_msg>
+                           ( s2.raftServer->get_term() + 1,
+                             msg_type::request_vote_request,
+                             src, s2.myId,
+                             s2.raftServer->get_last_log_term(),
+                             s2.raftServer->get_last_log_idx(), 0 );
+        return s2.fNet->gotMsg(req)->get_accepted();
+    };
+    CHK_TRUE( vote(3) );
+
     return 0;
 }
 
@@ -3612,8 +3842,19 @@ int main(int argc, char** argv) {
                new_leader_takes_over_removal_test,
                TestRange<bool>({false, true}) );
 
-    ts.doTest( "snapshot receiver waits for taken over removal test",
-               snapshot_receiver_waits_for_taken_over_removal_test );
+    ts.doTest( "snapshot receiver left out in taken over removal test",
+               snapshot_receiver_left_out_in_taken_over_removal_test );
+
+    ts.doTest( "voter refuses non voter test",
+               voter_refuses_non_voter_test,
+               TestRange<int>({0, 1, 2, 3, 4}) );
+
+    ts.doTest( "voter admits voter of unseen add test",
+               voter_admits_voter_of_unseen_add_test );
+
+    ts.doTest( "voter grants voter of applied config test",
+               voter_grants_voter_of_applied_config_test,
+               TestRange<int>({0, 1}) );
 
     ts.doTest( "new leader takes over newest removal test",
                new_leader_takes_over_newest_removal_test,
