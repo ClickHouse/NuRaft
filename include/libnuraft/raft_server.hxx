@@ -1182,6 +1182,10 @@ protected:
     ptr< cmd_result< ptr<buffer> > >
         handle_cli_req_callback_async(ptr< cmd_result< ptr<buffer> > > async_res);
 
+    // Nobody waits for the blocking result `elem` from now on: erases it if
+    // it is set, else leaves that to the commit or the scan.
+    void release_commit_ret_elem(const ptr<commit_ret_elem>& elem);
+
     void drop_all_pending_commit_elems();
     void drop_all_sm_watcher_elems();
 
@@ -1387,8 +1391,7 @@ protected:
 
     void commit_app_log(ulong idx_to_commit,
                         ptr<log_entry>& le,
-                        bool need_to_handle_commit_elem,
-                        bool initial_commit_exec);
+                        bool need_to_handle_commit_elem);
     void commit_conf(ulong idx_to_commit, ptr<log_entry>& le);
 
     // Notifies the results up to the notify target, if it is above the

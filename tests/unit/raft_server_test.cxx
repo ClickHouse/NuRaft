@@ -28,6 +28,7 @@ limitations under the License.
 #include <algorithm>
 #include <iterator>
 #include <set>
+#include <stdexcept>
 #include <stdio.h>
 #include <string>
 
@@ -6314,6 +6315,385 @@ int async_append_handler_test() {
     return 0;
 }
 
+int tracked_write_committed_during_append_test(bool use_global_mgr) {
+    reset_log_files();
+    if (use_global_mgr) {
+        nuraft_global_mgr::init();
+    }
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    // Runs once, inside S1's `AppendLogs` callback of write B.
+    std::function<int()> in_append_logs;
+    int in_append_logs_rc = -1;
+    cb_func::func_type cb = [&](cb_func::Type type, cb_func::Param* param) {
+        if (type == cb_func::Type::AppendLogs && in_append_logs) {
+            std::function<int()> func = std::move(in_append_logs);
+            in_append_logs = nullptr;
+            in_append_logs_rc = func();
+        }
+        return cb_default(type, param);
+    };
+
+    std::atomic<bool> got_a(false);
+    EventAwaiter ea_a;
+    std::atomic<bool> got_b(false);
+    EventAwaiter ea_b;
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    TestSuite::GcFunc teardown([&]() {
+        for (RaftPkg* pp: {&s2, &s3}) {
+            if (pp->raftServer && pp->raftServer->is_state_machine_execution_paused()) {
+                pp->raftServer->resume_state_machine_execution();
+            }
+        }
+        for (RaftPkg* pp: pkgs) {
+            if (pp->raftServer) pp->raftServer->shutdown();
+        }
+        f_base->destroy();
+        if (use_global_mgr) {
+            nuraft_global_mgr::shutdown();
+        }
+    });
+
+    CHK_Z( launch_servers( pkgs, nullptr, false, cb ) );
+    CHK_Z( make_group( pkgs ) );
+
+    for (auto& entry: pkgs) {
+        RaftPkg* pp = entry;
+        raft_params param = pp->raftServer->get_current_params();
+        param.locking_method_type_ = raft_params::dual_mutex;
+        param.return_method_ = raft_params::async_handler;
+        param.track_peers_sm_commit_idx_ = true;
+        pp->raftServer->update_params(param);
+    }
+
+    // S2 and S3 report their state machine commit index.
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    CHK_TRUE( s1.fNet->execReqResp() );
+    ptr<peer> s2_peer = s1.fNet->getPeer(s1.raftServer.get(), s2.myId);
+    ptr<peer> s3_peer = s1.fNet->getPeer(s1.raftServer.get(), s3.myId);
+    CHK_NONNULL( s2_peer.get() );
+    CHK_NONNULL( s3_peer.get() );
+    CHK_GT( s2_peer->get_sm_committed_idx(), (uint64_t)0 );
+    CHK_GT( s3_peer->get_sm_committed_idx(), (uint64_t)0 );
+
+    // S2 and S3 apply nothing until both writes are committed, so their
+    // reports move the notify target from below A straight to B.
+    s2.raftServer->pause_state_machine_execution(COMMIT_TIMEOUT_SEC * 1000);
+    s3.raftServer->pause_state_machine_execution(COMMIT_TIMEOUT_SEC * 1000);
+    CHK_TRUE( s2.raftServer->is_state_machine_execution_paused() );
+    CHK_TRUE( s3.raftServer->is_state_machine_execution_paused() );
+
+    std::string test_msg = "test";
+    ptr<buffer> msg_a = buffer::alloc(test_msg.size() + 1);
+    msg_a->put(test_msg);
+    ptr< cmd_result< ptr<buffer> > > ret_a =
+        s1.raftServer->append_entries( {msg_a} );
+    CHK_TRUE( ret_a->get_accepted() );
+    ulong idx_a = s1.raftServer->get_last_log_idx();
+    ulong idx_b = idx_a + 1;
+    cmd_result< ptr<buffer> >::handler_type handler_a =
+        [&](ptr<buffer>& result, ptr<std::exception>& err) {
+            got_a = true;
+            ea_a.invoke();
+        };
+    ret_a->when_ready( handler_a );
+
+    in_append_logs = [&]() -> int {
+        CHK_EQ( idx_b, s1.raftServer->get_last_log_idx() );
+
+        // S2 and S3 store A and B and learn that B is committed.
+        for (size_t ii = 0; ii < 5; ++ii) {
+            if (s2.raftServer->get_target_committed_log_idx() == idx_b &&
+                s3.raftServer->get_target_committed_log_idx() == idx_b) {
+                break;
+            }
+            s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+            CHK_TRUE( s1.fNet->execReqResp() );
+        }
+        CHK_EQ( idx_b, s2.raftServer->get_target_committed_log_idx() );
+        CHK_EQ( idx_b, s3.raftServer->get_target_committed_log_idx() );
+        CHK_Z( wait_for_sm_exec({&s1}, COMMIT_TIMEOUT_SEC) );
+        CHK_EQ( idx_b, s1.raftServer->get_committed_log_idx() );
+        CHK_FALSE( ret_a->has_result() );
+
+        // S2 and S3 apply A and B, then report B.
+        s2.raftServer->resume_state_machine_execution();
+        s3.raftServer->resume_state_machine_execution();
+        CHK_Z( wait_for_sm_exec({&s2, &s3}, COMMIT_TIMEOUT_SEC) );
+        for (size_t ii = 0; ii < 3; ++ii) {
+            if (s2_peer->get_sm_committed_idx() == idx_b &&
+                s3_peer->get_sm_committed_idx() == idx_b) {
+                break;
+            }
+            s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+            CHK_TRUE( s1.fNet->execReqResp() );
+        }
+        CHK_EQ( idx_b, s2_peer->get_sm_committed_idx() );
+        CHK_EQ( idx_b, s3_peer->get_sm_committed_idx() );
+
+        // The scan that returns A's result has passed B.
+        ea_a.wait_ms(COMMIT_TIMEOUT_SEC * 1000);
+        CHK_TRUE( got_a );
+        return 0;
+    };
+
+    ptr<buffer> msg_b = buffer::alloc(test_msg.size() + 1);
+    msg_b->put(test_msg);
+    ptr< cmd_result< ptr<buffer> > > ret_b =
+        s1.raftServer->append_entries( {msg_b} );
+    CHK_Z( in_append_logs_rc );
+    CHK_TRUE( ret_b->get_accepted() );
+    cmd_result< ptr<buffer> >::handler_type handler_b =
+        [&](ptr<buffer>& result, ptr<std::exception>& err) {
+            got_b = true;
+            ea_b.invoke();
+        };
+    ret_b->when_ready( handler_b );
+
+    // Nothing is delivered from here on.
+    ea_b.wait_ms(COMMIT_TIMEOUT_SEC * 1000);
+    CHK_TRUE( got_b );
+    CHK_EQ( cmd_result_code::OK, ret_b->get_result_code() );
+    ptr<buffer> result_b = ret_b->get();
+    CHK_NONNULL( result_b.get() );
+    result_b->pos(0);
+    buffer_serializer bs(result_b);
+    CHK_EQ( idx_b, bs.get_u64() );
+
+    return 0;
+}
+
+int async_write_committed_during_append_test() {
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    // S1 commits and applies the write inside its `AppendLogs` callback.
+    ulong idx = 0;
+    bool commit_in_append = false;
+    int in_append_logs_rc = -1;
+    auto commit_on_s1 = [&]() -> int {
+        for (size_t ii = 0; ii < 3; ++ii) {
+            if (s1.raftServer->get_target_committed_log_idx() == idx) {
+                break;
+            }
+            s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+            CHK_TRUE( s1.fNet->execReqResp() );
+        }
+        CHK_EQ( idx, s1.raftServer->get_target_committed_log_idx() );
+        CHK_Z( wait_for_sm_exec({&s1}, COMMIT_TIMEOUT_SEC) );
+        CHK_EQ( idx, s1.raftServer->get_committed_log_idx() );
+        return 0;
+    };
+    cb_func::func_type cb = [&](cb_func::Type type, cb_func::Param* param) {
+        if (type == cb_func::Type::AppendLogs && commit_in_append) {
+            commit_in_append = false;
+            in_append_logs_rc = commit_on_s1();
+        }
+        return cb_default(type, param);
+    };
+
+    TestSuite::GcFunc teardown([&]() {
+        for (RaftPkg* pp: pkgs) {
+            if (pp->raftServer) pp->raftServer->shutdown();
+        }
+        f_base->destroy();
+    });
+
+    CHK_Z( launch_servers( pkgs, nullptr, false, cb ) );
+    CHK_Z( make_group( pkgs ) );
+
+    for (auto& entry: pkgs) {
+        RaftPkg* pp = entry;
+        raft_params param = pp->raftServer->get_current_params();
+        param.locking_method_type_ = raft_params::dual_mutex;
+        param.return_method_ = raft_params::async_handler;
+        pp->raftServer->update_params(param);
+    }
+
+    idx = s1.raftServer->get_last_log_idx() + 1;
+    std::string test_msg = "test";
+    ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
+    msg->put(test_msg);
+    commit_in_append = true;
+    ptr< cmd_result< ptr<buffer> > > ret =
+        s1.raftServer->append_entries( {msg} );
+    CHK_FALSE( commit_in_append );
+    CHK_Z( in_append_logs_rc );
+    CHK_TRUE( ret->get_accepted() );
+    CHK_TRUE( ret->has_result() );
+    CHK_EQ( cmd_result_code::OK, ret->get_result_code() );
+    CHK_NONNULL( ret->get().get() );
+
+    // Nothing holds the result once the client drops it.
+    ret.reset();
+    CHK_NULL( s1.getTestSm()->getHeldCommitResult(idx).get() );
+
+    return 0;
+}
+
+// `mode` bit 0: S1 applies the write before its callback aborts it.
+// Bit 1: with `track_peers_sm_commit_idx_`.
+// Bit 2: the callback throws instead of returning `ReturnNull`.
+int append_logs_abort_releases_result_test(int mode) {
+    const bool commit_before_abort = mode & 1;
+    const bool track_sm_commit = mode & 2;
+    const bool throw_in_callback = mode & 4;
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    ulong idx = 0;
+    // S1 commits and applies `idx`.
+    auto commit_on_s1 = [&]() -> int {
+        for (size_t ii = 0; ii < 3; ++ii) {
+            if (s1.raftServer->get_target_committed_log_idx() == idx) {
+                break;
+            }
+            s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+            CHK_TRUE( s1.fNet->execReqResp() );
+        }
+        CHK_EQ( idx, s1.raftServer->get_target_committed_log_idx() );
+        CHK_Z( wait_for_sm_exec({&s1}, COMMIT_TIMEOUT_SEC) );
+        CHK_EQ( idx, s1.raftServer->get_committed_log_idx() );
+        return 0;
+    };
+
+    // S1's `AppendLogs` callback of the write aborts it.
+    bool abort_append = false;
+    int in_append_logs_rc = -1;
+    cb_func::func_type cb = [&](cb_func::Type type, cb_func::Param* param) {
+        if (type == cb_func::Type::AppendLogs && abort_append) {
+            abort_append = false;
+            in_append_logs_rc = commit_before_abort ? commit_on_s1() : 0;
+            if (throw_in_callback) {
+                throw std::runtime_error("AppendLogs aborts the write");
+            }
+            return cb_func::ReturnCode::ReturnNull;
+        }
+        return cb_default(type, param);
+    };
+
+    TestSuite::GcFunc teardown([&]() {
+        for (RaftPkg* pp: pkgs) {
+            if (pp->raftServer) pp->raftServer->shutdown();
+        }
+        f_base->destroy();
+    });
+
+    CHK_Z( launch_servers( pkgs, nullptr, false, cb ) );
+    CHK_Z( make_group( pkgs ) );
+
+    for (auto& entry: pkgs) {
+        RaftPkg* pp = entry;
+        raft_params param = pp->raftServer->get_current_params();
+        param.locking_method_type_ = raft_params::dual_mutex;
+        param.return_method_ = raft_params::blocking;
+        param.track_peers_sm_commit_idx_ = track_sm_commit;
+        pp->raftServer->update_params(param);
+    }
+
+    ptr<peer> s2_peer = s1.fNet->getPeer(s1.raftServer.get(), s2.myId);
+    ptr<peer> s3_peer = s1.fNet->getPeer(s1.raftServer.get(), s3.myId);
+    CHK_NONNULL( s2_peer.get() );
+    CHK_NONNULL( s3_peer.get() );
+    if (track_sm_commit) {
+        // S2 and S3 report their state machine commit index, so that the
+        // notify target stays below the write until they apply it.
+        s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+        CHK_TRUE( s1.fNet->execReqResp() );
+        CHK_GT( s2_peer->get_sm_committed_idx(), (uint64_t)0 );
+        CHK_GT( s3_peer->get_sm_committed_idx(), (uint64_t)0 );
+    }
+
+    idx = s1.raftServer->get_last_log_idx() + 1;
+    std::string test_msg = "test";
+    ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
+    msg->put(test_msg);
+    abort_append = true;
+    ptr< cmd_result< ptr<buffer> > > ret;
+    bool thrown = false;
+    try {
+        ret = s1.raftServer->append_entries( {msg} );
+    } catch (const std::runtime_error&) {
+        thrown = true;
+    }
+    CHK_FALSE( abort_append );
+    CHK_Z( in_append_logs_rc );
+    CHK_EQ( throw_in_callback, thrown );
+    if (!throw_in_callback) {
+        CHK_EQ( cmd_result_code::BAD_REQUEST, ret->get_result_code() );
+    }
+    if (!commit_before_abort) {
+        CHK_Z( commit_on_s1() );
+    }
+    CHK_NONNULL( s1.getTestSm()->getData(idx).get() );
+
+    if (track_sm_commit && !commit_before_abort) {
+        // The commit keeps the result for the scan.
+        CHK_NONNULL( s1.getTestSm()->getHeldCommitResult(idx).get() );
+
+        // S2 and S3 apply the write and report it, so that the scan passes it.
+        for (size_t ii = 0; ii < 3; ++ii) {
+            if (s2.raftServer->get_target_committed_log_idx() == idx &&
+                s3.raftServer->get_target_committed_log_idx() == idx) {
+                break;
+            }
+            s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+            CHK_TRUE( s1.fNet->execReqResp() );
+        }
+        CHK_EQ( idx, s2.raftServer->get_target_committed_log_idx() );
+        CHK_EQ( idx, s3.raftServer->get_target_committed_log_idx() );
+        CHK_Z( wait_for_sm_exec({&s2, &s3}, COMMIT_TIMEOUT_SEC) );
+        for (size_t ii = 0; ii < 3; ++ii) {
+            if (s2_peer->get_sm_committed_idx() == idx &&
+                s3_peer->get_sm_committed_idx() == idx) {
+                break;
+            }
+            s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+            CHK_TRUE( s1.fNet->execReqResp() );
+        }
+        CHK_EQ( idx, s2_peer->get_sm_committed_idx() );
+        CHK_EQ( idx, s3_peer->get_sm_committed_idx() );
+
+        // The scan runs in S1's commit thread.
+        TestSuite::Timer timer(COMMIT_TIMEOUT_SEC * 1000);
+        while (s1.getTestSm()->getHeldCommitResult(idx) && !timer.timeout()) {
+            TestSuite::sleep_ms(10);
+        }
+    }
+
+    // Nobody waits for the result, so nothing holds it once it is erased.
+    CHK_NULL( s1.getTestSm()->getHeldCommitResult(idx).get() );
+
+    return 0;
+}
+
 int async_append_handler_cancel_test() {
     FakeCluster c(3);
     RaftPkg& s1 = c[1];
@@ -7526,6 +7906,17 @@ int main(int argc, char** argv) {
 
     ts.doTest( "async append handler test",
                async_append_handler_test );
+
+    ts.doTest( "tracked write committed during append test",
+               tracked_write_committed_during_append_test,
+               TestRange<bool>({false, true}) );
+
+    ts.doTest( "async write committed during append test",
+               async_write_committed_during_append_test );
+
+    ts.doTest( "append logs abort releases result test",
+               append_logs_abort_releases_result_test,
+               TestRange<int>({0, 1, 2, 3, 4, 5, 6, 7}) );
 
     ts.doTest( "async append handler cancel test",
                async_append_handler_cancel_test );
