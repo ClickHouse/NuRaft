@@ -233,6 +233,21 @@ ptr<resp_msg> raft_server::handle_cli_req(req_msg& req,
         elem->result_code_ = cmd_result_code::TIMEOUT;
 
         {   auto_lock(commit_ret_elems_lock_);
+            if (stopping_) {
+                // `shutdown` and `stop_server` set `stopping_` before they
+                // drop the pending results, so this one would never be set.
+                p_wn("stopping, cancelled client request %" PRIu64, last_idx);
+                resp->set_result_code(cmd_result_code::CANCELLED);
+                if (ctx_->get_params()->return_method_ == raft_params::async_handler) {
+                    resp->set_async_cb
+                          ( std::bind( &raft_server::handle_cli_req_callback_async,
+                                       this,
+                                       cancelled_result() ) );
+                }
+                resp->accept(log_store_->next_slot());
+                return resp;
+            }
+
             commit_ret_elems_[last_idx] = elem;
 
             switch (ctx_->get_params()->return_method_) {

@@ -481,6 +481,40 @@ void raft_server::commit_conf(ulong idx_to_commit,
 }
 
 void raft_server::scan_sm_commit_and_notify() {
+    if ( !is_sm_commit_notify_pending() ||
+         ctx_->get_params()->track_peers_sm_commit_idx_ == false ) {
+        return;
+    }
+
+    std::unique_lock<std::mutex> l(sm_commit_notifier_lock_);
+    if (sm_commit_notifier_running_) {
+        // The running scan scans again, so that this thread does not wait
+        // for its handlers.
+        sm_commit_notifier_rescan_ = true;
+        return;
+    }
+    sm_commit_notifier_running_ = true;
+
+    // Clear the flag once we exit this function, also by an exception.
+    struct NotifierAutoCleaner {
+        NotifierAutoCleaner(std::function<void()> func) : clean_func_(func) {}
+        ~NotifierAutoCleaner() { clean_func_(); }
+        std::function<void()> clean_func_;
+    } notifier_auto_cleaner([this, &l]() {
+        if (!l.owns_lock()) l.lock();
+        sm_commit_notifier_running_ = false;
+        sm_commit_notifier_cv_.notify_all();
+    });
+
+    do {
+        sm_commit_notifier_rescan_ = false;
+        l.unlock();
+        notify_sm_commit_up_to_target();
+        l.lock();
+    } while (sm_commit_notifier_rescan_);
+}
+
+void raft_server::notify_sm_commit_up_to_target() {
     uint64_t idx_upto = sm_commit_notifier_target_idx_;
     if (idx_upto <= sm_commit_notifier_notified_idx_) {
         return;
@@ -530,6 +564,10 @@ void raft_server::scan_sm_commit_and_notify() {
         }
     }
 
+    // Call the handlers outside `commit_ret_elems_lock_`. The caller keeps
+    // `sm_commit_notifier_running_` set, so that the scans deliver in turn
+    // and `shutdown` waits for the delivery.
+    cre_lock.unlock();
     for (auto& entry: async_elems) {
         ptr<commit_ret_elem>& elem = entry;
         if (elem->async_result_) {

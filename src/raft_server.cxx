@@ -550,6 +550,16 @@ void raft_server::shutdown() {
 
     drop_all_pending_commit_elems();
 
+    // Wait for a scan that took its results before the drop. Its OK handlers
+    // of lower indexes can run at the same time as the CANCELLED handlers
+    // that the drop called for higher ones, as in untracked mode at
+    // step-down.
+    {   std::unique_lock<std::mutex> l(sm_commit_notifier_lock_);
+        sm_commit_notifier_cv_.wait(l, [this]() {
+            return !sm_commit_notifier_running_;
+        });
+    }
+
     p_in("all pending commit elements dropped.");
 
     drop_all_sm_watcher_elems();
