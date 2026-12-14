@@ -1906,6 +1906,19 @@ int stale_term_catch_up_requests_test()
     return 0;
 }
 
+// Counts the `SaveSnapshot` callbacks of S3, which declines every snapshot.
+static std::atomic<size_t> s3_save_snapshot_count(0);
+
+static cb_func::ReturnCode s3_save_snapshot_cb(cb_func::Type type,
+                                               cb_func::Param* param)
+{
+    if (type == cb_func::Type::SaveSnapshot && param && param->myId == 3) {
+        ++s3_save_snapshot_count;
+        return cb_func::ReturnCode::ReturnNull;
+    }
+    return cb_default(type, param);
+}
+
 int snapshot_without_next_index_test()
 {
     FakeCluster c(3);
@@ -1913,7 +1926,8 @@ int snapshot_without_next_index_test()
     RaftPkg& s3 = c[3];
     std::vector<RaftPkg*>& pkgs = c.pkgs;
 
-    CHK_Z( launch_servers( pkgs ) );
+    s3_save_snapshot_count = 0;
+    CHK_Z( launch_servers( pkgs, nullptr, false, s3_save_snapshot_cb ) );
     CHK_Z( make_group( pkgs ) );
 
     raft_params param = s1.raftServer->get_current_params();
@@ -1931,11 +1945,10 @@ int snapshot_without_next_index_test()
     ulong start_idx = s3.getTestMgr()->load_log_store()->start_index();
     ptr<snapshot> last_snp = s3.getTestSm()->last_snapshot();
     CHK_FALSE( s3.getTestMgr()->read_state()->is_receiving_snapshot() );
+    CHK_EQ( 0, s3_save_snapshot_count.load() );
 
     // The leader sends, in its term, the objects of a snapshot whose index
-    // has no next index. A first object goes first: without the check, a
-    // last object makes the test log store compact up to that index, which
-    // never ends.
+    // has no next index.
     ulong snp_idx = std::numeric_limits<ulong>::max();
     ptr<snapshot> snp = cs_new<snapshot>(snp_idx,
                                          term,
@@ -1962,6 +1975,7 @@ int snapshot_without_next_index_test()
                               log_val_type::snp_sync_req));
         bool accepted = true;
         CHK_Z( deliver_by_hand(s1, s3, snp_req, &accepted) );
+        CHK_EQ( 0, s3_save_snapshot_count.load() );
         CHK_FALSE( accepted );
         CHK_FALSE( s3.getTestMgr()->read_state()->is_receiving_snapshot() );
         CHK_EQ( last_idx, s3.raftServer->get_last_log_idx() );
