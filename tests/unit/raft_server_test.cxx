@@ -7065,10 +7065,11 @@ int async_append_handler_cancel_test() {
 
 // `mode` 0: the voters report last; 1: the leader applies last;
 // 2: the leader applies last and two state machines are the quorum;
-// 3: as 2, but S3 does not apply the entry, so S1 and S2 return it.
+// 3: as 2, but S3 does not apply the entry, so S1 and S2 return it;
+// 4: as 3, but the leader applies first, so S2's report returns it.
 int global_commit_worker_result_test(size_t mode) {
-    bool leader_applies_last = mode != 0;
-    bool s3_lags = mode == 3;
+    bool leader_applies_last = mode >= 1 && mode <= 3;
+    bool s3_lags = mode >= 3;
     reset_log_files();
     nuraft_global_config g_config;
     g_config.num_commit_threads_ = 1;
@@ -7162,6 +7163,20 @@ int global_commit_worker_result_test(size_t mode) {
         };
     ret->when_ready( handler );
 
+    // With one commit worker, S4's commit runs after the work queued
+    // before it.
+    auto fence_commit_worker = [&]() -> int {
+        ptr<buffer> s4_msg = buffer::alloc(test_msg.size() + 1);
+        s4_msg->put(test_msg);
+        ptr< cmd_result< ptr<buffer> > > s4_ret =
+            s4.raftServer->append_entries( {s4_msg} );
+        CHK_TRUE( s4_ret->get_accepted() );
+        CHK_EQ( s4.raftServer->get_last_log_idx(),
+                s4.raftServer->get_target_committed_log_idx() );
+        CHK_Z( wait_for_sm_exec({&s4}, COMMIT_TIMEOUT_SEC) );
+        return 0;
+    };
+
     // S2 and S3 store the entry, and S1 commits it.
     CHK_TRUE( s1.fNet->execReqResp() );
     CHK_EQ( idx, s1.raftServer->get_target_committed_log_idx() );
@@ -7169,10 +7184,12 @@ int global_commit_worker_result_test(size_t mode) {
     if (!leader_applies_last) {
         CHK_Z( wait_for_sm_exec({&s1}, COMMIT_TIMEOUT_SEC) );
         CHK_EQ( idx, s1.raftServer->get_committed_log_idx() );
+        // S1's pass, and the notify scan after it, are over.
+        CHK_Z( fence_commit_worker() );
         CHK_FALSE( ret->has_result() );
     }
 
-    // S2 and S3 apply the entry and report it.
+    // S2 (and S3, unless it lags) apply the entry and report it.
     CHK_TRUE( s1.fNet->execReqResp() );
     if (s3_lags) {
         CHK_Z( wait_for_sm_exec({&s2}, COMMIT_TIMEOUT_SEC) );
@@ -7197,16 +7214,9 @@ int global_commit_worker_result_test(size_t mode) {
     }
 
     if (leader_applies_last) {
-        // With one commit worker, S4's commit runs after the requests S1
-        // queued while paused, so none of them can start S1's pass.
-        ptr<buffer> s4_msg = buffer::alloc(test_msg.size() + 1);
-        s4_msg->put(test_msg);
-        ptr< cmd_result< ptr<buffer> > > s4_ret =
-            s4.raftServer->append_entries( {s4_msg} );
-        CHK_TRUE( s4_ret->get_accepted() );
-        CHK_EQ( s4.raftServer->get_last_log_idx(),
-                s4.raftServer->get_target_committed_log_idx() );
-        CHK_Z( wait_for_sm_exec({&s4}, COMMIT_TIMEOUT_SEC) );
+        // The requests S1 queued while paused are served before S4's
+        // commit, so none of them can start S1's pass.
+        CHK_Z( fence_commit_worker() );
 
         CHK_EQ( idx - 1, s1.raftServer->get_committed_log_idx() );
         CHK_FALSE( ret->has_result() );
@@ -8210,7 +8220,7 @@ int main(int argc, char** argv) {
 
     ts.doTest( "global commit worker result test",
                global_commit_worker_result_test,
-               TestRange<size_t>({0, 1, 2, 3}) );
+               TestRange<size_t>({0, 1, 2, 3, 4}) );
 
     ts.doTest( "apply config log entry test",
                apply_config_test );
