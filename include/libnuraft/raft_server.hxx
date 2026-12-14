@@ -1183,6 +1183,10 @@ protected:
         handle_cli_req_callback_async(ptr< cmd_result< ptr<buffer> > > async_res);
     static ptr< cmd_result< ptr<buffer> > > cancelled_result();
 
+    // Nobody waits for the blocking result `elem` from now on: erases it if
+    // it is set, else leaves that to the commit or the scan.
+    void release_commit_ret_elem(const ptr<commit_ret_elem>& elem);
+
     void drop_all_pending_commit_elems();
     void drop_all_sm_watcher_elems();
 
@@ -1195,6 +1199,8 @@ protected:
     ptr<resp_msg> handle_add_srv_req(req_msg& req);
     ptr<resp_msg> handle_log_sync_req(req_msg& req);
     ptr<resp_msg> handle_join_cluster_req(req_msg& req);
+    bool yield_own_join(req_msg& req);
+    void replace_peers_for_join(const cluster_config& c_config);
     ptr<resp_msg> handle_leave_cluster_req(req_msg& req);
     ptr<resp_msg> handle_priority_change_req(req_msg& req);
     ptr<resp_msg> handle_priority_change_req_v2(req_msg& req);
@@ -1215,6 +1221,12 @@ protected:
 
     bool handle_snapshot_sync_req(snapshot_sync_req& req,
                                   std::unique_lock<std::recursive_mutex>& guard);
+    // `system_exit` with `N13_snapshot_install_failed`.
+    void exit_on_snapshot_install_failure();
+    bool install_received_snapshot(snapshot_sync_req& req,
+                                   std::unique_lock<std::recursive_mutex>& guard);
+    bool prepare_log_for_snapshot(snapshot& snp, bool& discarded);
+    bool apply_received_snapshot(snapshot& snp, bool discarded);
 
     // Sets `code` as the result of every append that waits for the log store.
     void fail_pending_follower_resps(cmd_result_code code);
@@ -1251,6 +1263,8 @@ protected:
                       ptr<req_msg>& msg,
                       rpc_handler& m_handler,
                       bool streaming = false);
+    // `true` if `p` is the object in `peers_` for its server.
+    bool is_current_peer(const ptr<peer>& p) const;
     bool is_stale_rpc_result(ptr<resp_msg>& resp, ptr<rpc_exception>& err);
     bool is_resp_from_other_server(ptr<resp_msg>& resp);
     void handle_peer_resp(ptr<resp_msg>& resp, ptr<rpc_exception>& err);
@@ -1276,9 +1290,18 @@ protected:
 
     void handle_ext_resp(ptr<resp_msg>& resp, ptr<rpc_exception>& err);
     void handle_ext_resp_err(rpc_exception& err);
-    void handle_join_leave_rpc_err(msg_type t_msg, ptr<peer> p);
+    // The leaving server `p` does not answer. Removes it from `peers_` if
+    // its removal config exists or it is the only peer, else appends its
+    // removal config.
+    void force_remove_leaving_srv(ptr<peer> p);
+    // Both do nothing if there is no server to join or to leave.
     void reset_srv_to_join();
     void reset_srv_to_leave();
+    // Starts the wait for `pp` to get config `config_idx`, which removes it.
+    void set_srv_to_leave(const ptr<peer>& pp, ulong config_idx);
+    // The server to leave has left, or the wait for it is over: removes it
+    // from `peers_`, then resets `srv_to_leave_`.
+    void finish_srv_to_leave();
     ptr<req_msg> create_append_entries_req(ptr<peer>& pp, ulong custom_last_log_idx = 0);
     ptr<req_msg> create_out_of_log_range_req(peer& p,
                                              ulong term,
@@ -1297,6 +1320,9 @@ protected:
     bool snapshot_and_compact(ulong committed_idx, bool forced_creation = false);
     bool update_term(ulong term);
     void drop_unfinished_snapshot_transfer();
+    // The term has changed: no vote and no election round in it yet, and no
+    // unfinished snapshot transfer of an earlier term.
+    void reset_term_state();
     void reconfigure(const ptr<cluster_config>& new_config);
     void update_target_priority();
     void decay_target_priority();
@@ -1312,7 +1338,6 @@ protected:
     bool is_leave_pending() const;
     // Records the progress of the join, `true` if it advanced.
     bool record_join_progress(ulong start_idx);
-    void start_join_snapshot_attempt(ulong offset);
     // `true` if the join has not advanced within its sync timeout, or its
     // snapshot transfer started over too many times without getting further.
     bool is_join_stalled();
@@ -1320,8 +1345,16 @@ protected:
     ulong get_join_sync_timeout();
     // Sends a request of the join to the new server.
     void send_to_srv_to_join(ptr<req_msg>& req);
+    // Replaces the RPC client of the new server: the result of
+    // `peer::recreate_rpc`. Also after `true`, the client can be missing:
+    // check `need_to_reconnect()`.
+    bool reconnect_srv_to_join();
     // Resets `srv_to_join_`, then invokes `ServerJoinFailed`.
     void end_join();
+    // The heartbeat task of a member peer.
+    timer_task<int32>::executor member_hb_exec();
+    // A new peer object for the member `conf`.
+    ptr<peer> new_member_peer(ptr<srv_config>& conf);
     void enable_hb_for_peer(peer& p);
     void stop_election_timer();
     // The leader of the current term is alive: a follower restarts its
@@ -1359,8 +1392,7 @@ protected:
 
     void commit_app_log(ulong idx_to_commit,
                         ptr<log_entry>& le,
-                        bool need_to_handle_commit_elem,
-                        bool initial_commit_exec);
+                        bool need_to_handle_commit_elem);
     void commit_conf(ulong idx_to_commit, ptr<log_entry>& le);
 
     // Notifies the results up to the notify target, if it is above the
@@ -1404,6 +1436,11 @@ protected:
 
     // `fail_auto_fwd_reqs` with `CANCELLED`. Hold no lock.
     size_t cancel_auto_fwd_reqs(const std::list<auto_fwd_req_resp>& reqs);
+
+    // The queue is shared by all packages, and a client in use pops it when
+    // it is released. Fails the queued requests with `NOT_LEADER` only if no
+    // client is in use, and returns their number. Hold no lock.
+    size_t fail_auto_fwd_reqs_without_client();
 
     void set_config(const ptr<cluster_config>& new_config);
     ptr<snapshot> get_last_snapshot() const;
@@ -1807,9 +1844,11 @@ protected:
     std::atomic<ulong> et_cnt_receiving_snapshot_;
 
     /**
-     * Number of saved last snapshot objects, protected by `lock_`.
+     * Number of the last saved last snapshot object, protected by `lock_`.
+     * An install whose number is not the current one when it takes `lock_`
+     * again was superseded by a later last object.
      */
-    ulong last_snp_obj_saves_;
+    ulong last_obj_save_seq_;
 
     /**
      * (Read-only)
@@ -1857,36 +1896,90 @@ protected:
     ptr<peer> srv_to_join_;
 
     /**
-     * Progress of the join of `srv_to_join_`, protected by `lock_`: the
-     * largest log index that the new server reported, the snapshot transfer
-     * of the current attempt, its last offset, the object IDs that the
-     * attempt acknowledged (including the one it started from) and their
-     * number, the most objects an attempt acknowledged and whether the
-     * current attempt got past that, the number of attempts that did not,
-     * and the time since the join last advanced.
+     * The snapshot transfers of a join. An attempt starts with a new
+     * transfer, and when the transfer goes back to an offset that the
+     * attempt has acknowledged. An attempt fails when it acknowledged
+     * objects but did not get past the most objects of an earlier attempt.
      */
-    ulong srv_to_join_log_idx_;
-    std::weak_ptr<snapshot_sync_ctx> srv_to_join_snp_ctx_;
-    ulong srv_to_join_snp_offset_;
-    std::unordered_set<ulong> srv_to_join_snp_acked_;
-    ulong srv_to_join_snp_acked_num_;
-    ulong srv_to_join_snp_best_;
-    bool srv_to_join_snp_past_best_;
-    int32 srv_to_join_snp_attempts_;
-    timer_helper srv_to_join_progress_timer_;
+    struct join_snapshot_attempts {
+        join_snapshot_attempts() { reset(); }
+
+        // Forgets all attempts.
+        void reset();
+
+        // Records the offset of the transfer `sync_ctx`. `true` if the
+        // current attempt acknowledged one more object.
+        bool record(const ptr<snapshot_sync_ctx>& sync_ctx);
+
+        // Number of failed attempts.
+        int32 failed() const { return failed_; }
+
+        // The most objects that one attempt acknowledged.
+        ulong best() const { return best_; }
+
+    private:
+        // Starts an attempt at `offset`.
+        void start(ulong offset);
+
+        // Transfer of the current attempt.
+        std::weak_ptr<snapshot_sync_ctx> ctx_;
+
+        // Last offset of the transfer.
+        ulong offset_;
+
+        // Object IDs of the current attempt: the one that it started from
+        // and the ones that it acknowledged (not used for a raw snapshot).
+        std::unordered_set<ulong> acked_;
+
+        // Number of objects that the current attempt acknowledged.
+        ulong acked_num_;
+
+        ulong best_;
+
+        // `true` if the current attempt got past `best_`.
+        bool past_best_;
+
+        int32 failed_;
+    };
 
     /**
-     * `true` if `sync_log_to_new_srv` needs to be called again upon
-     * the next heartbeat of the current join. Cleared when the join ends.
+     * The join of `srv_to_join_`, protected by `lock_`, except
+     * `snp_retry_required_`.
      */
-    std::atomic<bool> srv_to_join_snp_retry_required_;
+    struct join_state {
+        join_state() : seq_(0), log_idx_(0), snp_retry_required_(false) {}
 
-    /**
-     * Number of the join of `srv_to_join_`, protected by `lock_`. Its
-     * heartbeat task carries it, so that the task of an ended join does
-     * nothing for a later join of the same server.
-     */
-    ulong srv_to_join_seq_;
+        // Starts the join of the server `conf`. Returns its number.
+        ulong start(ptr<srv_config> conf) {
+            conf_ = std::move(conf);
+            log_idx_ = 0;
+            snp_.reset();
+            progress_timer_.reset();
+            return ++seq_;
+        }
+
+        // Config of the new server.
+        ptr<srv_config> conf_;
+
+        // Number of the join. Its heartbeat task carries it, so that the
+        // task of an ended join does nothing for a later join of the same
+        // server.
+        ulong seq_;
+
+        // The largest log index that the new server reported.
+        ulong log_idx_;
+
+        // Time since the join last advanced.
+        timer_helper progress_timer_;
+
+        join_snapshot_attempts snp_;
+
+        // `true` if `sync_log_to_new_srv` needs to be called again upon
+        // the next heartbeat of the current join. Cleared when the join ends.
+        std::atomic<bool> snp_retry_required_;
+    };
+
+    join_state join_;
 
     /**
      * Server that is agreed to leave,
@@ -1900,12 +1993,6 @@ protected:
      * Connection to `srv_to_leave_` should be kept until this log.
      */
     ulong srv_to_leave_target_idx_;
-
-    /**
-     * Config of the server preparing to join,
-     * protected by `lock_`.
-     */
-    ptr<srv_config> conf_to_add_;
 
     /**
      * Lock of entire Raft operation.

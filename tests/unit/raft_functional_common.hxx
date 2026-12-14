@@ -24,6 +24,7 @@ limitations under the License.
 #include "test_common.h"
 
 #include <cassert>
+#include <functional>
 #include <limits>
 #include <list>
 #include <map>
@@ -76,6 +77,7 @@ public:
         ptr<buffer> ret = buffer::alloc(sizeof(ulong));
         buffer_serializer bs(ret);
         bs.put_u64(log_idx);
+        commitResults[log_idx] = ret;
         return ret;
     }
 
@@ -433,6 +435,14 @@ public:
         return entry->second;
     }
 
+    // The buffer `commit` returned for `log_idx`, if anybody still holds it.
+    ptr<buffer> getHeldCommitResult(ulong log_idx) const {
+        std::lock_guard<std::mutex> ll(dataLock);
+        auto entry = commitResults.find(log_idx);
+        if (entry == commitResults.end()) return nullptr;
+        return entry->second.lock();
+    }
+
     void truncateData(ulong log_idx_upto) {
         auto entry = preCommits.lower_bound(log_idx_upto);
         preCommits.erase(entry, preCommits.end());
@@ -500,6 +510,7 @@ private:
     uint64_t numRollbacksWithoutPreCommit = 0;
     uint64_t numRepeatedPreCommits = 0;
     std::map<uint64_t, ptr<buffer>> commits;
+    std::map<uint64_t, std::weak_ptr<buffer>> commitResults;
     // Objects of the snapshot in transfer, see `keepReceivedSnapshotApart`.
     std::map<uint64_t, ptr<buffer>> receivedCommits;
     std::list<uint64_t> rollbacks;
@@ -604,6 +615,21 @@ private:
     ptr<cluster_config> savedConfig;
     ptr<srv_state> savedState;
 };
+
+// Waits until `cond` holds, for at most `timeout_ms` of wall-clock time. It
+// polls, so the test waits no longer than it must, and a slow machine waits
+// longer, up to that limit.
+// Returns `cond()`, so a caller can check it: `CHK_TRUE( wait_until(...) )`.
+static bool ATTR_UNUSED wait_until(std::function<bool()> cond,
+                                   size_t timeout_ms,
+                                   size_t poll_ms = 10) {
+    TestSuite::Timer timer(timeout_ms);
+    while (!timer.timeout()) {
+        if (cond()) return true;
+        TestSuite::sleep_ms(poll_ms);
+    }
+    return cond();
+}
 
 static VOID_UNUSED reset_log_files() {
     // `srv*.log*`: a stale rotated `srv<N>.log.1` makes SimpleLogger log into it

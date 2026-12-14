@@ -34,6 +34,90 @@ limitations under the License.
 
 namespace nuraft {
 
+/**
+ * Rate limit of the "skipped sending" warnings of a peer. Times are
+ * `timer_helper::get_timeofday_us()` (steady clock).
+ *
+ * At most `limit` warnings are logged per window of `window_ms` (0: the
+ * window never ends). When the budget runs out, one "too verbose" line is
+ * logged, at most once per window, and the peer stays suppressed until a
+ * fast reply. A new window refills the budget and keeps the suppression.
+ */
+class long_pause_log {
+public:
+    enum class verdict {
+        // Log the warning.
+        WARN,
+        // Log that the warnings are suppressed from now.
+        SUPPRESS,
+        // Log nothing.
+        SILENT,
+    };
+
+    long_pause_log()
+        : warnings_(0)
+        , window_start_us_(0)
+        , suppressed_since_us_(0)
+        , suppressed_(false)
+        {}
+
+    // A fresh budget and no suppression, with a window from `now_us`.
+    void restart(uint64_t now_us) {
+        warnings_ = 0;
+        window_start_us_ = now_us;
+        suppressed_ = false;
+    }
+
+    // What to log for a pause longer than the heartbeat interval.
+    verdict on_pause(uint64_t now_us, int32 limit, uint64_t window_ms) {
+        if ( window_ms > 0 &&
+             ( now_us - window_start_us_ ) / 1000 >= window_ms ) {
+            // A new window: a fresh budget, the suppression stays.
+            warnings_ = 0;
+            window_start_us_ = now_us;
+        }
+        if (warnings_ < limit) {
+            warnings_.fetch_add(1);
+            return verdict::WARN;
+        }
+        if ( limit > 0 &&
+             !suppressed_ &&
+             suppressed_since_us_ <= window_start_us_ ) {
+            // Reported once per window: a new episode in the same
+            // window has no budget left and stays silent.
+            suppressed_since_us_ = now_us;
+            suppressed_ = true;
+            return verdict::SUPPRESS;
+        }
+        return verdict::SILENT;
+    }
+
+    bool is_suppressed() const { return suppressed_; }
+
+    // Ends the suppression after a fast reply. Returns how long it lasted,
+    // in ms.
+    uint64_t end_suppression(uint64_t now_us) {
+        suppressed_ = false;
+        return ( now_us - suppressed_since_us_ ) / 1000;
+    }
+
+    // Number of warnings logged in the current window.
+    int32 warnings() const { return warnings_; }
+
+    // Moves the start of the current window, for tests.
+    void set_window_start_us(uint64_t v) { window_start_us_ = v; }
+
+private:
+    std::atomic<int32> warnings_;
+    std::atomic<uint64_t> window_start_us_;
+
+    // When the budget ran out. It stays after `suppressed_` is cleared.
+    std::atomic<uint64_t> suppressed_since_us_;
+
+    // `true` from the moment the budget ran out until a fast reply.
+    std::atomic<bool> suppressed_;
+};
+
 class snapshot;
 class peer {
 public:
@@ -65,10 +149,6 @@ public:
                             timer_task_type::heartbeat_timer ) )
         , snp_sync_ctx_(nullptr)
         , lock_()
-        , long_pause_warnings_(0)
-        , long_pause_window_start_us_(0)
-        , long_pause_suppressed_since_us_(0)
-        , long_pause_suppressed_(false)
         , rpc_errs_(0)
         , stale_rpc_responses_(0)
         , other_server_responses_(0)
@@ -95,7 +175,7 @@ public:
         reset_ls_timer();
         reset_resp_timer();
         reset_active_timer();
-        set_long_pause_window_start_us(timer_helper::get_timeofday_us());
+        long_pause_.restart(timer_helper::get_timeofday_us());
     }
 
     __nocopy__(peer);
@@ -280,28 +360,8 @@ public:
     void reset_active_timer()       { last_active_timer_.reset(); }
     uint64_t get_active_timer_us()  { return last_active_timer_.get_us(); }
 
-    void reset_long_pause_warnings()    { long_pause_warnings_ = 0; }
-    void inc_long_pause_warnings()      { long_pause_warnings_.fetch_add(1); }
-    int32 get_long_puase_warnings()     { return long_pause_warnings_; }
-
-    // Start of the current window of the long pause warnings.
-    void set_long_pause_window_start_us(uint64_t v) {
-        long_pause_window_start_us_ = v;
-    }
-    uint64_t get_long_pause_window_start_us() const {
-        return long_pause_window_start_us_;
-    }
-
-    // Set when the window's budget runs out, until a fast reply.
-    void set_long_pause_suppressed(uint64_t v) {
-        long_pause_suppressed_since_us_ = v;
-        long_pause_suppressed_ = true;
-    }
-    void reset_long_pause_suppressed() { long_pause_suppressed_ = false; }
-    bool is_long_pause_suppressed() const { return long_pause_suppressed_; }
-    uint64_t get_long_pause_suppressed_since_us() const {
-        return long_pause_suppressed_since_us_;
-    }
+    long_pause_log& long_pause() { return long_pause_; }
+    const long_pause_log& long_pause() const { return long_pause_; }
 
     bool recreate_rpc(ptr<srv_config>& config,
                       context& ctx,
@@ -664,26 +724,9 @@ private:
     timer_helper last_active_timer_;
 
     /**
-     * Number of "skipped sending" warnings logged in the current window.
+     * Rate limit of the "skipped sending" warnings.
      */
-    std::atomic<int32> long_pause_warnings_;
-
-    /**
-     * Start of the current window of the long pause warnings
-     * (timer_helper::get_timeofday_us(), steady clock).
-     */
-    std::atomic<uint64_t> long_pause_window_start_us_;
-
-    /**
-     * When the window's budget ran out (steady clock).
-     * It remains after `long_pause_suppressed_` is cleared.
-     */
-    std::atomic<uint64_t> long_pause_suppressed_since_us_;
-
-    /**
-     * `true` from the moment the budget ran out until a fast reply.
-     */
-    std::atomic<bool> long_pause_suppressed_;
+    long_pause_log long_pause_;
 
     /**
      * For tracking RPC error.

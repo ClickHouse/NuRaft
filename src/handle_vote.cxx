@@ -286,13 +286,9 @@ void raft_server::initiate_vote(bool force_vote) {
         //  1) my priority satisfies the target, OR
         //  2) I'm the only node in the group.
         state_->inc_term();
-        state_->set_voted_for(-1);
-        drop_unfinished_snapshot_transfer();
+        reset_term_state();
         role_ = srv_role::candidate;
         index_at_becoming_leader_ = 0;
-        votes_granted_ = 0;
-        votes_responded_ = 0;
-        election_completed_ = false;
         // NOTE: Following `request_vote` will call `save_state()`,
         //       hence we don't call it here even though `state_` changes.
         request_vote(force_vote);

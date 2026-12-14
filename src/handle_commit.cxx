@@ -264,7 +264,7 @@ bool raft_server::commit_in_bg_exec(size_t timeout_ms, bool initial_commit_exec)
         }
 
         if (le->get_val_type() == log_val_type::app_log) {
-            commit_app_log(index_to_commit, le, need_to_handle_commit_elem, initial_commit_exec);
+            commit_app_log(index_to_commit, le, need_to_handle_commit_elem);
 
         } else if (le->get_val_type() == log_val_type::conf) {
             commit_conf(index_to_commit, le);
@@ -356,8 +356,7 @@ bool raft_server::commit_in_bg_exec(size_t timeout_ms, bool initial_commit_exec)
 
 void raft_server::commit_app_log(ulong idx_to_commit,
                                  ptr<log_entry>& le,
-                                 bool need_to_handle_commit_elem,
-                                 bool initial_commit_exec)
+                                 bool need_to_handle_commit_elem)
 {
     ptr<buffer> ret_value = nullptr;
     ptr<buffer> buf = le->get_buf_ptr();
@@ -380,31 +379,17 @@ void raft_server::commit_app_log(ulong idx_to_commit,
     std::list< ptr<commit_ret_elem> > async_elems;
     if (need_to_handle_commit_elem) {
         std::unique_lock<std::mutex> cre_lock(commit_ret_elems_lock_);
-        /// Sometimes user can batch requests to RAFT: for example send 30
-        /// append entries requests in a single batch. For such request batch
-        /// user will receive a single response: all was successful or all
-        /// failed. Obviously we don't need to add info about responses
-        /// (commit_ret_elems) for 29 requests from batch and need to do it only
-        /// for 30-th request. precommit_index is exact value which identify ID
-        /// of the last request from the latest batch. So if we commiting this
-        /// last request and for some reason it was not added into
-        /// commit_ret_elems in the handle_cli_req method (logical race
-        /// condition) we have to add it here. Otherwise we don't need to add
-        /// anything into commit_ret_elems_, because nobody will wait for the
-        /// responses of the intermediate requests from requests batch.
-        bool need_to_check_commit_ret = sm_idx == pc_idx;
-
         auto entry = commit_ret_elems_.find(sm_idx);
         if (entry != commit_ret_elems_.end()) {
             ptr<commit_ret_elem> elem = entry->second;
             if (elem->idx_ == sm_idx) {
                 elem->result_code_ = cmd_result_code::OK;
                 elem->ret_value_ = ret_value;
-                need_to_check_commit_ret = false;
                 p_ts("notify cb %" PRIu64, sm_idx);
 
                 if (params->track_peers_sm_commit_idx_) {
-                    // Respond upon all peers' SM commit.
+                    // Respond once the leader and the commit quorum have
+                    // applied the entry (see `find_sm_commit_idx_to_notify`).
                     // `commit_in_bg_exec` raises the notify target, and its
                     // caller scans up to it.
 
@@ -432,37 +417,6 @@ void raft_server::commit_app_log(ulong idx_to_commit,
                     }
                 }
             }
-        }
-
-        if (need_to_check_commit_ret && !initial_commit_exec) {
-            // If not found, commit thread is invoked earlier than user thread.
-            // Create one here.
-            ptr<commit_ret_elem> elem = cs_new<commit_ret_elem>();
-            elem->idx_ = sm_idx;
-            elem->result_code_ = cmd_result_code::OK;
-            elem->ret_value_ = ret_value;
-            p_tr("commit thread is invoked earlier than user thread, "
-                 "log %" PRIu64, sm_idx);
-
-            if (params->track_peers_sm_commit_idx_) {
-                // Ditto.
-            } else {
-                switch (params->return_method_) {
-                case raft_params::blocking:
-                default:
-                    elem->awaiter_.invoke(); // Callback will not sleep.
-                    break;
-                case raft_params::async_handler:
-                    // Async handler:
-                    //   Set the result, but should not put it into the
-                    //   `async_elems` list, as the user thread (supposed to be
-                    //   executed right after this) will invoke the callback immediately.
-                    elem->async_result_ =
-                        cs_new< cmd_result< ptr<buffer> > >( elem->ret_value_ );
-                    break;
-                }
-            }
-            commit_ret_elems_.insert( std::make_pair(sm_idx, elem) );
         }
     }
 
@@ -639,10 +593,10 @@ uint64_t raft_server::find_sm_commit_idx_to_notify() {
         quick_commit_index_ > (uint64_t)params->max_append_size_
         ? quick_commit_index_ - params->max_append_size_ : 0;
 
-    uint64_t min_commit_idx = sm_commit_index_;
+    uint64_t my_sm_commit_idx = sm_commit_index_;
     std::vector<uint64_t> commit_idx_list;
     commit_idx_list.reserve(16);
-    commit_idx_list.push_back(sm_commit_index_);
+    commit_idx_list.push_back(my_sm_commit_idx);
 
     for_each_voting_members([&](const ptr<peer>& pp, int32_t resp_elapsed_ms) {
         if (is_excluded_from_quorum(*pp, resp_elapsed_ms,
@@ -665,9 +619,11 @@ uint64_t raft_server::find_sm_commit_idx_to_notify() {
         // If custom quorum size is set, pick the index based on it.
         idx_to_pick = params->custom_commit_quorum_size_ - 1;
     }
-    min_commit_idx = commit_idx_list[idx_to_pick];
+    uint64_t quorum_idx = commit_idx_list[idx_to_pick];
 
-    return min_commit_idx;
+    // A result carries the leader's return value, so never notify
+    // past what the leader's own state machine has applied.
+    return std::min(quorum_idx, my_sm_commit_idx);
 }
 
 uint64_t raft_server::update_sm_commit_notifier_target_idx(uint64_t to) {
@@ -1088,17 +1044,7 @@ void raft_server::reconfigure(const ptr<cluster_config>& new_config) {
     for ( std::vector<ptr<srv_config>>::const_iterator it = srvs_added.begin();
           it != srvs_added.end(); ++it ) {
         ptr<srv_config> srv_added = *it;
-        timer_task<int32>::executor exec =
-            (timer_task<int32>::executor)
-            std::bind( &raft_server::handle_hb_timeout,
-                       this,
-                       std::placeholders::_1 );
-        ptr<peer> p = cs_new< peer,
-                              ptr<srv_config>&,
-                              context&,
-                              timer_task<int32>::executor&,
-                              ptr<logger>& >
-                            ( srv_added, *ctx_, exec, l_ );
+        ptr<peer> p = new_member_peer(srv_added);
         p->set_next_log_idx(log_store_->next_slot());
 
         str_buf << "add peer " << srv_added->get_id()
@@ -1181,11 +1127,7 @@ void raft_server::reconfigure(const ptr<cluster_config>& new_config) {
                 // The newest membership change before this leadership removed
                 // the server: take it over, so that the server gets this commit.
                 pp->set_leave_flag();
-                pp->reset_hb_cnt_since_leave();
-                pp->reset_hb_cnt_since_removal();
-                pp->reset_resp_timer();
-                srv_to_leave_ = pp;
-                srv_to_leave_target_idx_ = new_config->get_log_idx();
+                set_srv_to_leave(pp, new_config->get_log_idx());
                 p_in("server %d is removed by config %" PRIu64 " of an earlier "
                      "leader, set srv_to_leave_",
                      srv_removed, srv_to_leave_target_idx_);

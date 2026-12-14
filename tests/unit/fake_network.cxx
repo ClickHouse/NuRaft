@@ -37,7 +37,7 @@ bool raft_server_handler::force_recreate_peer_rpc(raft_server* srv,
 }
 
 void raft_server_handler::age_join_progress(raft_server* srv, int64_t ms) {
-    srv->srv_to_join_progress_timer_.reset(-ms);
+    srv->join_.progress_timer_.reset(-ms);
 }
 
 void raft_server_handler::age_peer_response(ptr<peer>& pp, int64_t ms) {
