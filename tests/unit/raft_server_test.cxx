@@ -6459,7 +6459,13 @@ int global_commit_worker_drops_stopped_server_test() {
     return 0;
 }
 
-int global_commit_worker_result_test(bool leader_applies_last) {
+// `mode` 0: the voters report last; 1: the leader applies last;
+// 2: the leader applies last and two state machines are the quorum;
+// 3: as 2, but S3 does not apply the entry, so S1 and S2 return it;
+// 4: as 3, but the leader applies first, so S2's report returns it.
+int global_commit_worker_result_test(size_t mode) {
+    bool leader_applies_last = mode >= 1 && mode <= 3;
+    bool s3_lags = mode >= 3;
     reset_log_files();
     nuraft_global_config g_config;
     g_config.num_commit_threads_ = 1;
@@ -6483,6 +6489,9 @@ int global_commit_worker_result_test(bool leader_applies_last) {
     TestSuite::GcFunc teardown([&]() {
         if (s1.raftServer && s1.raftServer->is_state_machine_execution_paused()) {
             s1.raftServer->resume_state_machine_execution();
+        }
+        if (s3.raftServer && s3.raftServer->is_state_machine_execution_paused()) {
+            s3.raftServer->resume_state_machine_execution();
         }
         for (RaftPkg* pp: pkgs) {
             if (pp->raftServer) pp->raftServer->shutdown();
@@ -6508,6 +6517,9 @@ int global_commit_worker_result_test(bool leader_applies_last) {
         raft_params param = pp->raftServer->get_current_params();
         param.return_method_ = raft_params::async_handler;
         param.track_peers_sm_commit_idx_ = true;
+        if (mode >= 2) {
+            param.custom_commit_quorum_size_ = 2;
+        }
         pp->raftServer->update_params(param);
     }
 
@@ -6526,6 +6538,11 @@ int global_commit_worker_result_test(bool leader_applies_last) {
         s1.raftServer->pause_state_machine_execution(COMMIT_TIMEOUT_SEC * 1000);
         CHK_TRUE( s1.raftServer->is_state_machine_execution_paused() );
     }
+    if (s3_lags) {
+        // S3 keeps answering, but its state machine does not apply the entry.
+        s3.raftServer->pause_state_machine_execution(COMMIT_TIMEOUT_SEC * 1000);
+        CHK_TRUE( s3.raftServer->is_state_machine_execution_paused() );
+    }
 
     std::string test_msg = "test";
     ptr<buffer> msg = make_test_msg(test_msg);
@@ -6541,33 +6558,9 @@ int global_commit_worker_result_test(bool leader_applies_last) {
         };
     ret->when_ready( handler );
 
-    // S2 and S3 store the entry, and S1 commits it.
-    CHK_TRUE( s1.fNet->execReqResp() );
-    CHK_EQ( idx, s1.raftServer->get_target_committed_log_idx() );
-
-    if (!leader_applies_last) {
-        CHK_Z( wait_for_sm_exec({&s1}, COMMIT_TIMEOUT_SEC) );
-        CHK_EQ( idx, s1.raftServer->get_committed_log_idx() );
-        CHK_FALSE( ret->has_result() );
-    }
-
-    // S2 and S3 apply the entry and report it.
-    CHK_TRUE( s1.fNet->execReqResp() );
-    CHK_Z( wait_for_sm_exec({&s2, &s3}, COMMIT_TIMEOUT_SEC) );
-    for (size_t ii = 0; ii < 3; ++ii) {
-        if (s2_peer->get_sm_committed_idx() == idx &&
-            s3_peer->get_sm_committed_idx() == idx) {
-            break;
-        }
-        s1.fTimer->invoke( timer_task_type::heartbeat_timer );
-        CHK_TRUE( s1.fNet->execReqResp() );
-    }
-    CHK_EQ( idx, s2_peer->get_sm_committed_idx() );
-    CHK_EQ( idx, s3_peer->get_sm_committed_idx() );
-
-    if (leader_applies_last) {
-        // With one commit worker, S4's commit runs after the requests S1
-        // queued while paused, so none of them can start S1's pass.
+    // With one commit worker, S4's commit runs after the work queued
+    // before it.
+    auto fence_commit_worker = [&]() -> int {
         ptr<buffer> s4_msg = buffer::alloc(test_msg.size() + 1);
         s4_msg->put(test_msg);
         ptr< cmd_result< ptr<buffer> > > s4_ret =
@@ -6576,6 +6569,49 @@ int global_commit_worker_result_test(bool leader_applies_last) {
         CHK_EQ( s4.raftServer->get_last_log_idx(),
                 s4.raftServer->get_target_committed_log_idx() );
         CHK_Z( wait_for_sm_exec({&s4}, COMMIT_TIMEOUT_SEC) );
+        return 0;
+    };
+
+    // S2 and S3 store the entry, and S1 commits it.
+    CHK_TRUE( s1.fNet->execReqResp() );
+    CHK_EQ( idx, s1.raftServer->get_target_committed_log_idx() );
+
+    if (!leader_applies_last) {
+        CHK_Z( wait_for_sm_exec({&s1}, COMMIT_TIMEOUT_SEC) );
+        CHK_EQ( idx, s1.raftServer->get_committed_log_idx() );
+        // S1's pass, and the notify scan after it, are over.
+        CHK_Z( fence_commit_worker() );
+        CHK_FALSE( ret->has_result() );
+    }
+
+    // S2 (and S3, unless it lags) apply the entry and report it.
+    CHK_TRUE( s1.fNet->execReqResp() );
+    if (s3_lags) {
+        CHK_Z( wait_for_sm_exec({&s2}, COMMIT_TIMEOUT_SEC) );
+    } else {
+        CHK_Z( wait_for_sm_exec({&s2, &s3}, COMMIT_TIMEOUT_SEC) );
+    }
+    for (size_t ii = 0; ii < 3; ++ii) {
+        if (s2_peer->get_sm_committed_idx() == idx &&
+            (s3_lags || s3_peer->get_sm_committed_idx() == idx)) {
+            break;
+        }
+        s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+        CHK_TRUE( s1.fNet->execReqResp() );
+    }
+    CHK_EQ( idx, s2_peer->get_sm_committed_idx() );
+    if (s3_lags) {
+        // S3 is in the list, behind the entry.
+        CHK_GT( s3_peer->get_sm_committed_idx(), (uint64_t)0 );
+        CHK_GT( idx, s3_peer->get_sm_committed_idx() );
+    } else {
+        CHK_EQ( idx, s3_peer->get_sm_committed_idx() );
+    }
+
+    if (leader_applies_last) {
+        // The requests S1 queued while paused are served before S4's
+        // commit, so none of them can start S1's pass.
+        CHK_Z( fence_commit_worker() );
 
         CHK_EQ( idx - 1, s1.raftServer->get_committed_log_idx() );
         CHK_FALSE( ret->has_result() );
@@ -6588,6 +6624,15 @@ int global_commit_worker_result_test(bool leader_applies_last) {
     ea_result.wait_ms(COMMIT_TIMEOUT_SEC * 1000);
     CHK_TRUE( got_result );
     CHK_EQ( cmd_result_code::OK, ret->get_result_code() );
+    // The leader's state machine returns the log index.
+    ptr<buffer> result = ret->get();
+    CHK_NONNULL( result.get() );
+    buffer_serializer bs(result);
+    CHK_EQ( idx, bs.get_u64() );
+    if (s3_lags) {
+        // Returned by S1 and S2 alone.
+        CHK_GT( idx, s3.raftServer->get_committed_log_idx() );
+    }
 
     return 0;
 }
@@ -7487,7 +7532,7 @@ int main(int argc, char** argv) {
 
     ts.doTest( "global commit worker result test",
                global_commit_worker_result_test,
-               TestRange<bool>({false, true}) );
+               TestRange<size_t>({0, 1, 2, 3, 4}) );
 
     ts.doTest( "global commit worker drops stopped server test",
                global_commit_worker_drops_stopped_server_test );
