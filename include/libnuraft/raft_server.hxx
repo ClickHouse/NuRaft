@@ -1181,6 +1181,7 @@ protected:
                                           ptr<resp_msg> resp);
     ptr< cmd_result< ptr<buffer> > >
         handle_cli_req_callback_async(ptr< cmd_result< ptr<buffer> > > async_res);
+    static ptr< cmd_result< ptr<buffer> > > cancelled_result();
 
     void drop_all_pending_commit_elems();
     void drop_all_sm_watcher_elems();
@@ -1363,8 +1364,11 @@ protected:
     void commit_conf(ulong idx_to_commit, ptr<log_entry>& le);
 
     // Notifies the results up to the notify target, if it is above the
-    // notified index.
+    // notified index. If another thread is scanning, leaves it to that
+    // thread and returns.
     void scan_sm_commit_and_notify();
+
+    void notify_sm_commit_up_to_target();
 
     uint64_t find_sm_commit_idx_to_notify();
 
@@ -1945,10 +1949,22 @@ protected:
     std::mutex commit_ret_elems_lock_;
 
     /**
-     * Held by `scan_sm_commit_and_notify` until it has delivered the results
-     * it took from `commit_ret_elems_`; `shutdown` waits on it.
+     * Lock for `sm_commit_notifier_running_` and `sm_commit_notifier_rescan_`.
      */
     std::mutex sm_commit_notifier_lock_;
+
+    /**
+     * Set while a thread runs `scan_sm_commit_and_notify`, including the
+     * handlers it calls. One scan runs at a time, so the scans deliver in
+     * turn, and `shutdown` waits on `sm_commit_notifier_cv_` until it is
+     * cleared. A thread that finds it set sets `sm_commit_notifier_rescan_`
+     * and returns, and the running scan scans again.
+     */
+    bool sm_commit_notifier_running_{false};
+
+    bool sm_commit_notifier_rescan_{false};
+
+    std::condition_variable sm_commit_notifier_cv_;
 
     /**
      * Map of state machine watchers.

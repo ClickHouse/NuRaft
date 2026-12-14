@@ -7740,8 +7740,9 @@ int tracked_result_handler_writes_test(bool global_worker) {
     std::thread writer;
 
     TestSuite::GcFunc teardown([&]() {
-        if (writer.joinable()) writer.join();
+        // After `shutdown`, no handler starts the writer.
         if (s1.raftServer) s1.raftServer->shutdown();
+        if (writer.joinable()) writer.join();
         f_base->destroy();
         if (global_worker) nuraft_global_mgr::shutdown();
     });
@@ -7811,14 +7812,21 @@ int shutdown_waits_for_tracked_result_handler_test() {
     std::string s1_addr = "S1";
     RaftPkg s1(f_base, 1, s1_addr);
 
+    auto append = [&](const std::string& str) {
+        ptr<buffer> msg = buffer::alloc(str.size() + 1);
+        msg->put(str);
+        return s1.raftServer->append_entries( {msg} );
+    };
     std::atomic<bool> handler_started(false);
+    std::atomic<bool> dropped(false);
+    std::atomic<bool> woken_by_drop(false);
     std::atomic<bool> handler_done(false);
     EventAwaiter ea_handler_started;
-    EventAwaiter ea_shutdown_returned;
+    EventAwaiter ea_dropped;
     bool s1_stopped = false;
 
     TestSuite::GcFunc teardown([&]() {
-        ea_shutdown_returned.invoke();
+        ea_dropped.invoke();
         if (s1.raftServer && !s1_stopped) s1.raftServer->shutdown();
         f_base->destroy();
         nuraft_global_mgr::shutdown();
@@ -7835,11 +7843,7 @@ int shutdown_waits_for_tracked_result_handler_test() {
     // Paused, so that the handler is installed before the result is set.
     s1.raftServer->pause_state_machine_execution(COMMIT_TIMEOUT_SEC * 1000);
     CHK_TRUE( s1.raftServer->is_state_machine_execution_paused() );
-    std::string test_msg = "first";
-    ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
-    msg->put(test_msg);
-    ptr< cmd_result< ptr<buffer> > > ret =
-        s1.raftServer->append_entries( {msg} );
+    ptr< cmd_result< ptr<buffer> > > ret = append("first");
     CHK_TRUE( ret->get_accepted() );
     CHK_FALSE( ret->has_result() );
 
@@ -7847,9 +7851,11 @@ int shutdown_waits_for_tracked_result_handler_test() {
         if (err) return;
         handler_started = true;
         ea_handler_started.invoke();
-        // Holds the delivery until `shutdown` returns, at most
-        // COMMIT_TIMEOUT_SEC.
-        ea_shutdown_returned.wait_ms(COMMIT_TIMEOUT_SEC * 1000);
+        // Held until the drop in `shutdown`, then long enough that a
+        // `shutdown` that does not wait for it returns first.
+        ea_dropped.wait_ms(COMMIT_TIMEOUT_SEC * 1000);
+        woken_by_drop = dropped.load();
+        TestSuite::sleep_ms(200);
         handler_done = true;
     });
 
@@ -7859,12 +7865,23 @@ int shutdown_waits_for_tracked_result_handler_test() {
     ea_handler_started.wait_ms(COMMIT_TIMEOUT_SEC * 1000);
     CHK_TRUE( handler_started );
 
+    // Pending until `shutdown` drops it: the only commit worker is running
+    // the handler.
+    ptr< cmd_result< ptr<buffer> > > ret_pending = append("pending");
+    CHK_TRUE( ret_pending->get_accepted() );
+    CHK_FALSE( ret_pending->has_result() );
+    ret_pending->when_ready([&](ptr<buffer>& r, ptr<std::exception>& e) {
+        dropped = true;
+        ea_dropped.invoke();
+    });
+
     s1.raftServer->shutdown();
     s1_stopped = true;
     bool done_at_return = handler_done;
-    ea_shutdown_returned.invoke();
     CHK_TRUE( done_at_return );
+    CHK_TRUE( woken_by_drop );
     CHK_EQ( cmd_result_code::OK, ret->get_result_code() );
+    CHK_EQ( cmd_result_code::CANCELLED, ret_pending->get_result_code() );
     return 0;
 }
 
@@ -7886,6 +7903,8 @@ int shutdown_cancels_tracked_result_handler_write_test() {
     ptr< cmd_result< ptr<buffer> > > ret_own;
     std::atomic<bool> hook_armed(false);
     std::atomic<bool> in_window(false);
+    std::atomic<bool> dropped(false);
+    std::atomic<bool> released_by_drop(false);
     std::atomic<bool> writer_done(false);
     EventAwaiter ea_in_window;
     EventAwaiter ea_dropped;
@@ -7900,14 +7919,16 @@ int shutdown_cancels_tracked_result_handler_write_test() {
             in_window = true;
             ea_in_window.invoke();
             ea_dropped.wait_ms(COMMIT_TIMEOUT_SEC * 1000);
+            released_by_drop = dropped.load();
         }
         return cb_default(t, p);
     };
 
     TestSuite::GcFunc teardown([&]() {
         ea_dropped.invoke();
-        if (writer.joinable()) writer.join();
+        // After `shutdown`, no handler starts the writer.
         if (s1.raftServer && !s1_stopped) s1.raftServer->shutdown();
+        if (writer.joinable()) writer.join();
         f_base->destroy();
         nuraft_global_mgr::shutdown();
     });
@@ -7936,6 +7957,7 @@ int shutdown_cancels_tracked_result_handler_write_test() {
             // running this handler.
             ret_pending = append("pending");
             ret_pending->when_ready([&](ptr<buffer>& r, ptr<std::exception>& e) {
+                dropped = true;
                 ea_dropped.invoke();
             });
             hook_armed = true;
@@ -7946,22 +7968,96 @@ int shutdown_cancels_tracked_result_handler_write_test() {
         ea_writer_done.wait_ms(2 * COMMIT_TIMEOUT_SEC * 1000);
     });
 
+    // No `wait_for_sm_exec` here: it would also wait for the writes of the
+    // handler, which the worker commits only after the hook timed out.
     s1.raftServer->resume_state_machine_execution();
-    CHK_Z( wait_for_sm_exec({&s1}, COMMIT_TIMEOUT_SEC) );
-
     ea_in_window.wait_ms(COMMIT_TIMEOUT_SEC * 1000);
     CHK_TRUE( in_window );
 
     s1.raftServer->shutdown();
     s1_stopped = true;
     CHK_TRUE( writer_done );
+    CHK_TRUE( released_by_drop );
     CHK_TRUE( ret_pending->has_result() );
     CHK_EQ( cmd_result_code::CANCELLED, ret_pending->get_result_code() );
     CHK_NONNULL( ret_own.get() );
     CHK_TRUE( ret_own->get_accepted() );
-    // No pass runs after `stopping_`: only a drop can set this result.
+    // It reaches the registration after the drop, and no pass runs after
+    // `stopping_`.
     CHK_TRUE( ret_own->has_result() );
     CHK_EQ( cmd_result_code::CANCELLED, ret_own->get_result_code() );
+    return 0;
+}
+
+int tracked_result_handler_holds_one_worker_test() {
+    reset_log_files();
+    nuraft_global_config g_config;
+    g_config.num_commit_threads_ = 2;
+    nuraft_global_mgr::init(g_config);
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    std::string s1_addr = "S1";
+    RaftPkg s1(f_base, 1, s1_addr);
+
+    auto append = [&](const std::string& str) {
+        ptr<buffer> msg = buffer::alloc(str.size() + 1);
+        msg->put(str);
+        return s1.raftServer->append_entries( {msg} );
+    };
+    std::atomic<bool> handler_started(false);
+    EventAwaiter ea_handler_started;
+    EventAwaiter ea_release;
+    EventAwaiter ea_second_result;
+
+    TestSuite::GcFunc teardown([&]() {
+        ea_release.invoke();
+        if (s1.raftServer) s1.raftServer->shutdown();
+        f_base->destroy();
+        nuraft_global_mgr::shutdown();
+    });
+
+    CHK_Z( launch_servers( {&s1} ) );
+    CHK_Z( wait_for_sm_exec({&s1}, COMMIT_TIMEOUT_SEC) );
+    CHK_TRUE( s1.raftServer->is_leader() );
+    raft_params param = s1.raftServer->get_current_params();
+    param.return_method_ = raft_params::async_handler;
+    param.track_peers_sm_commit_idx_ = true;
+    s1.raftServer->update_params(param);
+
+    // Paused, so that the handler is installed before the result is set.
+    s1.raftServer->pause_state_machine_execution(COMMIT_TIMEOUT_SEC * 1000);
+    CHK_TRUE( s1.raftServer->is_state_machine_execution_paused() );
+    ptr< cmd_result< ptr<buffer> > > ret = append("first");
+    CHK_TRUE( ret->get_accepted() );
+    CHK_FALSE( ret->has_result() );
+
+    ret->when_ready([&](ptr<buffer>& result, ptr<std::exception>& err) {
+        if (err) return;
+        handler_started = true;
+        ea_handler_started.invoke();
+        ea_release.wait_ms(2 * COMMIT_TIMEOUT_SEC * 1000);
+    });
+
+    s1.raftServer->resume_state_machine_execution();
+    CHK_Z( wait_for_sm_exec({&s1}, COMMIT_TIMEOUT_SEC) );
+
+    ea_handler_started.wait_ms(COMMIT_TIMEOUT_SEC * 1000);
+    CHK_TRUE( handler_started );
+
+    // The other worker commits this write while the handler runs, and its
+    // result waits for the running scan.
+    ptr< cmd_result< ptr<buffer> > > ret2 = append("second");
+    CHK_TRUE( ret2->get_accepted() );
+    ret2->when_ready([&](ptr<buffer>& r, ptr<std::exception>& e) {
+        ea_second_result.invoke();
+    });
+    CHK_Z( wait_for_sm_exec({&s1}, COMMIT_TIMEOUT_SEC) );
+    CHK_FALSE( ret2->has_result() );
+
+    ea_release.invoke();
+    ea_second_result.wait_ms(COMMIT_TIMEOUT_SEC * 1000);
+    CHK_TRUE( ret2->has_result() );
+    CHK_EQ( cmd_result_code::OK, ret2->get_result_code() );
+    CHK_EQ( cmd_result_code::OK, ret->get_result_code() );
     return 0;
 }
 
@@ -8449,6 +8545,9 @@ int main(int argc, char** argv) {
 
     ts.doTest( "shutdown cancels tracked result handler write test",
                shutdown_cancels_tracked_result_handler_write_test );
+
+    ts.doTest( "tracked result handler holds one worker test",
+               tracked_result_handler_holds_one_worker_test );
 
     ts.doTest( "extended append_entries API test",
                extended_append_entries_api_test );

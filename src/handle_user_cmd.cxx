@@ -284,7 +284,7 @@ static ptr<std::exception> cancelled_error() {
 }
 
 // No handler is set yet, so `set_result` runs none, even under a lock.
-static ptr< cmd_result< ptr<buffer> > > cancelled_result() {
+ptr< cmd_result< ptr<buffer> > > raft_server::cancelled_result() {
     ptr< cmd_result< ptr<buffer> > > ret = cs_new< cmd_result< ptr<buffer> > >();
     ptr<buffer> no_ctx;
     ptr<std::exception> err = cancelled_error();
