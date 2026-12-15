@@ -1369,6 +1369,9 @@ protected:
     void handle_join_hb_timeout(ulong join_seq, int32 srv_id);
     void reset_peer_info();
     void handle_election_timeout();
+    // The steps of an election timeout that may start a vote: the voter change
+    // check, the refused takeover, and the pre-vote or vote.
+    void start_election_on_timeout();
     void sync_log_to_new_srv(ulong start_idx);
     void invite_srv_to_join_cluster();
     void rm_srv_from_cluster(int32 srv_id);

@@ -2674,6 +2674,69 @@ int config_entry_index_race_test() {
     return 0;
 }
 
+class LeaderElectionTimeoutCounter : public logger {
+public:
+    explicit LeaderElectionTimeoutCounter(ptr<logger> base) : base_(base) {}
+
+    void put_details(int level,
+                     const char* source_file,
+                     const char* func_name,
+                     size_t line_number,
+                     const std::string& log_line) override {
+        if (log_line.find("A leader should never encounter election timeout")
+                != std::string::npos) {
+            ++count_;
+        }
+        base_->put_details(level, source_file, func_name, line_number, log_line);
+    }
+
+    void set_level(int l) override { base_->set_level(l); }
+
+    int get_level() override { return base_->get_level(); }
+
+    std::atomic<size_t> count_{0};
+
+private:
+    ptr<logger> base_;
+};
+
+int single_server_zero_election_timeout_test() {
+    reset_log_files();
+
+    RaftAsioPkg s1(1, "tcp://127.0.0.1:20010");
+    std::vector<RaftAsioPkg*> pkgs = {&s1};
+    CHK_Z( launch_servers(pkgs, false) );
+    CHK_TRUE( s1.raftServer->is_leader() );
+    s1.raftServer->shutdown();
+    s1.stopAsio();
+
+    // The timeouts of ClickHouse Keeper's single-server test config.
+    raft_params params = s1.raftServer->get_current_params();
+    params.with_hb_interval(0);
+    params.with_election_timeout_lower(0);
+    params.with_election_timeout_upper(0);
+    ptr<LeaderElectionTimeoutCounter> counter =
+        cs_new<LeaderElectionTimeoutCounter>(s1.myLog);
+    s1.myLog = counter;
+
+    // Each restart elects the server again, from its election timeout.
+    for (size_t ii = 0; ii < 10; ++ii) {
+        s1.restartServer(&params);
+        for (size_t jj = 0; jj < 100 && !s1.raftServer->is_leader(); ++jj) {
+            TestSuite::sleep_ms(10);
+        }
+        CHK_TRUE( s1.raftServer->is_leader() );
+        // A timer callback that waited for the election runs by then.
+        TestSuite::sleep_ms(100);
+        s1.raftServer->shutdown();
+        s1.stopAsio();
+    }
+    CHK_Z( counter->count_.load() );
+
+    SimpleLogger::shutdown();
+    return 0;
+}
+
 }  // namespace asio_service_test;
 using namespace asio_service_test;
 
@@ -2792,6 +2855,9 @@ int main(int argc, char** argv) {
 
     ts.doTest( "config entry index race test",
                config_entry_index_race_test );
+
+    ts.doTest( "single server zero election timeout test",
+               single_server_zero_election_timeout_test );
 
 #ifdef ENABLE_RAFT_STATS
     _msg("raft stats: ENABLED\n");

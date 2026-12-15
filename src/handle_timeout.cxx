@@ -351,8 +351,21 @@ void raft_server::handle_election_timeout() {
         return;
     }
 
-    // Armed before the scan, which reads the log store and can throw.
+    // The timer is re-armed after the vote, also when it throws. Armed before
+    // the vote, a short timeout fires during it, and its callback, waiting for
+    // `lock_`, meets a server that this vote made the leader.
+    try {
+        start_election_on_timeout();
+    } catch (...) {
+        restart_election_timer();
+        throw;
+    }
+
+    // Restart the election timer, unless this server is the leader now.
     restart_election_timer();
+}
+
+void raft_server::start_election_on_timeout() {
     ulong voter_change_idx = get_unapplied_voter_change_idx();
     if (voter_change_idx) {
         // Also lost its leader: it must not deny pre-votes.
@@ -412,9 +425,6 @@ void raft_server::handle_election_timeout() {
         }
 
     }
-
-    // Restart the election timer, unless this server is the leader now.
-    restart_election_timer();
 }
 
 void raft_server::cancel_schedulers() {
