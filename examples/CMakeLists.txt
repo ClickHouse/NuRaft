@@ -9,7 +9,8 @@ add_executable(calc_server
 #                  ${LIBRARY_NAME})
 target_link_libraries(calc_server
                       ${LIBRARY_NAME}
-                      ${LIBRARIES})
+                      ${LIBRARIES}
+                      ${LIBEXECINFO})
 
 add_executable(echo_server
                echo/echo_server.cxx
@@ -19,7 +20,8 @@ add_executable(echo_server
 #                  ${LIBRARY_NAME})
 target_link_libraries(echo_server
                       ${LIBRARY_NAME}
-                      ${LIBRARIES})
+                      ${LIBRARIES}
+                      ${LIBEXECINFO})
 
 add_executable(quick_start
                quick_start.cxx
@@ -29,5 +31,6 @@ add_executable(quick_start
 #                  ${LIBRARY_NAME})
 target_link_libraries(quick_start
                       ${LIBRARY_NAME}
-                      ${LIBRARIES})
+                      ${LIBRARIES}
+                      ${LIBEXECINFO})
 

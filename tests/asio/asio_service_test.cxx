@@ -2692,7 +2692,8 @@ int main(int argc, char** argv) {
                leader_election_test,
                TestRange<bool>( {false, true} ) );
 
-#if !SSL_LIBRARY_NOT_FOUND && (defined(__linux__) || defined(__APPLE__))
+#if !SSL_LIBRARY_NOT_FOUND && \
+    (defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__))
     ts.doTest( "ssl test",
                ssl_test );
 #endif

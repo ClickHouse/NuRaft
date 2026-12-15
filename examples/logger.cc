@@ -21,7 +21,7 @@ limitations under the License.
 
 #include "logger.h"
 
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
     #include "backtrace.h"
 #endif
 
@@ -31,7 +31,7 @@ limitations under the License.
 
 #include <assert.h>
 
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
     #include <dirent.h>
     #ifdef __linux__
         #include <pthread.h>
@@ -133,7 +133,7 @@ SimpleLoggerMgr::TimeInfo::TimeInfo(std::chrono::system_clock::time_point now) {
     std::time_t raw_time = std::chrono::system_clock::to_time_t(now);
     std::tm new_time;
 
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
     std::tm* lt_tm = localtime_r(&raw_time, &new_time);
 
 #elif defined(WIN32) || defined(_WIN32)
@@ -195,7 +195,7 @@ int SimpleLoggerMgr::getTzGap() {
     std::time_t raw_time = std::chrono::system_clock::to_time_t(now);
     std::tm new_time;
 
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
     std::tm* lt_tm = localtime_r(&raw_time, &new_time);
     std::tm* gmt_tm = std::gmtime(&raw_time);
 
@@ -259,7 +259,7 @@ void SimpleLoggerMgr::_flushStackTraceBuffer(size_t buffer_len,
 }
 
 void SimpleLoggerMgr::flushStackTraceBuffer(RawStackInfo& stack_info) {
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
     size_t len = _stack_interpret(&stack_info.stackPtrs[0],
                                   stack_info.stackPtrs.size(),
                                   stackTraceBuffer,
@@ -341,7 +341,7 @@ void SimpleLoggerMgr::flushRawStack(RawStackInfo& stack_info) {
 }
 
 void SimpleLoggerMgr::addRawStackInfo(bool crash_origin) {
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
     void* stack_ptr[256];
     size_t len = _stack_backtrace(stack_ptr, 256);
 
@@ -421,7 +421,7 @@ bool SimpleLoggerMgr::chkExitOnCrash() {
 }
 
 void SimpleLoggerMgr::handleSegFault(int sig) {
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
     SimpleLoggerMgr* mgr = SimpleLoggerMgr::get();
     signal(SIGSEGV, mgr->oldSigSegvHandler);
     mgr->enableOnlyOneDisplayer();
@@ -444,7 +444,7 @@ void SimpleLoggerMgr::handleSegFault(int sig) {
 }
 
 void SimpleLoggerMgr::handleSegAbort(int sig) {
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
     SimpleLoggerMgr* mgr = SimpleLoggerMgr::get();
     signal(SIGABRT, mgr->oldSigAbortHandler);
     mgr->enableOnlyOneDisplayer();
@@ -464,7 +464,7 @@ void SimpleLoggerMgr::handleSegAbort(int sig) {
 #endif
 }
 
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
 void SimpleLoggerMgr::handleStackTrace(int sig, siginfo_t* info, void* secret) {
 #ifndef __linux__
     // Not support non-Linux platform.
@@ -568,7 +568,7 @@ SimpleLoggerMgr::SimpleLoggerMgr()
     , exitOnCrash(false)
     , abortTimer(0)
 {
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
     std::string env_segv_str;
     const char* env_segv = std::getenv("SIMPLELOGGER_HANDLE_SEGV");
     if (env_segv) env_segv_str = env_segv;
@@ -592,7 +592,7 @@ SimpleLoggerMgr::SimpleLoggerMgr()
 SimpleLoggerMgr::~SimpleLoggerMgr() {
     termination = true;
 
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
     signal(SIGSEGV, oldSigSegvHandler);
     signal(SIGABRT, oldSigAbortHandler);
 #endif
@@ -882,7 +882,7 @@ void SimpleLogger::findMinMaxRevNum( size_t& min_revnum_out,
     size_t min_revnum = 0;
     size_t max_revnum = 0;
 
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
     DIR* dir_info = opendir(dir_path.c_str());
     struct dirent *dir_entry = nullptr;
     while ( dir_info && (dir_entry = readdir(dir_info)) ) {
@@ -1206,7 +1206,7 @@ void SimpleLogger::execCmd(const std::string& cmd_given) {
     cmd += " > /dev/null";
     r = system(cmd.c_str());
 
-#elif defined(__APPLE__)
+#elif defined(__APPLE__) || defined(__FreeBSD__)
     cmd += " 2> /dev/null";
     FILE* fp = popen(cmd.c_str(), "r");
     r = pclose(fp);
@@ -1215,7 +1215,7 @@ void SimpleLogger::execCmd(const std::string& cmd_given) {
 }
 
 void SimpleLogger::doCompression(size_t file_num) {
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
     std::string filename = getLogFilePath(file_num);
     std::string cmd;
     cmd = "tar zcvf " + filename + ".tar.gz " + filename;

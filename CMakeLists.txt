@@ -203,6 +203,12 @@ set(LIBRARIES
     ${LIBCRYPTO}
     ${LIBBOOST_SYSTEM})
 
+# The logger of the examples and the tests prints backtraces,
+# and FreeBSD keeps `backtrace` in a separate library.
+if(CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
+    set(LIBEXECINFO execinfo)
+endif()
+
 # === Compiler flags ===
 option(USE_PTHREAD_EXIT "Call pthread_exit on server threads" OFF)
 

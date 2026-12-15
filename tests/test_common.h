@@ -42,7 +42,7 @@ limitations under the License.
 #include <stdarg.h>
 #include <string.h>
 
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
     #include <sys/stat.h>
     #include <sys/types.h>
 #elif defined(WIN32) || defined(_WIN32)
@@ -714,7 +714,7 @@ public:
     }
 
     static int mkdir(const std::string& path) {
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
         struct stat st;
         if (stat(path.c_str(), &st) != 0) {
             return ::mkdir(path.c_str(), 0755);
@@ -729,7 +729,7 @@ public:
     }
     static int copyfile(const std::string& src,
                         const std::string& dst) {
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
         std::string cmd = "cp -R " + src + " " + dst;
         int rc = ::system(cmd.c_str());
         return rc;
@@ -746,7 +746,7 @@ public:
         return rc;
     }
     static bool exist(const std::string& path) {
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
         struct stat st;
         int result = stat(path.c_str(), &st);
         return (result == 0);
@@ -772,7 +772,7 @@ public:
                cur_test->options.preserveTestFiles ) ) return;
 
         int r;
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
         std::string command = "rm -rf ";
         command += prefix;
         command += "*";

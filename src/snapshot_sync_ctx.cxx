@@ -370,7 +370,7 @@ void snapshot_io_mgr::shutdown() {
 
 void snapshot_io_mgr::async_io_loop() {
     std::string thread_name = "nuraft_snp_io";
-#ifdef __linux__
+#if defined(__linux__) || defined(__FreeBSD__)
     pthread_setname_np(pthread_self(), thread_name.c_str());
 #elif __APPLE__
     pthread_setname_np(thread_name.c_str());

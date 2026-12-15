@@ -1267,7 +1267,7 @@ public:
                        bool _enable_ssl,
                        ptr<logger>& l,
                        bool _enable_ipv6 = true )
-        : asio_rpc_listener(_impl, io, ssl_ctx, _enable_ssl, l, asio::ip::tcp::endpoint(_enable_ipv6 ? asio::ip::tcp::v6() : asio::ip::tcp::v4(), port))
+        : asio_rpc_listener(_impl, io, ssl_ctx, _enable_ssl, l, asio::ip::tcp::endpoint(_enable_ipv6 ? asio::ip::tcp::v6() : asio::ip::tcp::v4(), port), _enable_ipv6)
         {}
 
     asio_rpc_listener( asio_service_impl* _impl,
@@ -1285,19 +1285,37 @@ public:
                        ssl_context& ssl_ctx,
                        bool _enable_ssl,
                        ptr<logger>& l,
-                       const asio::ip::tcp::endpoint& endpoint )
+                       const asio::ip::tcp::endpoint& endpoint,
+                       bool _dual_stack = false )
         : impl_(_impl)
         , io_svc_(io)
         , ssl_ctx_(ssl_ctx)
         , handler_()
         , stopped_(false)
-        , acceptor_(io, endpoint)
+        , acceptor_(io)
         , session_id_cnt_(1)
         , ssl_enabled_(_enable_ssl)
         , l_(l)
     {
-        asio::socket_base::reuse_address option(true);
-        acceptor_.set_option(option);
+        // The options below have to be set before `bind`, so the acceptor
+        // is opened step by step, not by the constructor that takes an endpoint.
+        acceptor_.open(endpoint.protocol());
+        acceptor_.set_option(asio::socket_base::reuse_address(true));
+        if (_dual_stack) {
+            // The listener that is given only a port binds `[::]` and has
+            // to take IPv4 peers as well. Linux does that by default.
+            // FreeBSD does not, unless `net.inet6.ip6.v6only` is changed:
+            // peers addressed by IPv4 get `Connection refused`. A system
+            // without dual-stack sockets rejects the option, and the
+            // listener stays IPv6 only.
+            //
+            // A listener for an explicit host keeps the system default:
+            // the list of hosts may have both `0.0.0.0` and `::`.
+            ERROR_CODE ec;
+            acceptor_.set_option(asio::ip::v6_only(false), ec);
+        }
+        acceptor_.bind(endpoint);
+        acceptor_.listen();
 
         auto endpoint_address = endpoint.address().to_string();
         p_in("Raft ASIO listener initiated on %s:%d, %s",
@@ -2630,7 +2648,7 @@ std::string asio_service_impl::get_password
 void asio_service_impl::worker_entry() {
     uint32_t worker_id = worker_id_.fetch_add(1);
     std::string thread_name = "nuraft_w_" + std::to_string(worker_id);
-#ifdef __linux__
+#if defined(__linux__) || defined(__FreeBSD__)
     pthread_setname_np(pthread_self(), thread_name.c_str());
 #elif __APPLE__
     pthread_setname_np(thread_name.c_str());
