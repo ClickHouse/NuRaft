@@ -176,13 +176,10 @@ void raft_server::commit_in_bg() {
 bool raft_server::commit_in_bg_exec(size_t timeout_ms, bool initial_commit_exec) {
     std::unique_lock<std::mutex> ll(commit_lock_, std::try_to_lock);
     if (!ll.owns_lock()) {
-        // Other thread is already doing commit.
-        // This is caused by global workers only, as there is only one
-        // thread running `commit_in_bg`. Raft server can request a new commit
-        // while other worker is doing commit for that Raft server, and the
-        // new request will be accepted since the global queue doesn't contain
-        // the request for that Raft server (as it is popped by the worker).
-        // In such a case, we can just ignore it.
+        // Another global worker's pass, or a `create_snapshot` that serializes
+        // commits, holds the lock. With the global manager the holder requests
+        // a commit after releasing it if entries are left; the own commit
+        // thread checks for work again itself. So this request can be ignored.
         return true;
     }
 
@@ -190,7 +187,11 @@ bool raft_server::commit_in_bg_exec(size_t timeout_ms, bool initial_commit_exec)
     // Clear the flag automatically once we exit this function.
     struct ExecCommitAutoCleaner {
         ExecCommitAutoCleaner(std::function<void()> func) : clean_func_(func) {}
-        ~ExecCommitAutoCleaner() { clean_func_(); }
+        ~ExecCommitAutoCleaner() { clean(); }
+        void clean() {
+            if (clean_func_) clean_func_();
+            clean_func_ = nullptr;
+        }
         std::function<void()> clean_func_;
     } exec_auto_cleaner([this](){
         sm_commit_exec_in_progress_ = false;
@@ -351,6 +352,14 @@ bool raft_server::commit_in_bg_exec(size_t timeout_ms, bool initial_commit_exec)
         }
     }
 
+    // Clear the flag before releasing the lock, as the scope exit does.
+    exec_auto_cleaner.clean();
+    ll.unlock();
+    // A global worker that took a commit request meanwhile could not get the
+    // lock and dropped it.
+    if (finished_in_time && get_global_mgr() && has_sm_commit_work()) {
+        wake_up_sm_commit();
+    }
     return finished_in_time;
 }
 
@@ -668,8 +677,13 @@ ulong raft_server::create_snapshot(const create_snapshot_options& options) {
     };
 
     if (options.serialize_commit_) {
-        auto_lock(commit_lock_);
-        return exec_internal();
+        ulong ret = 0;
+        {   auto_lock(commit_lock_);
+            ret = exec_internal();
+        }
+        // A global commit worker drops the requests it takes while the lock is held.
+        if (get_global_mgr() && has_sm_commit_work()) wake_up_sm_commit();
+        return ret;
     } else {
         return exec_internal();
     }
