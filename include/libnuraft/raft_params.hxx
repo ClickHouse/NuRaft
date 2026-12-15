@@ -617,12 +617,13 @@ public:
      * configuration change is pending. Without
      * `auto_adjust_quorum_for_small_cluster_`, a server still on an older
      * configuration then cannot be elected without the leader. A server
-     * reports only in the append responses it accepts, so a voter that needs
-     * a snapshot after its connection to the leader was replaced, for example
-     * after a restart, is not left out during it. A server must keep the
-     * option, on a version that has it, until it has caught up after any
-     * snapshot transfer to it. With more voters, the commit quorum stays the
-     * one without the option.
+     * reports in the append responses it accepts, and in those it rejects
+     * because its log does not match or because it receives a snapshot, so a
+     * voter that needs a snapshot after its connection to the leader was
+     * replaced, for example after a restart, is left out during it too. A
+     * server must keep the option, on a version that has it, until it has
+     * caught up after any snapshot transfer to it. With more voters, the
+     * commit quorum stays the one without the option.
      */
     bool exclude_snp_receiver_from_quorum_;
 

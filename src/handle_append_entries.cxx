@@ -63,7 +63,9 @@ struct resp_appendix {
         size_t buf_len = sizeof(CUR_VERSION) + sizeof(extra_order_);
         if (extra_order_ == NOTIFYING_SM_COMMITTED_INDEX) {
             buf_len += sizeof(sm_committed_idx_);
-            if (config_idx_) buf_len += sizeof(config_idx_);
+        }
+        if (config_idx_ && carries_config_idx(extra_order_)) {
+            buf_len += sizeof(config_idx_);
         }
 
         //  << Format >>
@@ -74,8 +76,12 @@ struct resp_appendix {
         // Format version       1 byte
         // Extra order          1 byte
         // SM committed index   8 bytes
-        // Config log index     8 bytes (optional, sent by a server with
-        //                      the snapshot receiver exclusion)
+
+        // Config log index     8 bytes (optional, last, only after
+        //                      NOTIFYING_SM_COMMITTED_INDEX,
+        //                      RECEIVING_SNAPSHOT or
+        //                      COMPACTED_SNAPSHOT_BOUNDARY; sent by a server
+        //                      with the snapshot receiver exclusion)
 
         ptr<buffer> result = buffer::alloc(buf_len);
         buffer_serializer bs(*result);
@@ -83,7 +89,9 @@ struct resp_appendix {
         bs.put_u8(extra_order_);
         if (extra_order_ == NOTIFYING_SM_COMMITTED_INDEX) {
             bs.put_u64(sm_committed_idx_);
-            if (config_idx_) bs.put_u64(config_idx_);
+        }
+        if (config_idx_ && carries_config_idx(extra_order_)) {
+            bs.put_u64(config_idx_);
         }
 
         return result;
@@ -104,12 +112,13 @@ struct resp_appendix {
         }
 
         res->extra_order_ = static_cast<extra_order>(bs.get_u8());
-        if (res->extra_order_ == NOTIFYING_SM_COMMITTED_INDEX &&
-            bs.pos() + sizeof(uint64_t) <= buf.size()) {
+        if (res->extra_order_ == NOTIFYING_SM_COMMITTED_INDEX) {
+            if (bs.pos() + sizeof(uint64_t) > buf.size()) return res;
             res->sm_committed_idx_ = bs.get_u64();
-            if (bs.pos() + sizeof(uint64_t) <= buf.size()) {
-                res->config_idx_ = bs.get_u64();
-            }
+        }
+        if ( carries_config_idx(res->extra_order_) &&
+             bs.pos() + sizeof(uint64_t) <= buf.size() ) {
+            res->config_idx_ = bs.get_u64();
         }
         return res;
     }
@@ -148,6 +157,14 @@ struct resp_appendix {
      * `exclude_snp_receiver_from_quorum_` describes.
      */
     uint64_t config_idx_;
+
+private:
+    // The orders whose layout may end with the config log index.
+    static bool carries_config_idx(extra_order v) {
+        return v == NOTIFYING_SM_COMMITTED_INDEX ||
+               v == RECEIVING_SNAPSHOT ||
+               v == COMPACTED_SNAPSHOT_BOUNDARY;
+    }
 };
 
 const static int32 APPEND_ENTRIES_SAME_START_THROTTLE_THRESHOLD = 5;
@@ -1043,18 +1060,25 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
                   local_snp->get_last_log_idx(),
                   local_snp->get_last_log_term() );
         }
+        // With the option, a rejection here reports too, as a voter that
+        // needs a snapshot right after a reconnect rejects appends before it.
+        resp_appendix appendix;
         if (state_->is_receiving_snapshot()) {
             // If it is in `receiving_snapshot` status but received a normal
             // `append_entries` request, that means the leader is not aware of
             // this node's status. We should send an additional hint.
-            resp_appendix appendix;
             appendix.extra_order_ = resp_appendix::RECEIVING_SNAPSHOT;
-            resp->set_ctx( appendix.serialize() );
-            p_lv(log_lv, "appended extra order %s",
-                 resp_appendix::extra_order_msg(appendix.extra_order_));
         } else if (compacted_snapshot_boundary) {
-            resp_appendix appendix;
             appendix.extra_order_ = resp_appendix::COMPACTED_SNAPSHOT_BOUNDARY;
+        } else if (params->exclude_snp_receiver_from_quorum_) {
+            appendix.extra_order_ =
+                resp_appendix::NOTIFYING_SM_COMMITTED_INDEX;
+            appendix.sm_committed_idx_ = sm_commit_index_.load();
+        }
+        if (params->exclude_snp_receiver_from_quorum_) {
+            appendix.config_idx_ = get_config()->get_log_idx();
+        }
+        if (appendix.extra_order_ != resp_appendix::NONE) {
             resp->set_ctx( appendix.serialize() );
             p_lv(log_lv, "appended extra order %s",
                  resp_appendix::extra_order_msg(appendix.extra_order_));
@@ -1741,6 +1765,11 @@ void raft_server::handle_append_entries_resp(resp_msg& resp) {
             int log_lv = extra_order_timer.timeout_and_reset() ? L_INFO : L_TRACE;
             p_lv(log_lv, "received extra order: %s",
                  resp_appendix::extra_order_msg(appendix->extra_order_));
+            if ( appendix->config_idx_ &&
+                 ctx_->get_params()->exclude_snp_receiver_from_quorum_ ) {
+                p->set_config_report( resp.get_rpc_client_id(),
+                                      appendix->config_idx_ );
+            }
             if (extra_order == resp_appendix::NOTIFYING_SM_COMMITTED_INDEX) {
                 extra_order = resp_appendix::NONE;
             }
