@@ -1552,6 +1552,80 @@ int new_leader_ignores_earlier_term_match_test() {
     return 0;
 }
 
+int old_leader_opens_no_stream_to_itself_test() {
+    // A leader that sees a newer term in a response becomes a follower but
+    // keeps itself as `leader_` until the new leader's first append. A stream
+    // opened in that window must not point at this node, which rejects every
+    // request.
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    for (RaftPkg* pp: pkgs) {
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        pp->raftServer->update_params(param);
+    }
+
+    CHK_TRUE( s1.raftServer->is_leader() );
+    uint64_t old_term = s1.raftServer->get_term();
+    CHK_NONNULL( s1.raftServer->open_client_req_stream(1000).get() );
+
+    auto append_msg = [](RaftPkg& pkg, const std::string& str) {
+        ptr<buffer> msg = buffer::alloc(str.size() + 1);
+        msg->put(str);
+        pkg.raftServer->append_entries( {msg} );
+    };
+
+    // S2 and S3 elect S3 without S1 hearing anything.
+    s2.fTimer->invoke( timer_task_type::election_timer );
+    s2.fNet->makeReqFailAll(s1_addr);
+    s2.fNet->execReqResp(s3_addr);
+    s3.fTimer->invoke( timer_task_type::election_timer );
+    s3.fNet->makeReqFailAll(s1_addr);
+    // Pre-vote, then vote.
+    s3.fNet->execReqResp(s2_addr);
+    s3.fNet->execReqResp(s2_addr);
+    CHK_TRUE( s3.raftServer->is_leader() );
+    s3.fNet->makeReqFailAll(s1_addr);
+    CHK_EQ( old_term, s1.raftServer->get_term() );
+
+    // S1 learns the new term from S2's answer to its append.
+    append_msg(s1, "stale");
+    s1.fNet->execReqResp(s2_addr);
+    CHK_GT( s1.raftServer->get_term(), old_term );
+    CHK_FALSE( s1.raftServer->is_leader() );
+    CHK_EQ( -1, s1.raftServer->get_leader() );
+    CHK_NULL( s1.raftServer->open_client_req_stream(1000).get() );
+
+    // Once S1 hears from S3, the stream goes to S3.
+    append_msg(s3, "fresh");
+    for (size_t ii = 0; ii < 5 && s1.raftServer->get_leader() != 3; ++ii) {
+        s3.fNet->execReqResp(s1_addr);
+    }
+    CHK_EQ( 3, s1.raftServer->get_leader() );
+    CHK_NONNULL( s1.raftServer->open_client_req_stream(1000).get() );
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
 }  // namespace leader_election_test;
 using namespace leader_election_test;
 
@@ -1610,6 +1684,9 @@ int main(int argc, char** argv) {
 
     ts.doTest( "new leader ignores earlier term match test",
                new_leader_ignores_earlier_term_match_test );
+
+    ts.doTest( "old leader opens no stream to itself test",
+               old_leader_opens_no_stream_to_itself_test );
 
 #ifdef ENABLE_RAFT_STATS
     _msg("raft stats: ENABLED\n");
