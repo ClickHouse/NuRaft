@@ -103,6 +103,8 @@ int auto_quorum_size_test() {
 
     TestSuite::sleep_ms( RaftAsioPkg::HEARTBEAT_MS * 30,
                          "wait for quorum adjust" );
+    CHK_EQ( 1, s1.raftServer->get_current_params().custom_commit_quorum_size_ );
+    CHK_EQ( 1, s1.raftServer->get_current_params().custom_election_quorum_size_ );
 
     // More replication.
     for (size_t ii=10; ii<11; ++ii) {
@@ -141,6 +143,9 @@ int auto_quorum_size_test() {
             s1.raftServer->get_committed_log_idx() );
     CHK_EQ( committed_idx + 2,
             s2_new.raftServer->get_committed_log_idx() );
+    // S2 is back: the leader restored the default quorum.
+    CHK_EQ( 0, s1.raftServer->get_current_params().custom_commit_quorum_size_ );
+    CHK_EQ( 0, s1.raftServer->get_current_params().custom_election_quorum_size_ );
 
     s1.raftServer->shutdown();
     s2_new.raftServer->shutdown();

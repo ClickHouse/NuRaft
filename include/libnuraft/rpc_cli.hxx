@@ -52,6 +52,8 @@ public:
                       rpc_handler& when_done,
                       uint64_t send_timeout_ms = 0) = 0;
 
+    // Unique among the clients that one factory creates: a new connection
+    // gets a new ID.
     virtual uint64_t get_id() const = 0;
 
     virtual bool is_abandoned() const = 0;
@@ -60,6 +62,12 @@ public:
     // handler has fired. In the main asio implementation, this
     // corresponds to asio_service_options::streaming_mode_.
     virtual bool supports_pipelining() const { return false; }
+
+    // Abandons the client as an RPC error does: later requests fail at once.
+    // A pipelined client also fails the requests not answered yet, queued or
+    // waiting for a reply, but a request whose write has started can still
+    // reach the server. No-op by default.
+    virtual void abandon() {}
 };
 
 }

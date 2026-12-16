@@ -22,7 +22,8 @@ limitations under the License.
 #define _JSAHN_CRC32_H
 
 #include <stdint.h>
-#if defined(__linux__) || defined(__APPLE__) || defined(__sun)
+#if defined(__linux__) || defined(__APPLE__) || defined(__sun) \
+    || defined(__FreeBSD__)
     #include <unistd.h>
 #endif
 

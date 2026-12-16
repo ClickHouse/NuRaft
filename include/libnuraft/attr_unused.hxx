@@ -18,7 +18,8 @@ limitations under the License.
 #pragma once
 
 #ifndef ATTR_UNUSED
-#if defined(__linux__) || defined(__APPLE__) || defined(__sun)
+#if defined(__linux__) || defined(__APPLE__) || defined(__sun) \
+    || defined(__FreeBSD__)
     #define ATTR_UNUSED __attribute__((unused))
 #elif defined(WIN32) || defined(_WIN32)
     #define ATTR_UNUSED

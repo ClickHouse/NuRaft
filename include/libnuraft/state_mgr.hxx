@@ -43,6 +43,13 @@ public:
      * return proper initial cluster config, not `nullptr`.
      * The initial cluster config must include the server itself.
      *
+     * After a restart the commit index is the state machine's, so the
+     * server sees that a config entry of its log that changes the voters
+     * is committed, and starts no election until it applies it, only after
+     * the first message from a leader. A state manager that returns the
+     * newest config entry of its log, as Keeper does, starts with those
+     * voters.
+     *
      * @return Cluster config.
      */
     virtual ptr<cluster_config> load_config() = 0;

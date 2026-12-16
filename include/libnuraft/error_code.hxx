@@ -48,6 +48,7 @@ enum raft_err {
     N21_log_flush_failed = -21,
     N22_unrecoverable_isolation = -22,
     N23_precommit_order_inversion = -23,
+    N24_config_log_idx_mismatch = -24,
 };
 
 extern const char * raft_err_msg[];

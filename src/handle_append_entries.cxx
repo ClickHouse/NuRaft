@@ -55,6 +55,7 @@ struct resp_appendix {
     resp_appendix()
         : extra_order_(NONE)
         , sm_committed_idx_(0)
+        , config_idx_(0)
         {}
 
     ptr<buffer> serialize() const {
@@ -62,6 +63,7 @@ struct resp_appendix {
         size_t buf_len = sizeof(CUR_VERSION) + sizeof(extra_order_);
         if (extra_order_ == NOTIFYING_SM_COMMITTED_INDEX) {
             buf_len += sizeof(sm_committed_idx_);
+            if (config_idx_) buf_len += sizeof(config_idx_);
         }
 
         //  << Format >>
@@ -72,6 +74,8 @@ struct resp_appendix {
         // Format version       1 byte
         // Extra order          1 byte
         // SM committed index   8 bytes
+        // Config log index     8 bytes (optional, sent by a server with
+        //                      the snapshot receiver exclusion)
 
         ptr<buffer> result = buffer::alloc(buf_len);
         buffer_serializer bs(*result);
@@ -79,6 +83,7 @@ struct resp_appendix {
         bs.put_u8(extra_order_);
         if (extra_order_ == NOTIFYING_SM_COMMITTED_INDEX) {
             bs.put_u64(sm_committed_idx_);
+            if (config_idx_) bs.put_u64(config_idx_);
         }
 
         return result;
@@ -87,6 +92,10 @@ struct resp_appendix {
     static ptr<resp_appendix> deserialize(buffer& buf) {
         buffer_serializer bs(buf);
         ptr<resp_appendix> res = cs_new<resp_appendix>();
+        if (buf.size() < sizeof(uint8_t) + sizeof(res->extra_order_)) {
+            // Too short for the version and the order.
+            return res;
+        }
 
         uint8_t cur_ver = bs.get_u8();
         if (cur_ver != 0) {
@@ -98,6 +107,9 @@ struct resp_appendix {
         if (res->extra_order_ == NOTIFYING_SM_COMMITTED_INDEX &&
             bs.pos() + sizeof(uint64_t) <= buf.size()) {
             res->sm_committed_idx_ = bs.get_u64();
+            if (bs.pos() + sizeof(uint64_t) <= buf.size()) {
+                res->config_idx_ = bs.get_u64();
+            }
         }
         return res;
     }
@@ -129,13 +141,20 @@ struct resp_appendix {
      * the state machine of the follower who sent this response.
      */
     uint64_t sm_committed_idx_;
+
+    /**
+     * If non-zero, the log index of the config of the follower who sent
+     * this response, which refuses votes as
+     * `exclude_snp_receiver_from_quorum_` describes.
+     */
+    uint64_t config_idx_;
 };
 
 const static int32 APPEND_ENTRIES_SAME_START_THROTTLE_THRESHOLD = 5;
 
 void raft_server::append_entries_in_bg() {
     std::string thread_name = "nuraft_append";
-#ifdef __linux__
+#if defined(__linux__) || defined(__FreeBSD__)
     pthread_setname_np(pthread_self(), thread_name.c_str());
 #elif __APPLE__
     pthread_setname_np(thread_name.c_str());
@@ -159,6 +178,10 @@ void raft_server::append_entries_in_bg_exec() {
 }
 
 void raft_server::request_append_entries() {
+    if (role_ != srv_role::leader) {
+        return;
+    }
+
     // Special case:
     //   1) one-node cluster, OR
     //   2) quorum size == 1 (including leader).
@@ -216,35 +239,18 @@ bool raft_server::request_append_entries(ptr<peer> p) {
                      "adjust quorum to 1");
                 do_adjustment = true;
             }
-            if (do_adjustment) {
-                cb_func::Param cb_param(id_, leader_, p->get_id());
-                CbReturnCode rc =
-                    ctx_->cb_func_.call(cb_func::AutoAdjustQuorum, &cb_param);
-                if (rc == CbReturnCode::ReturnNull) {
-                    // Callback function rejected the adjustment.
-                    p_wn("quorum size adjustment was declined by callback");
-                } else {
-                    ptr<raft_params> clone = cs_new<raft_params>(*params);
-                    clone->custom_commit_quorum_size_ = 1;
-                    clone->custom_election_quorum_size_ = 1;
-                    ctx_->set_params(clone);
-                    // When the quorum size is 1 and the server is idle, there is no
-                    // opportunity to commit pending logs
-                    uint64_t leader_index = get_current_leader_index();
-                    commit(leader_index);
-                }
+            if ( do_adjustment &&
+                 auto_adjust_quorum_to_one(params, p->get_id()) ) {
+                // When the quorum size is 1 and the server is idle, there is no
+                // opportunity to commit pending logs
+                uint64_t leader_index = get_current_leader_index();
+                commit(leader_index);
             }
 
         } else if ( num_not_responding_peers == 0 &&
-                    num_stale_peers == 0 &&
-                    params->custom_commit_quorum_size_ == 1 ) {
+                    num_stale_peers == 0 ) {
             // Recovered, both cases should be clear.
-            p_wn("2-node cluster's follower is responding now, "
-                 "restore quorum with default value");
-            ptr<raft_params> clone = cs_new<raft_params>(*params);
-            clone->custom_commit_quorum_size_ = 0;
-            clone->custom_election_quorum_size_ = 0;
-            ctx_->set_params(clone);
+            restore_auto_adjusted_quorum("2-node cluster's follower is responding now");
         }
     }
 
@@ -412,8 +418,12 @@ bool raft_server::request_append_entries(ptr<peer> p) {
     int32 last_ts_ms = p->get_ls_timer_us() / 1000;
     if ( last_ts_ms > params->heart_beat_interval_ ) {
         // Waiting time becomes longer than HB interval, warning.
-        p->inc_long_pause_warnings();
-        if (p->get_long_puase_warnings() < raft_server::raft_limits_.warning_limit_) {
+        // At most `warning_limit_` lines are logged per window.
+        long_pause_log::verdict verdict = p->long_pause().on_pause
+            ( timer_helper::get_timeofday_us(),
+              raft_server::raft_limits_.warning_limit_,
+              raft_server::raft_limits_.warning_rearm_interval_ms_ );
+        if (verdict == long_pause_log::verdict::WARN) {
             p_wn("skipped sending msg to %d too long time, "
                  "last streamed idx: %" PRIu64 ", "
                  "next log idx: %" PRIu64 ", "
@@ -421,8 +431,7 @@ bool raft_server::request_append_entries(ptr<peer> p) {
                  "last msg sent %d ms ago",
                  p->get_id(), p->get_last_streamed_log_idx(),
                  p->get_next_log_idx(), p->get_bytes_in_flight(), last_ts_ms);
-        } else if ( p->get_long_puase_warnings() ==
-                        raft_server::raft_limits_.warning_limit_ ) {
+        } else if (verdict == long_pause_log::verdict::SUPPRESS) {
             p_wn("long pause warning to %d is too verbose, "
                  "will suppress it from now", p->get_id());
         }
@@ -434,56 +443,11 @@ bool raft_server::send_request(ptr<peer>& p,
                                ptr<req_msg>& msg,
                                rpc_handler& m_handler,
                                bool streaming) {
-    if (!p->is_manual_free()) {
-        // Actual recovery.
-        if ( p->get_long_puase_warnings() >=
-                    raft_server::raft_limits_.warning_limit_ ) {
-            int32 last_ts_ms = p->get_ls_timer_us() / 1000;
-            p->inc_recovery_cnt();
-            p_wn( "recovered from long pause to peer %d, %d warnings, "
-                    "%d ms, %d times",
-                    p->get_id(),
-                    p->get_long_puase_warnings(),
-                    last_ts_ms,
-                    p->get_recovery_cnt() );
-
-            if (p->get_recovery_cnt() >= 10) {
-                // Re-connect client, just in case.
-                //reconnect_client(*p);
-                p->reset_recovery_cnt();
-            }
-        }
-        p->reset_long_pause_warnings();
-
-    } else {
-        // FIXME: `manual_free` is deprecated, need to get rid of it.
-
-        // It means that this is not an actual recovery,
-        // but just temporarily freed busy flag.
-        p->reset_manual_free();
-    }
-
     p->send_req(p, msg, m_handler, streaming);
     p->reset_ls_timer();
 
     cb_func::Param param(id_, leader_, p->get_id(), msg.get());
     ctx_->cb_func_.call(cb_func::SentAppendEntriesReq, &param);
-
-    if ( srv_to_leave_ &&
-            srv_to_leave_->get_id() == p->get_id() &&
-            msg->get_commit_idx() >= srv_to_leave_target_idx_ &&
-            !srv_to_leave_->is_stepping_down() ) {
-        // If this is the server to leave, AND
-        // current request's commit index includes
-        // the target log index number, step down and remove it
-        // as soon as we get the corresponding response.
-        srv_to_leave_->step_down();
-        p_in("srv_to_leave_ %d is safe to be erased from peer list, "
-                "log idx %" PRIu64 " commit idx %" PRIu64 ", set flag",
-                srv_to_leave_->get_id(),
-                msg->get_last_log_idx(),
-                msg->get_commit_idx());
-    }
 
     p_tr("sent\n");
     return true;
@@ -813,6 +777,71 @@ static void deny_not_rewind(resp_msg& resp) {
     resp.set_next_batch_size_hint_in_bytes(-1);
 }
 
+void raft_server::fail_pending_follower_resps(cmd_result_code code) {
+    auto_lock(pending_follower_resps_lock_);
+    if (!pending_follower_resps_.empty()) {
+        p_in( "discarding %zu pending pipelined responses, result code %d",
+              pending_follower_resps_.size(), static_cast<int>(code) );
+        for (pending_follower_resp& resp: pending_follower_resps_) {
+            ptr<buffer> empty_buf;
+            ptr<std::exception> no_err;
+            resp.promise->set_result(empty_buf, no_err, code);
+        }
+        pending_follower_resps_.clear();
+    }
+}
+
+void raft_server::rollback_log_range(ulong first_idx, ulong last_idx) {
+    for (ulong idx = last_idx; idx >= first_idx; --idx) {
+        ptr<log_entry> entry = log_store_->entry_at(idx);
+        ptr<buffer> buf = entry->get_buf_ptr();
+        if (entry->get_val_type() == log_val_type::app_log) {
+            buf->pos(0);
+            state_machine_->rollback_ext
+                ( state_machine::ext_op_params( idx, buf, entry ) );
+            p_in( "rollback log %" PRIu64 ", term %" PRIu64,
+                  idx, entry->get_term() );
+
+        } else if (entry->get_val_type() == log_val_type::conf) {
+            ptr<cluster_config> conf_to_rollback =
+                cluster_config::deserialize(*buf);
+            state_machine_->rollback_config(idx, conf_to_rollback);
+            p_in( "revert from a prev config change to config at %" PRIu64,
+                  get_config()->get_log_idx() );
+            config_changing_ = false;
+        }
+
+        // `ulong` cannot go below `first_idx` == 0.
+        if (idx == first_idx) break;
+    }
+}
+
+// Logs at most one warning per second, the rest at trace level.
+bool raft_server::is_from_rejected_leader(req_msg& req) {
+    if ( !rejected_leader_term_ ||
+         req.get_term() != rejected_leader_term_ ) {
+        return false;
+    }
+    static timer_helper invalid_leader_log_timer(1000 * 1000, true);
+    int invalid_leader_log_lv =
+        invalid_leader_log_timer.timeout_and_reset() ? L_WARN : L_TRACE;
+    p_lv( invalid_leader_log_lv,
+          "deny %s from invalid leader %d of term %" PRIu64
+          ", it tried to roll back committed logs",
+          msg_type_to_string(req.get_type()).c_str(),
+          req.get_src(), req.get_term() );
+    return true;
+}
+
+bool raft_server::is_from_stale_term(req_msg& req, const char* what) {
+    if (req.get_term() >= state_->get_term()) {
+        return false;
+    }
+    p_wn("ignore %s from %d with stale term %" PRIu64 ", my term %" PRIu64,
+         what, req.get_src(), req.get_term(), state_->get_term());
+    return true;
+}
+
 ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
 {
     ptr<raft_params> params = ctx_->get_params();
@@ -872,6 +901,16 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
     } _s_req(&serving_req_);
     timer_helper tt;
 
+    uint64_t log_write_time_us = 0;
+    struct LogWriteTimer {
+        LogWriteTimer(uint64_t* total_us)
+            : total_us_(total_us)
+            , start_us_(timer_helper::get_timeofday_us()) {}
+        ~LogWriteTimer() { *total_us_ += timer_helper::get_timeofday_us() - start_us_; }
+        uint64_t* total_us_;
+        uint64_t start_us_;
+    };
+
     p_ts("from peer %d, req type: %d, req term: %" PRIu64 ", "
          "req l idx: %" PRIu64 " (%zu), req c idx: %" PRIu64 ", "
          "my term: %" PRIu64 ", my role: %d\n",
@@ -887,16 +926,7 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
     // a valid leader. Do this before any state change: a denied request must
     // not mark the heartbeat alive (`update_target_priority`), as that makes
     // this node reject pre-votes from the other nodes.
-    if ( rejected_leader_term_ &&
-         req.get_term() == rejected_leader_term_ ) {
-        static timer_helper invalid_leader_log_timer(1000 * 1000, true);
-        int invalid_leader_log_lv =
-            invalid_leader_log_timer.timeout_and_reset() ? L_WARN : L_TRACE;
-        p_lv( invalid_leader_log_lv,
-              "deny request from invalid leader %d of term %" PRIu64
-              ", it tried to roll back committed logs",
-              req.get_src(), req.get_term() );
-
+    if ( is_from_rejected_leader(req) ) {
         ptr<resp_msg> invalid_leader_resp = cs_new<resp_msg>(
             state_->get_term(),
             msg_type::append_entries_response,
@@ -926,14 +956,15 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
                 p_wn("callback function returned response, send it back");
             }
             return req_resp.resp;
-
-        } else {
-            update_target_priority();
-            // Modified by JungSang Ahn, Mar 28 2018:
-            //   As we have `serving_req_` flag, restarting election timer
-            //   should be move to the end of this function.
-            // restart_election_timer();
         }
+
+        update_target_priority();
+        // A request from the leader means it is alive: deny pre-votes.
+        hb_alive_ = true;
+        // Modified by JungSang Ahn, Mar 28 2018:
+        //   As we have `serving_req_` flag, restarting election timer
+        //   should be move to the end of this function.
+        // restart_election_timer();
     }
 
     // After a snapshot the req.get_last_log_idx() may less than
@@ -1162,11 +1193,26 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
                 cb_func::Param reject_param(id_, leader_, req.get_src(), &reject_args);
                 ctx_->cb_func_.call(cb_func::RejectedCommittedLogRollback, &reject_param);
 
-                // Deny without changing state. `resp` is already
-                // not-accepted, with next_idx_ at our own log tail.
-                // All later requests of this term are denied by the early
-                // check at the top of this function.
+                // Deny without changing the log or the commit index. `resp` is
+                // already not-accepted, with next_idx_ at our own log tail.
+                // Later requests of this term are denied by
+                // `is_from_rejected_leader`. This term has no valid leader,
+                // so do not deny pre-votes for it, and do not stay out of
+                // elections because of its out-of-log-range warning.
                 rejected_leader_term_ = req.get_term();
+                hb_alive_ = false;
+                out_of_log_range_ = false;
+
+                // The leave request of this term came from the same invalid
+                // leader. A committed removal of this server still stands.
+                if ( steps_to_down_ > 0 &&
+                     accepted_leave_term_ == rejected_leader_term_ &&
+                     get_config()->get_server(id_) ) {
+                    p_wn("cancel the step-down started by the leave request of "
+                         "invalid leader %d of term %" PRIu64,
+                         req.get_src(), req.get_term());
+                    steps_to_down_ = 0;
+                }
                 deny_not_rewind(*resp);
 
                 // Do NOT restart the election timer: the sender is not a
@@ -1175,7 +1221,30 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
 
                 return resp;
             }
+            rollback_in_progress = true;
+        }
 
+        // Parse the config entries before the first rollback or store: a
+        // stored config entry that does not parse exits the process later, in
+        // `commit_conf`. The check above comes first, so that a leader that
+        // rolls back committed logs is rejected for its term either way.
+        for (size_t ii = 0; ii < req.log_entries().size(); ++ii) {
+            ptr<log_entry>& entry = req.log_entries().at(ii);
+            if (entry->get_val_type() != log_val_type::conf) continue;
+            try {
+                cluster_config::deserialize(entry->get_buf());
+            } catch (std::exception& ex) {
+                p_er( "config entry %" PRIu64 " of term %" PRIu64
+                      " from peer %d does not parse: %s",
+                      req.get_last_log_idx() + 1 + ii,
+                      entry->get_term(),
+                      req.get_src(),
+                      ex.what() );
+                throw;
+            }
+        }
+
+        if (rollback_in_progress) {
             p_in( "rollback logs: %" PRIu64 " - %" PRIu64
                   ", commit idx req %" PRIu64 ", quick %" PRIu64 ", sm %" PRIu64 ", "
                   "num log entries %zu, current count %zu",
@@ -1186,44 +1255,11 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
                   sm_commit_index_.load(),
                   req.log_entries().size(),
                   cnt );
-            rollback_in_progress = true;
 
             // Fail any pending async append_entries requests: any entries they refer to
             // are likely being rolled back, and leader term has changed.
-            {
-                auto_lock(pending_follower_resps_lock_);
-                if (!pending_follower_resps_.empty()) {
-                    p_in( "rollback: discarding %zu pending pipelined responses",
-                        pending_follower_resps_.size() );
-                    for (pending_follower_resp& resp: pending_follower_resps_) {
-                        ptr<buffer> empty_buf;
-                        ptr<std::exception> no_err;
-                        resp.promise->set_result(empty_buf, no_err, cmd_result_code::TERM_MISMATCH);
-                    }
-                    pending_follower_resps_.clear();
-                }
-            }
-
-            for ( uint64_t ii = 0; ii < my_last_log_idx - log_idx + 1; ++ii ) {
-                uint64_t idx = my_last_log_idx - ii;
-                ptr<log_entry> old_entry = log_store_->entry_at(idx);
-                ptr<buffer> buf = old_entry->get_buf_ptr();
-                if (old_entry->get_val_type() == log_val_type::app_log) {
-                    buf->pos(0);
-                    state_machine_->rollback_ext
-                        ( state_machine::ext_op_params( idx, buf, old_entry ) );
-                    p_in( "rollback log %" PRIu64 ", term %" PRIu64,
-                          idx, old_entry->get_term() );
-
-                } else if (old_entry->get_val_type() == log_val_type::conf) {
-                    ptr<cluster_config> conf_to_rollback =
-                        cluster_config::deserialize(*buf);
-                    state_machine_->rollback_config(idx, conf_to_rollback);
-                    p_in( "revert from a prev config change to config at %" PRIu64,
-                          get_config()->get_log_idx() );
-                    config_changing_ = false;
-                }
-            }
+            fail_pending_follower_resps(cmd_result_code::TERM_MISMATCH);
+            rollback_log_range(log_idx, my_last_log_idx);
         }
 
         // Dealing with overwrites (logs with different term).
@@ -1239,7 +1275,10 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
             p_in("overwrite at %" PRIu64 ", term %" PRIu64 ", timestamp %" PRIu64 "\n",
 
                  log_idx, entry->get_term(), entry->get_timestamp());
-            store_log_entry(entry, log_idx);
+            {
+                LogWriteTimer lw_tm(&log_write_time_us);
+                store_log_entry(entry, log_idx);
+            }
 
             if (entry->get_val_type() == log_val_type::app_log) {
                 ptr<buffer> buf = entry->get_buf_ptr();
@@ -1274,7 +1313,11 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
 
             p_tr("append at %" PRIu64 ", term %" PRIu64 "\n",
                  log_store_->next_slot(), entry->get_term());
-            ulong idx_for_entry = store_log_entry(entry);
+            ulong idx_for_entry;
+            {
+                LogWriteTimer lw_tm(&log_write_time_us);
+                idx_for_entry = store_log_entry(entry);
+            }
             if (entry->get_val_type() == log_val_type::conf) {
                 p_in( "receive a config change from leader at %" PRIu64,
                       idx_for_entry );
@@ -1291,8 +1334,11 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
         }
 
         // End of batch.
-        log_store_->end_of_append_batch( req.get_last_log_idx() + 1,
-                                         req.log_entries().size() );
+        {
+            LogWriteTimer lw_tm(&log_write_time_us);
+            log_store_->end_of_append_batch( req.get_last_log_idx() + 1,
+                                             req.log_entries().size() );
+        }
 
         if (params->parallel_log_appending_) {
             ulong required_durable =
@@ -1322,6 +1368,7 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
                     resp->set_async_cb([promise]() { return promise; });
                 }
             } else {
+                LogWriteTimer lw_tm(&log_write_time_us);
                 uint64_t last_durable_index = log_store_->last_durable_index();
                 while ( last_durable_index < required_durable ) {
                     if (stopping_) return resp;
@@ -1416,11 +1463,18 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
     int32 time_ms = tt.get_us() / 1000;
     if (time_ms >= ctx_->get_params()->heart_beat_interval_) {
         // Append entries took longer than HB interval. Warning.
-        p_wn("appending entries from peer %d took long time (%d ms)\n"
+        // log_write: time in store_log_entry (append or write_at, plus the
+        // flush of a conf entry), end_of_append_batch and the blocking wait
+        // for durability. Log store reads are not counted. In pipelined mode
+        // the durability wait happens after this handler returns, so it is
+        // not in this value or in the total.
+        p_wn("appending entries from peer %d took long time (%d ms), "
+             "log_write %d ms\n"
              "req type: %d, req term: %" PRIu64 ", "
              "req l idx: %" PRIu64 " (%zu), req c idx: %" PRIu64 ", "
              "my term: %" PRIu64 ", my role: %d",
-             req.get_src(), time_ms, (int)req.get_type(), req.get_term(),
+             req.get_src(), time_ms, (int32)(log_write_time_us / 1000),
+             (int)req.get_type(), req.get_term(),
              req.get_last_log_idx(), req.log_entries().size(), req.get_commit_idx(),
              state_->get_term(), (int)role_);
     }
@@ -1439,12 +1493,17 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
             resp->get_extra_flags() | resp_msg::SELF_MARK_DOWN
         );
     }
-    if (ctx_->get_params()->track_peers_sm_commit_idx_ && !resp->get_ctx()) {
-        // If peer track mode is enabled, we should send
-        // the current SM committed index to the leader.
+    if ( ( params->track_peers_sm_commit_idx_ ||
+           params->exclude_snp_receiver_from_quorum_ ) &&
+         !resp->get_ctx() ) {
+        // With peer tracking or the snapshot receiver exclusion, send the
+        // current state machine index to the leader.
         resp_appendix appendix;
         appendix.extra_order_ = resp_appendix::NOTIFYING_SM_COMMITTED_INDEX;
         appendix.sm_committed_idx_ = sm_commit_index_.load();
+        if (params->exclude_snp_receiver_from_quorum_) {
+            appendix.config_idx_ = get_config()->get_log_idx();
+        }
         resp->set_ctx( appendix.serialize() );
         p_tr("appended extra order %s, sm committed index: %" PRIu64,
              resp_appendix::extra_order_msg(appendix.extra_order_),
@@ -1483,24 +1542,37 @@ bool raft_server::try_update_precommit_index(ulong desired, const size_t MAX_ATT
 }
 
 void raft_server::handle_append_entries_resp(resp_msg& resp) {
+    // Only the leader that sent the request may act on its acknowledgement.
+    // A rejection of an earlier term is still used, because the log probe
+    // needs it to move the peer's next log index back.
+    if ( role_ != srv_role::leader ||
+         ( resp.get_accepted() && resp.get_term() != state_->get_term() ) ) {
+        p_db( "ignore append_entries response from peer %d: role %s, "
+              "response term %" PRIu64 ", my term %" PRIu64,
+              resp.get_src(), srv_role_to_string(role_).c_str(),
+              resp.get_term(), state_->get_term() );
+        return;
+    }
+
+    // Before the lookup: it can erase the leaving server from `peers_`.
+    check_srv_to_leave_timeout();
+
     peer_itor it = peers_.find(resp.get_src());
     if (it == peers_.end()) {
         p_in("the response is from an unknown peer %d", resp.get_src());
         return;
     }
 
-    check_srv_to_leave_timeout();
     if ( srv_to_leave_ &&
          srv_to_leave_->get_id() == resp.get_src() &&
-         srv_to_leave_->is_stepping_down() &&
+         resp.get_accepted() &&
+         resp.get_req_commit_idx() >= srv_to_leave_target_idx_ &&
          resp.get_next_idx() > srv_to_leave_target_idx_ ) {
-        // Catch-up is done.
-        p_in("server to be removed %d fully caught up the "
-             "target config log %" PRIu64,
+        p_in("server to be removed %d accepted the commit of the config "
+             "that removes it, config log %" PRIu64,
              srv_to_leave_->get_id(),
              srv_to_leave_target_idx_);
-        remove_peer_from_peers(srv_to_leave_);
-        reset_srv_to_leave();
+        finish_srv_to_leave();
         return;
     }
 
@@ -1552,9 +1624,16 @@ void raft_server::handle_append_entries_resp(resp_msg& resp) {
         // any follow-up send.
         p->consume_deferred_free(resp.get_rpc_client_id());
 
+        if (p == srv_to_leave_ && new_matched_idx > prev_matched_idx) {
+            // A leaving server that still catches up is not force-removed,
+            // until `response_limit_` heartbeats since its removal commit.
+            p->reset_hb_cnt_since_leave();
+        }
+
         bool sm_committed_idx_updated = false;
-        if (resp.get_ctx() &&
-            ctx_->get_params()->track_peers_sm_commit_idx_) {
+        if ( resp.get_ctx() &&
+             ( ctx_->get_params()->track_peers_sm_commit_idx_ ||
+               ctx_->get_params()->exclude_snp_receiver_from_quorum_ ) ) {
             // If the response contains appendix, it should be
             // `resp_appendix` type.
             ptr<resp_appendix> appendix = resp_appendix::deserialize(*resp.get_ctx());
@@ -1565,30 +1644,29 @@ void raft_server::handle_append_entries_resp(resp_msg& resp) {
                     p_tr("sm committed index of peer %d: %" PRIu64 " -> %" PRIu64,
                          p->get_id(), prev_sm_committed_idx, new_sm_committed_idx);
                     p->set_sm_committed_idx(new_sm_committed_idx);
+                    p->set_config_report
+                        ( appendix->config_idx_ ? resp.get_rpc_client_id() : 0,
+                          appendix->config_idx_ );
                     sm_committed_idx_updated = true;
                 }
 
-                if (sm_committed_idx_updated &&
-                    prev_sm_committed_idx < new_sm_committed_idx) {
+                // The notifier scan runs only with peer tracking.
+                if ( ctx_->get_params()->track_peers_sm_commit_idx_ &&
+                     sm_committed_idx_updated &&
+                     prev_sm_committed_idx < new_sm_committed_idx ) {
                     uint64_t target_idx = find_sm_commit_idx_to_notify();
                     target_idx = update_sm_commit_notifier_target_idx(target_idx);
                     p_tr("sm commit notify ready: %" PRIu64 ", target idx: %" PRIu64
                          ", notified idx: %" PRIu64,
                           new_sm_committed_idx, target_idx,
                           sm_commit_notifier_notified_idx_.load());
-                    global_mgr* mgr = get_global_mgr();
-                    if (mgr) {
-                        // Global thread pool exists, request it.
-                        mgr->request_commit( this->shared_from_this() );
-                    } else {
-                        std::unique_lock<std::mutex> lock(commit_cv_lock_);
-                        commit_cv_.notify_one();
-                    }
+                    wake_up_sm_commit();
                 }
             }
         }
         if (!sm_committed_idx_updated) {
             p->set_sm_committed_idx(0);
+            p->set_config_report(0, 0);
         }
 
         cb_func::Param param(id_, leader_, p->get_id());
@@ -1636,6 +1714,7 @@ void raft_server::handle_append_entries_resp(resp_msg& resp) {
         need_to_catchup = p->clear_pending_commit() ||
                           next_idx_to_send < log_store_->next_slot();
         if (ctx_->get_params()->track_peers_sm_commit_idx_ &&
+            is_regular_member(p) &&
             p->get_sm_committed_idx() &&
             p->get_sm_committed_idx() < quick_commit_index_) {
             // If peer's SM committed index is lagging behind the
@@ -1803,40 +1882,29 @@ void raft_server::handle_append_entries_resp(resp_msg& resp) {
         p->consume_deferred_free(resp.get_rpc_client_id());
     }
 
-    if (!config_changing_ && p->get_config().is_new_joiner()) {
+    if ( !config_changing_ &&
+         !is_leave_pending() &&
+         p->get_config().is_new_joiner() ) {
         auto params = ctx_->get_params();
         uint64_t log_sync_stop_gap =
             params->log_sync_stop_gap_ ? params->log_sync_stop_gap_ : 1;
         uint64_t matched_idx = p->get_matched_idx();
         uint64_t next_slot = log_store_->next_slot();
+        ptr<cluster_config> new_conf;
+        ptr<srv_config> joiner;
         if (matched_idx + log_sync_stop_gap >= next_slot) {
+            new_conf = clone_latest_config();
+            joiner = new_conf->get_server(p->get_id());
+        }
+        if (joiner && joiner->is_new_joiner()) {
             p_in("peer %d is no longer a new joiner, matched index: %" PRIu64 ", "
                  "next slot: %" PRIu64 ", sync stop gap: %" PRIu64
                  ", set new joiner flag to false",
                  p->get_id(), matched_idx, next_slot, log_sync_stop_gap);
 
-            // Clone the current cluster config.
-            ptr<cluster_config> cur_conf = get_config();
-            ptr<buffer> enc_conf_buf = cur_conf->serialize();
-            ptr<cluster_config> new_conf = cluster_config::deserialize(*enc_conf_buf);
-            new_conf->set_log_idx(log_store_->next_slot());
+            joiner->set_new_joiner(false);
 
-            // Remove new joiner flag.
-            for (auto& ss: new_conf->get_servers()) {
-                if (ss->get_id() == p->get_id()) {
-                    ss->set_new_joiner(false);
-                    break;
-                }
-            }
-
-            ptr<buffer> new_conf_buf(new_conf->serialize());
-            ptr<log_entry> entry( cs_new<log_entry>( state_->get_term(),
-                                                     new_conf_buf,
-                                                     log_val_type::conf,
-                                                     timer_helper::get_timeofday_us() ) );
-            store_log_entry(entry);
-            config_changing_ = true;
-            uncommitted_config_ = new_conf;
+            store_config_entry(new_conf);
             request_append_entries();
             return;
         }
@@ -1864,13 +1932,19 @@ void raft_server::handle_append_entries_resp(resp_msg& resp) {
              reelection_timer_.get_us());
         leader_ = -1;
 
+        become_follower();
+
         // To avoid this node becomes next leader again, set timeout
         // value bigger than any others, just once at this time.
+        // `become_follower` arms the election timer, and it can set the
+        // timeout again itself (it switches off the slow member
+        // backpressure, which updates the parameters), so the long timeout
+        // is set and armed after it.
         rand_timeout_ = [this]() -> int32 {
             return this->ctx_->get_params()->election_timeout_upper_bound_ +
                    this->ctx_->get_params()->election_timeout_lower_bound_;
         };
-        become_follower();
+        restart_election_timer();
         update_rand_timeout();
 
         // Clear live flag to avoid pre-vote rejection.
@@ -1906,9 +1980,8 @@ void raft_server::handle_append_entries_resp(resp_msg& resp) {
         need_to_catchup = false;
     }
 
-    // This may not be a leader anymore,
-    // such as the response was sent out long time ago
-    // and the role was updated by UpdateTerm call
+    // A callback called above, such as `GotAppendEntryRespFromPeer`,
+    // can resign this server inline.
     // Try to match up the logs for this peer
     if (role_ == srv_role::leader) {
         if (need_to_catchup) {
@@ -2151,17 +2224,7 @@ uint64_t raft_server::apply_slow_member_backpressure(uint64_t expected_commit_in
 void raft_server::notify_log_append_completion(bool ok) {
     if (stopping_) {
         // Send errors for pending async append_entries requests.
-        auto_lock(pending_follower_resps_lock_);
-        if (!pending_follower_resps_.empty()) {
-            p_in( "discarding %zu pending pipelined responses",
-                  pending_follower_resps_.size() );
-            for (pending_follower_resp& resp: pending_follower_resps_) {
-                ptr<buffer> empty_buf;
-                ptr<std::exception> no_err;
-                resp.promise->set_result(empty_buf, no_err, cmd_result_code::CANCELLED);
-            }
-            pending_follower_resps_.clear();
-        }
+        fail_pending_follower_resps(cmd_result_code::CANCELLED);
         return;
     }
 
@@ -2174,64 +2237,68 @@ void raft_server::notify_log_append_completion(bool ok) {
         return;
     }
 
-    if (role_ == srv_role::leader) {
-        recur_lock(lock_);
-        // Leader: commit the log and send append_entries request, if needed.
-        uint64_t prev_committed_index = quick_commit_index_.load();
-        uint64_t committed_index = get_expected_committed_log_idx();
-        commit( committed_index );
+    ptr<raft_params> params = ctx_->get_params();
+    if (params->parallel_log_appending_) {
+        // Send responses for pipelined append_entries requests whose
+        // entries are now durable, whatever the role: a follower that
+        // became leader still owes them.
+        std::vector<std::pair<ptr<cmd_result<ptr<buffer>>>, cmd_result_code>> resps;
+        {
+            auto_lock(pending_follower_resps_lock_);
+            if (!pending_follower_resps_.empty()) {
+                uint64_t durable_idx = log_store_->last_durable_index();
+                while ( !pending_follower_resps_.empty() &&
+                        pending_follower_resps_.front().last_entry_idx <= durable_idx ) {
+                    pending_follower_resp& entry = pending_follower_resps_.front();
 
-        if (quick_commit_index_ > prev_committed_index) {
-            // Commit index has been changed as a result of log appending.
-            // Send replication messages.
-            request_append_entries_for_all();
-        }
-    } else {
-        ptr<raft_params> params = ctx_->get_params();
-        if (params->parallel_log_appending_) {
-            // Send responses for pipelined append_entries requests whose
-            // entries are now durable.
-            std::vector<std::pair<ptr<cmd_result<ptr<buffer>>>, cmd_result_code>> resps;
-            {
-                auto_lock(pending_follower_resps_lock_);
-                if (!pending_follower_resps_.empty()) {
-                    uint64_t durable_idx = log_store_->last_durable_index();
-                    while ( !pending_follower_resps_.empty() &&
-                            pending_follower_resps_.front().last_entry_idx <= durable_idx ) {
-                        pending_follower_resp& entry = pending_follower_resps_.front();
-
-                        // Redundant check that the entries that became durable are the ones we wrote.
-                        ulong term_in_log_store = log_store_->term_at(entry.last_entry_idx);
-                        if (entry.last_entry_term == 0 || term_in_log_store == entry.last_entry_term) {
-                            resps.emplace_back(std::move(entry.promise), cmd_result_code::OK);
-                        } else {
-                            // This should be impossible because we clear pending_follower_resps_
-                            // when doing log_store_ rollback.
-                            p_er( "term mismatch in async append_entries: "
-                                  "appended entry with idx %" PRIu64 " "
-                                  "term %" PRIu64 ", durable entry has "
-                                  "term %" PRIu64,
-                                  entry.last_entry_idx,
-                                  entry.last_entry_term,
-                                  term_in_log_store);
-                            resps.emplace_back(std::move(entry.promise), cmd_result_code::TERM_MISMATCH);
-                        }
-                        pending_follower_resps_.pop_front();
+                    // Redundant check that the entries that became durable are the ones we wrote.
+                    ulong term_in_log_store = log_store_->term_at(entry.last_entry_idx);
+                    if (entry.last_entry_term == 0 || term_in_log_store == entry.last_entry_term) {
+                        resps.emplace_back(std::move(entry.promise), cmd_result_code::OK);
+                    } else {
+                        // This should be impossible because we clear pending_follower_resps_
+                        // when doing log_store_ rollback.
+                        p_er( "term mismatch in async append_entries: "
+                              "appended entry with idx %" PRIu64 " "
+                              "term %" PRIu64 ", durable entry has "
+                              "term %" PRIu64,
+                              entry.last_entry_idx,
+                              entry.last_entry_term,
+                              term_in_log_store);
+                        resps.emplace_back(std::move(entry.promise), cmd_result_code::TERM_MISMATCH);
                     }
+                    pending_follower_resps_.pop_front();
                 }
             }
-
-            ptr<buffer> empty_buf;
-            ptr<std::exception> no_err;
-            for (auto& p: resps) {
-                p.first->set_result(empty_buf, no_err, p.second);
-            }
         }
 
-        // Wake the blocking-path waiter in `handle_append_entries`.
-        // No-op if nothing waits.
-        ea_follower_log_append_->invoke();
+        ptr<buffer> empty_buf;
+        ptr<std::exception> no_err;
+        for (auto& p: resps) {
+            p.first->set_result(empty_buf, no_err, p.second);
+        }
     }
+
+    if (role_ == srv_role::leader) {
+        recur_lock(lock_);
+        // The role can change while waiting for `lock_`.
+        if (role_ == srv_role::leader) {
+            // Leader: commit the log and send append_entries request, if needed.
+            uint64_t prev_committed_index = quick_commit_index_.load();
+            uint64_t committed_index = get_expected_committed_log_idx();
+            commit( committed_index );
+
+            if (quick_commit_index_ > prev_committed_index) {
+                // Commit index has been changed as a result of log appending.
+                // Send replication messages.
+                request_append_entries_for_all();
+            }
+        }
+    }
+
+    // Wake the blocking-path waiter in `handle_append_entries`.
+    // No-op if nothing waits.
+    ea_follower_log_append_->invoke();
 }
 
 } // namespace nuraft;

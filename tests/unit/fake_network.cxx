@@ -36,6 +36,14 @@ bool raft_server_handler::force_recreate_peer_rpc(raft_server* srv,
     return config && pp->recreate_rpc(config, *srv->ctx_, true);
 }
 
+void raft_server_handler::age_join_progress(raft_server* srv, int64_t ms) {
+    srv->join_.progress_timer_.reset(-ms);
+}
+
+void raft_server_handler::age_peer_response(ptr<peer>& pp, int64_t ms) {
+    pp->last_resp_timer_.reset(-ms);
+}
+
 // === FakeNetworkBase
 
 FakeNetworkBase::FakeNetworkBase() {
@@ -82,6 +90,7 @@ FakeNetwork::FakeNetwork(const std::string& _endpoint,
     , base(_base)
     , handler(nullptr)
     , online(true)
+    , failSendsInline(false)
 {}
 
 ptr<rpc_client> FakeNetwork::create_client(const std::string& endpoint) {
@@ -192,7 +201,7 @@ bool FakeNetwork::delieverReqTo(const std::string& endpoint,
     return true;
 }
 
-bool FakeNetwork::delieverStaleReqTo(const std::string& endpoint)
+bool FakeNetwork::delieverStaleReqTo(const std::string& endpoint, bool keep_resp)
 {
     SimpleLogger* ll = base->getLogger();
 
@@ -201,7 +210,8 @@ bool FakeNetwork::delieverStaleReqTo(const std::string& endpoint)
 
     ptr<FakeClient> conn = nullptr;
     for (auto& entry: staleClients) {
-        if (entry->dstNet->getEndpoint() == endpoint && entry->isDstOnline()) {
+        if (entry->dstNet->getEndpoint() == endpoint && entry->isDstOnline() &&
+            !entry->pendingReqs.empty()) {
             conn = entry;
             break;
         }
@@ -224,7 +234,10 @@ bool FakeNetwork::delieverStaleReqTo(const std::string& endpoint)
               myEndpoint.c_str(), endpoint.c_str(),
               msg_type_to_string( pkg.req->get_type() ).c_str() );
 
-    // Ignore the response, just remove the request.
+    // Unless asked to keep it for `handleStaleRespFrom`, ignore the response.
+    if (keep_resp) {
+        conn->pendingResps.push_back( FakeNetwork::RespPkg(resp, pkg.whenDone) );
+    }
     conn->pendingReqs.erase(pkg_entry);
     return true;
 }
@@ -370,6 +383,18 @@ ptr<req_msg> FakeNetwork::getFirstPendingReq(const std::string& endpoint) {
     return conn->pendingReqs.begin()->req;
 }
 
+uint64_t FakeNetwork::getFirstPendingReqTimeout(const std::string& endpoint) {
+    ptr<FakeClient> conn = findClient(endpoint);
+    if (!conn || conn->pendingReqs.empty()) return 0;
+    return conn->pendingReqs.begin()->timeoutMs;
+}
+
+ptr<resp_msg> FakeNetwork::getFirstPendingResp(const std::string& endpoint) {
+    ptr<FakeClient> conn = findClient(endpoint);
+    if (!conn || conn->pendingResps.empty()) return nullptr;
+    return conn->pendingResps.begin()->resp;
+}
+
 void FakeNetwork::stop() {
     handler = nullptr;
 }
@@ -394,25 +419,49 @@ FakeClient::FakeClient(FakeNetwork* mother,
     : myId(fake_client_id_counter.fetch_add(1))
     , motherNet(mother)
     , dstNet(dst)
+    , abandoned(false)
 {}
 
 FakeClient::~FakeClient() {}
 
 void FakeClient::send(ptr<req_msg>& req,
                       rpc_handler& when_done,
-                      uint64_t /*send_timeout_ms*/)
+                      uint64_t send_timeout_ms)
 {
     SimpleLogger* ll = motherNet->getBase()->getLogger();
     _log_info(ll, "got request %s -> %s, %s",
               motherNet->getEndpoint().c_str(),
               dstNet->getEndpoint().c_str(),
               msg_type_to_string( req->get_type() ).c_str() );
-    pendingReqs.push_back( FakeNetwork::ReqPkg(req, when_done) );
+    if (abandoned || motherNet->failsSendsInline()) {
+        // Like `asio_rpc_client`: abandoned on failure, fails the request at once.
+        abandoned = true;
+        ptr<resp_msg> rsp;
+        ptr<rpc_exception> exp( cs_new<rpc_exception>("abandoned client", req) );
+        when_done(rsp, exp);
+        return;
+    }
+    pendingReqs.push_back( FakeNetwork::ReqPkg(req, when_done, send_timeout_ms) );
+    std::function<void(ptr<req_msg>&)> hook = motherNet->getSendHook();
+    if (hook) hook(req);
 }
 
 void FakeClient::dropPackets() {
     pendingReqs.clear();
     pendingResps.clear();
+}
+
+void FakeClient::abandon() {
+    // Like `asio_rpc_client`: the requests not sent yet fail. Unlike it, the
+    // pending replies are kept.
+    abandoned = true;
+    std::list<FakeNetwork::ReqPkg> reqs;
+    reqs.swap(pendingReqs);
+    for (auto& pkg: reqs) {
+        ptr<resp_msg> rsp;
+        ptr<rpc_exception> exp( cs_new<rpc_exception>("abandoned client", pkg.req) );
+        pkg.whenDone(rsp, exp);
+    }
 }
 
 bool FakeClient::isDstOnline() {
@@ -425,7 +474,7 @@ uint64_t FakeClient::get_id() const {
 }
 
 bool FakeClient::is_abandoned() const {
-    return false;
+    return abandoned;
 }
 
 
@@ -438,11 +487,18 @@ FakeTimer::FakeTimer(const std::string& endpoint,
     {}
 
 void FakeTimer::schedule(ptr<delayed_task>& task, int32 milliseconds) {
-    std::lock_guard<std::mutex> l(tasksLock);
-    _log_info( myLog, " --- schedule timer for %s %d %p ---",
-               myEndpoint.c_str(), task->get_type(), task.get() );
-    task->reset();
-    tasks.push_back(task);
+    {   std::lock_guard<std::mutex> l(tasksLock);
+        _log_info( myLog, " --- schedule timer for %s %d %p ---",
+                   myEndpoint.c_str(), task->get_type(), task.get() );
+        task->reset();
+        lastScheduleDelay = milliseconds;
+        if (task->get_type() != invokeOnScheduleType) {
+            tasks.push_back(task);
+            return;
+        }
+        invokeOnScheduleType = -1;
+    }
+    task->execute();
 }
 
 void FakeTimer::cancel(ptr<delayed_task>& task) {

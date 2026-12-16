@@ -16,6 +16,7 @@ limitations under the License.
 **************************************************************************/
 
 #include "buffer_serializer.hxx"
+#include "crc32.hxx"
 #include "debugging_options.hxx"
 #include "in_memory_log_store.hxx"
 #include "peer.hxx"
@@ -36,7 +37,9 @@ limitations under the License.
     using asio_error_code = asio::error_code;
 #endif
 
+#include <atomic>
 #include <future>
+#include <thread>
 #include <unordered_map>
 
 #include <stdio.h>
@@ -422,8 +425,8 @@ int async_append_handler_with_order_inversion_test() {
         pp->raftServer->update_params(param);
     }
 
-    // Set debugging parameter to inject sleep so as to mimic the thread
-    // execution order inversion.
+    // Set debugging parameter to inject sleep after the result is registered,
+    // so that the write is committed before `append_entries` returns.
     debugging_options::get_instance().handle_cli_req_sleep_us_ =
         RaftAsioPkg::HEARTBEAT_MS * 1500;
 
@@ -858,6 +861,61 @@ int auto_forwarding_test(bool async) {
     return 0;
 }
 
+int priority_change_forwarded_for_unknown_server_test() {
+    reset_log_files();
+
+    std::string s1_addr = "tcp://127.0.0.1:20010";
+    std::string s2_addr = "tcp://127.0.0.1:20020";
+    std::string s3_addr = "tcp://127.0.0.1:20030";
+
+    RaftAsioPkg s1(1, s1_addr);
+    RaftAsioPkg s2(2, s2_addr);
+    RaftAsioPkg s3(3, s3_addr);
+    std::vector<RaftAsioPkg*> pkgs = {&s1, &s2, &s3};
+
+    _msg("launching asio-raft servers\n");
+    CHK_Z( launch_servers(pkgs, false) );
+
+    _msg("organizing raft group\n");
+    CHK_Z( make_group(pkgs) );
+
+    for (auto& entry: pkgs) {
+        RaftAsioPkg* pp = entry;
+        raft_params param = pp->raftServer->get_current_params();
+        param.auto_forwarding_ = true;
+        param.auto_forwarding_req_timeout_ = 5000;
+        pp->raftServer->update_params(param);
+    }
+
+    // In blocking mode a follower returns the leader's decision.
+    CHK_TRUE( s2.raftServer->set_priority_v2(3, 42) );
+    bool replicated = false;
+    for (size_t ii = 0; ii < 50 && !replicated; ++ii) {
+        TestSuite::sleep_ms(RaftAsioPkg::HEARTBEAT_MS, "wait for replication");
+        replicated = true;
+        for (auto& entry: pkgs) {
+            ptr<srv_config> s3_conf = entry->raftServer->get_srv_config(3);
+            if (!s3_conf || s3_conf->get_priority() != 42) {
+                replicated = false;
+            }
+        }
+    }
+    CHK_TRUE( replicated );
+
+    uint64_t last_idx = s1.raftServer->get_last_log_idx();
+    CHK_FALSE( s2.raftServer->set_priority_v2(9, 10) );
+    TestSuite::sleep_ms(RaftAsioPkg::HEARTBEAT_MS * 5, "wait for replication");
+    CHK_EQ( last_idx, s1.raftServer->get_last_log_idx() );
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+    TestSuite::sleep_sec(1, "shutting down");
+
+    SimpleLogger::shutdown();
+    return 0;
+}
+
 int enforced_state_machine_catchup_test() {
     reset_log_files();
 
@@ -1260,10 +1318,10 @@ int snapshot_context_timeout_normal_test() {
     // Stop S3 again, and wait.
     s3.raftServer->shutdown();
     s3.stopAsio();
-    TestSuite::sleep_ms(RaftAsioPkg::HEARTBEAT_MS * 25, "stop S3");
-
-    // User snapshot ctx should be empty.
-    CHK_Z(s1.getTestSm()->getNumOpenedUserCtxs());
+    // User snapshot ctx should be empty once the transfer is given up.
+    CHK_TRUE( wait_until(
+        [&]() { return s1.getTestSm()->getNumOpenedUserCtxs() == 0; },
+        RaftAsioPkg::HEARTBEAT_MS * 50 ) );
 
     // Clear snapshot delay for S3 and restart.
     s3.getTestSm()->setSnpDelay(0);
@@ -1432,13 +1490,16 @@ int snapshot_context_timeout_removed_server_test() {
 
     // Now remove S3 from the group while it is still receiving snapshot.
     s1.raftServer->remove_srv(3);
-    TestSuite::sleep_sec(1, "removing S3");
 
-    // S3 shouldn't exist in the group.
-    CHK_NULL( s1.raftServer->get_srv_config(3).get() );
-
-    // User snapshot ctx should be empty.
-    CHK_Z(s1.getTestSm()->getNumOpenedUserCtxs());
+    // S3 shouldn't exist in the group. Its removal config only closes the
+    // running transfer: S1 keeps S3 as a peer and opens a new context on the
+    // next heartbeat, until the heartbeat count removes the peer as well.
+    // The user snapshot ctx is empty only after that.
+    CHK_TRUE( wait_until(
+        [&]() { return !s1.raftServer->get_srv_config(3) &&
+                       s1.raftServer->get_peer_info(3).id_ == -1 &&
+                       s1.getTestSm()->getNumOpenedUserCtxs() == 0; },
+        5000 ) );
 
     s1.raftServer->shutdown();
     s2.raftServer->shutdown();
@@ -2167,6 +2228,515 @@ int connection_timeout_test() {
 }
 #endif
 
+// RPC flags and header sizes, as defined in asio_service.cxx.
+static const uint32_t RESP_INCLUDE_META = 0x1;
+static const uint32_t RESP_INCLUDE_HINT = 0x2;
+static const uint32_t RESP_INCLUDE_RESULT_CODE = 0x20;
+static const size_t REQ_HEADER_SIZE = 54;
+static const size_t RESP_HEADER_SIZE = 39;
+
+static const uint16_t CANNED_PEER_PORT = 20091;
+
+static std::vector<uint8_t> make_bytes
+                            ( const std::function<void(buffer_serializer&)>& writer )
+{
+    ptr<buffer> buf = buffer::alloc(1024);
+    buffer_serializer bs(buf);
+    writer(bs);
+    return std::vector<uint8_t>(buf->data_begin(), buf->data_begin() + bs.pos());
+}
+
+// A response as `serialize_resp` writes it, with the given flags, data size
+// and payload.
+static std::vector<uint8_t> make_response(uint32_t flags,
+                                          int32 carried_data_size,
+                                          const std::vector<uint8_t>& payload)
+{
+    ptr<buffer> buf = buffer::alloc(RESP_HEADER_SIZE + payload.size());
+    buffer_serializer bs(buf);
+    bs.put_u8(0x1);
+    bs.put_u8((uint8_t)msg_type::ping_response);
+    bs.put_i32(2);
+    bs.put_i32(1);
+    bs.put_u64(0);
+    bs.put_u64(0);
+    bs.put_u8(1);
+    bs.put_i32(carried_data_size);
+    uint32_t crc = crc32_8(buf->data_begin(), RESP_HEADER_SIZE - 8, 0);
+    bs.put_u64(((uint64_t)flags << 32) | crc);
+    if (!payload.empty()) bs.put_raw(payload.data(), payload.size());
+    return std::vector<uint8_t>(buf->data_begin(), buf->data_begin() + buf->size());
+}
+
+// Answers the request on every accepted connection with `response`, and keeps
+// the connection open until destroyed.
+class canned_response_peer {
+public:
+    canned_response_peer(uint16_t port, const std::vector<uint8_t>& response)
+        : acceptor_( io_context_,
+                     asio::ip::tcp::endpoint( asio::ip::make_address("127.0.0.1"),
+                                              port ) )
+        , response_(response)
+    {
+        accept_next();
+        worker_ = std::thread([this]() { io_context_.run(); });
+    }
+
+    ~canned_response_peer() {
+        io_context_.stop();
+        if (worker_.joinable()) worker_.join();
+    }
+
+private:
+    struct connection {
+        explicit connection(asio::io_context& io_context)
+            : socket_(io_context)
+            , header_(buffer::alloc(REQ_HEADER_SIZE))
+            {}
+        asio::ip::tcp::socket socket_;
+        ptr<buffer> header_;
+        std::vector<uint8_t> payload_;
+    };
+
+    void accept_next() {
+        connections_.emplace_back(io_context_);
+        connection& conn = connections_.back();
+        acceptor_.async_accept
+            ( conn.socket_,
+              [this, &conn](const asio_error_code& err) {
+                  if (err) return;
+                  read_request(conn);
+                  accept_next();
+              } );
+    }
+
+    void read_request(connection& conn) {
+        asio::async_read
+            ( conn.socket_,
+              asio::buffer(conn.header_->data_begin(), REQ_HEADER_SIZE),
+              [this, &conn](const asio_error_code& err, size_t) {
+                  if (err) return;
+                  // The data size precedes the 8 bytes of flags and CRC.
+                  buffer_serializer bs(conn.header_);
+                  bs.pos(REQ_HEADER_SIZE - 8 - 4);
+                  conn.payload_.resize((size_t)bs.get_i32());
+                  asio::async_read
+                      ( conn.socket_,
+                        asio::buffer(conn.payload_),
+                        [this, &conn](const asio_error_code& err, size_t) {
+                            if (err) return;
+                            asio::async_write
+                                ( conn.socket_,
+                                  asio::buffer(response_),
+                                  [](const asio_error_code&, size_t) {} );
+                        } );
+              } );
+    }
+
+    asio::io_context io_context_;
+    asio::ip::tcp::acceptor acceptor_;
+    std::vector<uint8_t> response_;
+    std::list<connection> connections_;
+    std::thread worker_;
+};
+
+struct canned_response_result {
+    bool called_;
+    ptr<resp_msg> resp_;
+    ptr<rpc_exception> err_;
+};
+
+// Sends one request to a peer that answers with `response`, and waits up to
+// 5 seconds for the handler. `resp_meta`, if given, receives the response meta.
+static canned_response_result send_to_canned_peer
+                              ( const std::vector<uint8_t>& response,
+                                bool streaming,
+                                std::string* resp_meta = nullptr )
+{
+    canned_response_peer peer(CANNED_PEER_PORT, response);
+
+    ptr<logger_wrapper> log_wrap = cs_new<logger_wrapper>("./client.log");
+    ptr<logger> log_inst = log_wrap;
+
+    asio_service::options asio_opt;
+    asio_opt.thread_pool_size_ = 2;
+    asio_opt.streaming_mode_ = streaming;
+    if (resp_meta) {
+        asio_opt.read_resp_meta_ = [resp_meta]( const asio_service_meta_cb_params&,
+                                                const std::string& meta ) {
+            *resp_meta = meta;
+            return true;
+        };
+    }
+
+    ptr<asio_service> svc = cs_new<asio_service>(asio_opt, log_inst);
+    ptr<rpc_client> client =
+        svc->create_client( "tcp://127.0.0.1:" + std::to_string(CANNED_PEER_PORT) );
+
+    ptr<req_msg> req = cs_new<req_msg>
+                       ( (ulong)0, msg_type::ping_request, 1, 2,
+                         (ulong)0, (ulong)0, (ulong)0 );
+
+    std::promise<canned_response_result> promise;
+    std::future<canned_response_result> future = promise.get_future();
+    rpc_handler handler = [&promise]( ptr<resp_msg>& resp,
+                                      ptr<rpc_exception>& err ) {
+        promise.set_value(canned_response_result{true, resp, err});
+    };
+    client->send(req, handler);
+
+    canned_response_result result{false, nullptr, nullptr};
+    if ( future.wait_for(std::chrono::seconds(5)) ==
+         std::future_status::ready ) {
+        result = future.get();
+    }
+
+    client.reset();
+    svc->stop();
+    svc.reset();
+    return result;
+}
+
+static std::string ctx_str(ptr<buffer> ctx) {
+    return std::string((const char*)ctx->data_begin(), ctx->size());
+}
+
+struct malformed_response_case {
+    const char* name_;
+    uint32_t flags_;
+    int32 carried_data_size_;
+    std::vector<uint8_t> payload_;
+    const char* marker_;
+};
+
+static const std::vector<malformed_response_case>& malformed_response_cases() {
+    const uint32_t META = RESP_INCLUDE_META;
+    const uint32_t HINT = RESP_INCLUDE_HINT;
+    const uint32_t RC = RESP_INCLUDE_RESULT_CODE;
+    static const std::vector<malformed_response_case> cases = {
+        { "size minus one", 0, -1,
+          std::vector<uint8_t>(64, 0x41), "bad data size" },
+        { "size int32 min", 0, INT32_MIN,
+          std::vector<uint8_t>(64, 0x41), "bad data size" },
+        { "result code underflow", RC, 2,
+          std::vector<uint8_t>(2, 0), "malformed result code" },
+        { "hint length past the end", HINT | RC, 16,
+          make_bytes([](buffer_serializer& bs) {
+              bs.put_u16(0);
+              bs.put_u16(0xFFFF);
+              bs.put_i64(1);
+              bs.put_i32(0);
+          }),
+          "malformed hint" },
+        { "hint length below eight", HINT | RC, 16,
+          make_bytes([](buffer_serializer& bs) {
+              bs.put_u16(0);
+              bs.put_u16(0);
+              bs.put_i64(1);
+              bs.put_i32(0);
+          }),
+          "malformed hint" },
+        { "truncated hint", HINT, 1,
+          std::vector<uint8_t>(1, 0), "malformed hint" },
+        { "truncated meta length", META, 3,
+          std::vector<uint8_t>(3, 0), "malformed meta" },
+        { "meta length past the end", META, 8,
+          make_bytes([](buffer_serializer& bs) {
+              bs.put_u32(100);
+              bs.put_u32(0);
+          }),
+          "malformed meta" },
+        { "zero size with result code", RC, 0,
+          std::vector<uint8_t>(), "malformed result code" },
+        { "zero size with meta", META, 0,
+          std::vector<uint8_t>(), "malformed meta" },
+        { "zero size with hint", HINT, 0,
+          std::vector<uint8_t>(), "malformed hint" },
+    };
+    return cases;
+}
+
+static const malformed_response_case* current_malformed_response_case = nullptr;
+
+int malformed_response_test(bool streaming) {
+    reset_log_files();
+
+    const malformed_response_case& c = *current_malformed_response_case;
+    canned_response_result result = send_to_canned_peer
+        ( make_response(c.flags_, c.carried_data_size_, c.payload_), streaming );
+
+    CHK_TRUE( result.called_ );
+    CHK_NULL( result.resp_.get() );
+    CHK_NONNULL( result.err_.get() );
+    std::string what = result.err_->what();
+    _msg("%s\n", what.c_str());
+    CHK_TRUE( what.find(c.marker_) != std::string::npos );
+    CHK_TRUE( what.find("CRC mismatch") == std::string::npos );
+
+    SimpleLogger::shutdown();
+    return 0;
+}
+
+int well_formed_response_test(bool streaming) {
+    reset_log_files();
+
+    const uint32_t META = RESP_INCLUDE_META;
+    const uint32_t HINT = RESP_INCLUDE_HINT;
+    const uint32_t RC = RESP_INCLUDE_RESULT_CODE;
+    const int32 FAILED = cmd_result_code::FAILED;
+
+    // Only a result code.
+    {
+        std::vector<uint8_t> payload = make_bytes([&](buffer_serializer& bs) {
+            bs.put_i32(FAILED);
+        });
+        canned_response_result result = send_to_canned_peer
+            ( make_response(RC, (int32)payload.size(), payload), streaming );
+        CHK_TRUE( result.called_ );
+        CHK_NULL( result.err_.get() );
+        CHK_NONNULL( result.resp_.get() );
+        CHK_EQ( cmd_result_code::FAILED, result.resp_->get_result_code() );
+        CHK_NULL( result.resp_->get_ctx().get() );
+    }
+
+    // Meta, hint, context and result code.
+    {
+        std::vector<uint8_t> payload = make_bytes([&](buffer_serializer& bs) {
+            bs.put_str("abc");
+            bs.put_u16(0);
+            bs.put_u16(8);
+            bs.put_i64(12345);
+            bs.put_raw("hello", 5);
+            bs.put_i32(FAILED);
+        });
+        std::string resp_meta;
+        canned_response_result result = send_to_canned_peer
+            ( make_response(META | HINT | RC, (int32)payload.size(), payload),
+              streaming, &resp_meta );
+        CHK_TRUE( result.called_ );
+        CHK_NULL( result.err_.get() );
+        CHK_NONNULL( result.resp_.get() );
+        CHK_EQ( std::string("abc"), resp_meta );
+        CHK_EQ( (int64)12345, result.resp_->get_next_batch_size_hint_in_bytes() );
+        CHK_NONNULL( result.resp_->get_ctx().get() );
+        CHK_EQ( std::string("hello"), ctx_str(result.resp_->get_ctx()) );
+        CHK_EQ( cmd_result_code::FAILED, result.resp_->get_result_code() );
+    }
+
+    // Only a context.
+    {
+        std::vector<uint8_t> payload = make_bytes([](buffer_serializer& bs) {
+            bs.put_raw("hello", 5);
+        });
+        canned_response_result result = send_to_canned_peer
+            ( make_response(0, (int32)payload.size(), payload), streaming );
+        CHK_TRUE( result.called_ );
+        CHK_NULL( result.err_.get() );
+        CHK_NONNULL( result.resp_.get() );
+        CHK_NONNULL( result.resp_->get_ctx().get() );
+        CHK_EQ( std::string("hello"), ctx_str(result.resp_->get_ctx()) );
+    }
+
+    SimpleLogger::shutdown();
+    return 0;
+}
+
+int hint_extension_test(bool streaming) {
+    reset_log_files();
+
+    // A hint 4 bytes longer than the one this version writes.
+    std::vector<uint8_t> payload = make_bytes([](buffer_serializer& bs) {
+        bs.put_u16(0);
+        bs.put_u16(12);
+        bs.put_i64(777);
+        bs.put_u32(0xEEEEEEEE);
+        bs.put_raw("hi", 2);
+        bs.put_i32(cmd_result_code::FAILED);
+    });
+    canned_response_result result = send_to_canned_peer
+        ( make_response( RESP_INCLUDE_HINT | RESP_INCLUDE_RESULT_CODE,
+                         (int32)payload.size(), payload ),
+          streaming );
+    CHK_TRUE( result.called_ );
+    CHK_NULL( result.err_.get() );
+    CHK_NONNULL( result.resp_.get() );
+    CHK_EQ( (int64)777, result.resp_->get_next_batch_size_hint_in_bytes() );
+    CHK_NONNULL( result.resp_->get_ctx().get() );
+    CHK_EQ( std::string("hi"), ctx_str(result.resp_->get_ctx()) );
+    CHK_EQ( cmd_result_code::FAILED, result.resp_->get_result_code() );
+
+    SimpleLogger::shutdown();
+    return 0;
+}
+
+int config_entry_index_race_test() {
+    reset_log_files();
+
+    std::string s1_addr = "tcp://127.0.0.1:20010";
+    std::string s2_addr = "tcp://127.0.0.1:20020";
+    std::string s3_addr = "tcp://127.0.0.1:20030";
+
+    RaftAsioPkg s1(1, s1_addr);
+    RaftAsioPkg s2(2, s2_addr);
+    RaftAsioPkg s3(3, s3_addr);
+    std::vector<RaftAsioPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers(pkgs, false) );
+    CHK_Z( make_group(pkgs) );
+    for (auto& pp: pkgs) {
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        param.snapshot_distance_ = 0;
+        pp->raftServer->update_params(param);
+    }
+    CHK_TRUE( s1.raftServer->is_leader() );
+
+    // In the default `dual_mutex` mode, client appends take only `cli_lock_`,
+    // so they race with the config entries that `set_user_ctx` appends.
+    // Each `set_user_ctx` waits for a client entry appended after the
+    // previous one.
+    const size_t NUM_APPENDS = 2000;
+    std::atomic<size_t> num_accepted(0);
+    std::atomic<size_t> num_appenders_done(0);
+    std::atomic<size_t> num_ctx_changes(0);
+    std::atomic<size_t> num_ctx_changes_at_first_done(0);
+    std::atomic<bool> ctx_thread_started(false);
+    // `1 +` the largest `num_ctx_changes` seen by an accepted append when it started.
+    std::atomic<size_t> appended_after(0);
+    auto appender = [&]() {
+        while (!ctx_thread_started) std::this_thread::yield();
+        for (size_t ii = 0; ii < NUM_APPENDS; ++ii) {
+            size_t started_after = num_ctx_changes + 1;
+            std::string test_msg = "app" + std::to_string(ii);
+            ptr<buffer> msg = buffer::alloc(test_msg.size() + 1);
+            msg->put(test_msg);
+            if (!s1.raftServer->append_entries( {msg} )->get_accepted()) continue;
+            ++num_accepted;
+            size_t cur = appended_after;
+            while ( cur < started_after &&
+                    !appended_after.compare_exchange_weak(cur, started_after) ) {}
+        }
+        if (num_appenders_done++ == 0) {
+            num_ctx_changes_at_first_done = num_ctx_changes.load();
+        }
+    };
+    std::thread t1(appender);
+    std::thread t2(appender);
+    std::thread t3([&]() {
+        ctx_thread_started = true;
+        while (num_appenders_done < 2) {
+            if (appended_after <= num_ctx_changes) {
+                std::this_thread::yield();
+                continue;
+            }
+            s1.raftServer->set_user_ctx("ctx" + std::to_string(num_ctx_changes.load()));
+            ++num_ctx_changes;
+        }
+    });
+    t1.join();
+    t2.join();
+    t3.join();
+    CHK_EQ( 2 * NUM_APPENDS, num_accepted.load() );
+    CHK_GT( num_ctx_changes_at_first_done.load(), 0 );
+
+    // Every config entry is stored at the index it names, links to the config
+    // entry before it, and has a client entry between them.
+    ptr<log_store> ls = s1.getTestMgr()->load_log_store();
+    uint64_t last_conf_idx = 0;
+    size_t num_apps_since_conf = 0;
+    size_t num_ctx_confs = 0;
+    for (uint64_t ii = ls->start_index(); ii < ls->next_slot(); ++ii) {
+        ptr<log_entry> le = ls->entry_at(ii);
+        if (le->get_val_type() != log_val_type::conf) {
+            ++num_apps_since_conf;
+            continue;
+        }
+        ptr<cluster_config> conf = cluster_config::deserialize(le->get_buf());
+        CHK_EQ( ii, conf->get_log_idx() );
+        if (last_conf_idx) {
+            CHK_EQ( last_conf_idx, conf->get_prev_log_idx() );
+        }
+        if (!conf->get_user_ctx().empty()) {
+            ++num_ctx_confs;
+            CHK_GT( num_apps_since_conf, 0 );
+        }
+        last_conf_idx = ii;
+        num_apps_since_conf = 0;
+    }
+    CHK_EQ( num_ctx_changes.load(), num_ctx_confs );
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+    TestSuite::sleep_sec(1, "shutting down");
+
+    SimpleLogger::shutdown();
+    return 0;
+}
+
+class LeaderElectionTimeoutCounter : public logger {
+public:
+    explicit LeaderElectionTimeoutCounter(ptr<logger> base) : base_(base) {}
+
+    void put_details(int level,
+                     const char* source_file,
+                     const char* func_name,
+                     size_t line_number,
+                     const std::string& log_line) override {
+        if (log_line.find("A leader should never encounter election timeout")
+                != std::string::npos) {
+            ++count_;
+        }
+        base_->put_details(level, source_file, func_name, line_number, log_line);
+    }
+
+    void set_level(int l) override { base_->set_level(l); }
+
+    int get_level() override { return base_->get_level(); }
+
+    std::atomic<size_t> count_{0};
+
+private:
+    ptr<logger> base_;
+};
+
+int single_server_zero_election_timeout_test() {
+    reset_log_files();
+
+    RaftAsioPkg s1(1, "tcp://127.0.0.1:20010");
+    std::vector<RaftAsioPkg*> pkgs = {&s1};
+    CHK_Z( launch_servers(pkgs, false) );
+    CHK_TRUE( s1.raftServer->is_leader() );
+    s1.raftServer->shutdown();
+    s1.stopAsio();
+
+    // The timeouts of ClickHouse Keeper's single-server test config.
+    raft_params params = s1.raftServer->get_current_params();
+    params.with_hb_interval(0);
+    params.with_election_timeout_lower(0);
+    params.with_election_timeout_upper(0);
+    ptr<LeaderElectionTimeoutCounter> counter =
+        cs_new<LeaderElectionTimeoutCounter>(s1.myLog);
+    s1.myLog = counter;
+
+    // Each restart elects the server again, from its election timeout.
+    for (size_t ii = 0; ii < 10; ++ii) {
+        s1.restartServer(&params);
+        for (size_t jj = 0; jj < 100 && !s1.raftServer->is_leader(); ++jj) {
+            TestSuite::sleep_ms(10);
+        }
+        CHK_TRUE( s1.raftServer->is_leader() );
+        // A timer callback that waited for the election runs by then.
+        TestSuite::sleep_ms(100);
+        s1.raftServer->shutdown();
+        s1.stopAsio();
+    }
+    CHK_Z( counter->count_.load() );
+
+    SimpleLogger::shutdown();
+    return 0;
+}
+
 }  // namespace asio_service_test;
 using namespace asio_service_test;
 
@@ -2185,7 +2755,8 @@ int main(int argc, char** argv) {
                leader_election_test,
                TestRange<bool>( {false, true} ) );
 
-#if !SSL_LIBRARY_NOT_FOUND && (defined(__linux__) || defined(__APPLE__))
+#if !SSL_LIBRARY_NOT_FOUND && \
+    (defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__))
     ts.doTest( "ssl test",
                ssl_test );
 #endif
@@ -2211,6 +2782,9 @@ int main(int argc, char** argv) {
     ts.doTest( "auto forwarding test",
                auto_forwarding_test,
                TestRange<bool>( {false, true} ) );
+
+    ts.doTest( "priority change forwarded for unknown server test",
+               priority_change_forwarded_for_unknown_server_test );
 
     ts.doTest( "enforced state machine catch-up test",
                enforced_state_machine_catchup_test );
@@ -2263,6 +2837,27 @@ int main(int argc, char** argv) {
     ts.doTest( "connection timeout test",
                connection_timeout_test );
 #endif
+
+    for (const malformed_response_case& c: malformed_response_cases()) {
+        current_malformed_response_case = &c;
+        ts.doTest( std::string("malformed response test: ") + c.name_,
+                   malformed_response_test,
+                   TestRange<bool>( {false, true} ) );
+    }
+
+    ts.doTest( "well formed response test",
+               well_formed_response_test,
+               TestRange<bool>( {false, true} ) );
+
+    ts.doTest( "hint extension test",
+               hint_extension_test,
+               TestRange<bool>( {false, true} ) );
+
+    ts.doTest( "config entry index race test",
+               config_entry_index_race_test );
+
+    ts.doTest( "single server zero election timeout test",
+               single_server_zero_election_timeout_test );
 
 #ifdef ENABLE_RAFT_STATS
     _msg("raft stats: ENABLED\n");

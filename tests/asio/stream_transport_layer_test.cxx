@@ -21,7 +21,9 @@ limitations under the License.
 #include "event_awaiter.hxx"
 #include "test_common.h"
 
+#include <atomic>
 #include <stdio.h>
+#include <vector>
 
 using namespace nuraft;
 using namespace raft_functional_common;
@@ -39,6 +41,8 @@ public:
         , sent_log_index_(0)
         , num_messages_sent_(0)
         , error_req_count_(0)
+        , hold_first_resp_(false)
+        , release_first_resp_(false)
     {
         open_logs();
     }
@@ -76,6 +80,8 @@ public:
         sent_log_index_ = 0;
         num_messages_sent_.store(0);
         error_req_count_.store(0);
+        hold_first_resp_.store(false);
+        release_first_resp_.store(false);
         req_ea_.reset();
         ea_.reset();
     }
@@ -95,6 +101,10 @@ public:
     std::atomic<ulong> error_req_count_;
     EventAwaiter ea_;
 
+    // The server holds the response to its first request until released.
+    std::atomic<bool> hold_first_resp_;
+    std::atomic<bool> release_first_resp_;
+
     // log
     ptr<logger_wrapper> server_logger_;
     ptr<logger_wrapper> client_logger_;
@@ -110,6 +120,11 @@ public:
         {}
 
     ptr<resp_msg> process_req(req_msg& req, const req_ext_params& ext_params) {
+        if (stream_stat.hold_first_resp_.exchange(false)) {
+            for (int i = 0; i < 1000 && !stream_stat.release_first_resp_; ++i) {
+                timer_helper::sleep_ms(10);
+            }
+        }
         ptr<resp_msg> resp = cs_new<resp_msg>(state_->get_term(),
                                                 msg_type::append_entries_response,
                                                 id_,
@@ -423,6 +438,86 @@ int server_close_after_sending_test() {
     SimpleLogger::shutdown();
     return 0;
 }
+
+int client_abandon_in_resp_handler_test() {
+    stream_stat.reset();
+
+    stream_server s(1, 20010);
+    s.init_server();
+    stream_client client(2, 20010);
+    ptr<rpc_client> cli = client.client_;
+
+    // All requests are queued before the first response, whose handler
+    // abandons the client: the others fail once each, and the requests
+    // still queued are never sent (128 MiB in total, more than the socket
+    // buffers hold).
+    stream_stat.hold_first_resp_ = true;
+    const int count = 1000;
+    std::vector< std::atomic<int> > calls(count);
+    std::atomic<int> num_ok(0);
+    std::atomic<int> num_failed(0);
+    std::atomic<int> num_done(0);
+    ptr<buffer> msg = buffer::alloc(TEST_MSG.size() + 1);
+    msg->put(TEST_MSG);
+    ptr<buffer> filler = buffer::alloc(128 * 1024);
+    for (int i = 0; i < count; ++i) {
+        ptr<req_msg> req( cs_new<req_msg>
+                          ( 1, msg_type::append_entries_request, 1, 2,
+                            1, i, 1 ) );
+        req->log_entries().push_back
+            ( cs_new<log_entry>(0, msg, log_val_type::app_log) );
+        req->log_entries().push_back
+            ( cs_new<log_entry>(0, filler, log_val_type::app_log) );
+        rpc_handler h = [&, i](ptr<resp_msg>& resp, ptr<rpc_exception>& err) {
+            calls[i]++;
+            if (!err && resp) {
+                if (num_ok.fetch_add(1) == 0) cli->abandon();
+            } else {
+                num_failed++;
+            }
+            num_done++;
+        };
+        cli->send(req, h);
+    }
+    stream_stat.release_first_resp_ = true;
+    for (int i = 0; i < 1000 && num_done < count; ++i) {
+        timer_helper::sleep_ms(10);
+    }
+    CHK_EQ( count, num_done.load() );
+    CHK_EQ( 1, num_ok.load() );
+    CHK_EQ( count - 1, num_failed.load() );
+    for (int i = 0; i < count; ++i) CHK_EQ( 1, calls[i].load() );
+    CHK_TRUE( cli->is_abandoned() );
+
+    // Wait until the server has handled what was written.
+    ulong received = stream_stat.resp_log_index_;
+    for (int i = 0, unchanged = 0; i < 3000 && unchanged < 50; ++i) {
+        timer_helper::sleep_ms(10);
+        ulong now = stream_stat.resp_log_index_;
+        unchanged = (now == received) ? unchanged + 1 : 0;
+        received = now;
+    }
+    TestSuite::_msg("requests received by the server: %lu of %d\n",
+                    (unsigned long)received, count);
+    CHK_GT( (ulong)count, received );
+
+    // A later request fails at once.
+    bool later_failed = false;
+    ptr<req_msg> req( cs_new<req_msg>
+                      ( 1, msg_type::append_entries_request, 1, 2,
+                        1, count, 1 ) );
+    rpc_handler h = [&](ptr<resp_msg>& resp, ptr<rpc_exception>& err) {
+        later_failed = err && !resp;
+    };
+    cli->send(req, h);
+    CHK_TRUE( later_failed );
+
+    client.stop();
+    s.stop_server();
+    TestSuite::sleep_sec(1, "shutting down");
+    SimpleLogger::shutdown();
+    return 0;
+}
 };
 
 using namespace asio_service_stream_test;
@@ -441,5 +536,7 @@ int main(int argc, char** argv) {
               server_timeout_test);
     ts.doTest("server close after sending test",
               server_close_after_sending_test);
+    ts.doTest("client abandon in resp handler test",
+              client_abandon_in_resp_handler_test);
     return 0;
 }

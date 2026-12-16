@@ -85,7 +85,26 @@ struct snp_install_done_ctx {
         has_last_log_idx_out = true;
         return true;
     }
+
+    /// Parses the context of an install response, if it has one.
+    static bool parse_resp(resp_msg& resp,
+                           ulong& last_log_idx_out,
+                           bool& has_last_log_idx_out)
+    {
+        last_log_idx_out = 0;
+        has_last_log_idx_out = false;
+        if (!resp.get_ctx()) return true;
+        return parse(*resp.get_ctx(), last_log_idx_out, has_last_log_idx_out);
+    }
 };
+
+// `true` if `resp` acknowledges the last part of `snp`.
+static bool is_snapshot_install_done(const snapshot& snp, const resp_msg& resp) {
+    return ( snp.get_type() == snapshot::raw_binary &&
+             resp.get_next_idx() >= snp.size() )         ||
+           ( snp.get_type() == snapshot::logical_object &&
+             resp.get_ctx() );
+}
 
 int32 raft_server::get_snapshot_sync_block_size() const {
     int32 block_size = ctx_->get_params()->snapshot_block_size_;
@@ -135,6 +154,15 @@ ptr<req_msg> raft_server::create_sync_snapshot_req(ptr<peer>& pp,
     if (stopping_) return ptr<req_msg>();
     peer& p = *pp;
     ptr<raft_params> params = ctx_->get_params();
+    // A request stays queued until its batch ends, also once it is sent or has
+    // failed, and `push` refuses another one for the same peer until then.
+    // Keep the context, so that the next try sends the same object.
+    if ( params->use_bg_thread_for_snapshot_io_ &&
+         snapshot_io_mgr::instance().has_pending_request(this, p.get_id()) ) {
+        p_tr("previous snapshot request for peer %d already exists",
+             p.get_id());
+        return ptr<req_msg>();
+    }
     std::unique_lock<std::mutex> guard(p.get_lock());
     p.reset_cnt_backward_log_probe();
     ptr<snapshot_sync_ctx> sync_ctx = p.get_snapshot_sync_ctx();
@@ -347,6 +375,23 @@ ptr<req_msg> raft_server::create_sync_snapshot_req(ptr<peer>& pp,
 }
 
 ptr<resp_msg> raft_server::handle_install_snapshot_req(req_msg& req, std::unique_lock<std::recursive_mutex>& guard) {
+    // A reply that is not accepted, at the current term.
+    auto make_resp = [&](ulong next_idx) {
+        return cs_new<resp_msg>( state_->get_term(),
+                                 msg_type::install_snapshot_response,
+                                 id_,
+                                 req.get_src(),
+                                 next_idx );
+    };
+
+    // A leader that tried to roll back committed logs is invalid for its term. Its
+    // joins are refused, so the exemption covers only a join accepted before the
+    // marker was set. Next index 0 makes the leader probe from its own log end
+    // instead of resending the snapshot.
+    if ( !state_->is_catching_up() && is_from_rejected_leader(req) ) {
+        return make_resp(0);
+    }
+
     if (req.get_term() == state_->get_term() && !state_->is_catching_up()) {
         if (role_ == srv_role::candidate) {
             become_follower();
@@ -367,12 +412,7 @@ ptr<resp_msg> raft_server::handle_install_snapshot_req(req_msg& req, std::unique
         }
     }
 
-    ptr<resp_msg> resp = cs_new<resp_msg>
-                         ( state_->get_term(),
-                           msg_type::install_snapshot_response,
-                           id_,
-                           req.get_src(),
-                           log_store_->next_slot() );
+    ptr<resp_msg> resp = make_resp(log_store_->next_slot());
 
     if (req.get_term() < state_->get_term()) {
         p_wn("received an install snapshot request (%" PRIu64 ") which has lower term "
@@ -391,6 +431,20 @@ ptr<resp_msg> raft_server::handle_install_snapshot_req(req_msg& req, std::unique
 
     ptr<snapshot_sync_req> sync_req =
         snapshot_sync_req::deserialize(entries[0]->get_buf());
+    if ( sync_req->get_snapshot().get_last_log_idx() ==
+             std::numeric_limits<ulong>::max() ) {
+        // A snapshot index must be incrementable.
+        static timer_helper msg_timer(5000000, true);
+        int log_lv = msg_timer.timeout_and_reset() ? L_WARN : L_TRACE;
+        p_lv( log_lv,
+              "received a snapshot (%" PRIu64 ") from peer %d of term %" PRIu64
+              " whose index is not incrementable, decline the request",
+              sync_req->get_snapshot().get_last_log_idx(),
+              req.get_src(),
+              req.get_term() );
+        return resp;
+    }
+    bool sync_declined = false;
     if (sync_req->get_snapshot().get_last_log_idx() <= quick_commit_index_) {
         p_wn( "received a snapshot (%" PRIu64 ") that is older than "
               "current commit idx (%" PRIu64 "), last log idx %" PRIu64,
@@ -403,22 +457,17 @@ ptr<resp_msg> raft_server::handle_install_snapshot_req(req_msg& req, std::unique
         done_ctx->put((byte)0);
         done_ctx->pos(0);
         resp->set_ctx(done_ctx);
-        return resp;
-    }
 
-    if (handle_snapshot_sync_req(*sync_req, guard)) {
-        // Like an append, an accepted snapshot request of the current term comes
-        // from its leader, unless that leader was refused for this term. The
-        // term can change while the last chunk waits for the state machine to
-        // pause. A next object of 0 asks to restart: the chunk was not saved.
+    } else if (handle_snapshot_sync_req(*sync_req, guard)) {
+        // Like an append, a saved snapshot chunk of the current term comes from
+        // its leader. The term can change while the last chunk waits for the
+        // state machine to pause. A next object of 0 asks to restart: the chunk
+        // was not saved.
         snapshot::type snp_type = sync_req->get_snapshot().get_type();
         bool saved = snp_type == snapshot::raw_binary ||
                      ( snp_type == snapshot::logical_object &&
                        sync_req->get_offset() != 0 );
-        if ( req.get_term() == state_->get_term() &&
-             saved &&
-             ( !rejected_leader_term_ ||
-               req.get_term() != rejected_leader_term_ ) ) {
+        if (req.get_term() == state_->get_term() && saved) {
             leader_ = req.get_src();
         }
 
@@ -438,9 +487,72 @@ ptr<resp_msg> raft_server::handle_install_snapshot_req(req_msg& req, std::unique
                                    sync_req->get_snapshot().get_last_log_idx() ) );
             }
         }
+    } else {
+        sync_declined = true;
+    }
+
+    // The last object releases `lock_`: reply at the current term, so that a
+    // deposed leader steps down, and with the current next slot.
+    if (sync_declined || req.get_term() < state_->get_term()) {
+        resp = make_resp(log_store_->next_slot());
+    }
+
+    // Restart election timer here, as this function may take long time.
+    // A request from the leader means it is alive: deny pre-votes.
+    if (req.get_term() == state_->get_term()) {
+        mark_leader_alive();
     }
 
     return resp;
+}
+
+// The next slot a peer reports in a snapshot decline (which can come before the peer
+// looks at the snapshot) or in a custom notification response is only a probe hint
+// and can count a divergent tail past this log. The cap keeps
+// `create_append_entries_req` away from `N8_peer_last_log_idx_too_large`.
+ulong raft_server::cap_peer_next_idx(ulong next_idx) const {
+    return std::min( next_idx, precommit_index_ + 1 );
+}
+
+bool raft_server::credit_snapshot_ack(peer& p,
+                                      resp_msg& resp,
+                                      ulong acked_idx,
+                                      const char* what)
+{
+    if (resp.get_term() != state_->get_term()) {
+        p_wn("ignore the %s of snapshot idx %" PRIu64 " from peer %d: "
+             "response term %" PRIu64 " is not the current term %" PRIu64,
+             what, acked_idx, p.get_id(), resp.get_term(), state_->get_term());
+        return false;
+    }
+    if (acked_idx == 0 ||
+        acked_idx == std::numeric_limits<ulong>::max()) {
+        // A snapshot index must be nonzero and incrementable.
+        p_wn("ignore the %s from peer %d: "
+             "snapshot idx %" PRIu64 " is out of range",
+             what, p.get_id(), acked_idx);
+        return false;
+    }
+    if (acked_idx > precommit_index_) {
+        // The leader cannot acknowledge an unwritten index.
+        p_wn("ignore the %s of snapshot idx %" PRIu64 " from peer %d: "
+             "it is beyond this server's precommit index %" PRIu64,
+             what, acked_idx, p.get_id(), precommit_index_.load());
+        return false;
+    }
+
+    p.set_matched_idx( std::max( p.get_matched_idx(), acked_idx ) );
+    p.set_next_log_idx_floor(
+        std::max( p.get_next_log_idx_floor(), acked_idx + 1 ) );
+    p.set_next_log_idx( std::max( p.get_next_log_idx(), acked_idx + 1 ) );
+    return true;
+}
+
+void raft_server::finish_snapshot_install(peer& p, ulong snp_idx) {
+    p.set_next_log_idx(snp_idx + 1);
+    p.set_matched_idx(snp_idx);
+    p.set_next_log_idx_floor(snp_idx + 1);
+    clear_snapshot_sync_ctx(p);
 }
 
 void raft_server::handle_install_snapshot_resp(resp_msg& resp) {
@@ -462,42 +574,8 @@ void raft_server::handle_install_snapshot_resp(resp_msg& resp) {
         // A terminal context may identify the installed snapshot.
         ulong acked_snp_idx = 0;
         bool has_acked_snp_idx = false;
-        bool ctx_is_well_formed = true;
-        if (resp.get_ctx()) {
-            ctx_is_well_formed = snp_install_done_ctx::parse(
-                *resp.get_ctx(), acked_snp_idx, has_acked_snp_idx);
-        }
-
-        // Credit validated acknowledgements without moving progress backwards.
-        auto advance_peer_to_acked_idx = [&](ulong acked_idx) -> bool {
-            if (resp.get_term() != state_->get_term()) {
-                p_wn("ignore the install of snapshot idx %" PRIu64 " acknowledged by peer %d: "
-                     "response term %" PRIu64 " is not the current term %" PRIu64,
-                     acked_idx, p->get_id(), resp.get_term(), state_->get_term());
-                return false;
-            }
-            if (acked_idx == 0 ||
-                acked_idx == std::numeric_limits<ulong>::max()) {
-                // A snapshot index must be nonzero and incrementable.
-                p_wn("ignore the install acknowledged by peer %d: "
-                     "snapshot idx %" PRIu64 " is out of range",
-                     p->get_id(), acked_idx);
-                return false;
-            }
-            if (acked_idx > precommit_index_) {
-                // The leader cannot acknowledge an unwritten index.
-                p_wn("ignore the install of snapshot idx %" PRIu64 " acknowledged by peer %d: "
-                     "it is beyond this server's precommit index %" PRIu64,
-                     acked_idx, p->get_id(), precommit_index_.load());
-                return false;
-            }
-
-            p->set_matched_idx( std::max( p->get_matched_idx(), acked_idx ) );
-            p->set_next_log_idx_floor(
-                std::max( p->get_next_log_idx_floor(), acked_idx + 1 ) );
-            p->set_next_log_idx( std::max( p->get_next_log_idx(), acked_idx + 1 ) );
-            return true;
-        };
+        bool ctx_is_well_formed = snp_install_done_ctx::parse_resp(
+            resp, acked_snp_idx, has_acked_snp_idx);
 
         ptr<snapshot_sync_ctx> sync_ctx = p->get_snapshot_sync_ctx();
         if (!ctx_is_well_formed) {
@@ -508,7 +586,9 @@ void raft_server::handle_install_snapshot_resp(resp_msg& resp) {
             need_to_catchup = false;
 
         } else if (sync_ctx == nullptr) {
-            if (has_acked_snp_idx && advance_peer_to_acked_idx(acked_snp_idx)) {
+            if ( has_acked_snp_idx &&
+                 credit_snapshot_ack(*p, resp, acked_snp_idx,
+                                     "install acknowledgement") ) {
                 // Complete late, indexed acknowledgements without a sync context.
                 if (p->is_snapshot_sync_needed()) {
                     p->set_snapshot_sync_is_needed(false);
@@ -536,11 +616,7 @@ void raft_server::handle_install_snapshot_resp(resp_msg& resp) {
                 // LCOV_EXCL_STOP
             }
 
-            bool snp_install_done =
-                 ( snp->get_type() == snapshot::raw_binary &&
-                   resp.get_next_idx() >= snp->size() )           ||
-                 ( snp->get_type() == snapshot::logical_object &&
-                   resp.get_ctx() );
+            bool snp_install_done = is_snapshot_install_done(*snp, resp);
 
             if ( snp_install_done && has_acked_snp_idx &&
                  acked_snp_idx != snp->get_last_log_idx() ) {
@@ -549,15 +625,11 @@ void raft_server::handle_install_snapshot_resp(resp_msg& resp) {
                      "snapshot idx %" PRIu64 " is in flight, "
                      "do not treat the in-flight install as done",
                      p->get_id(), acked_snp_idx, snp->get_last_log_idx());
-                advance_peer_to_acked_idx(acked_snp_idx);
+                credit_snapshot_ack(*p, resp, acked_snp_idx, "install acknowledgement");
 
             } else if (snp_install_done) {
                 p_db("snapshot sync is done (raw type)");
-                p->set_next_log_idx(sync_ctx->get_snapshot()->get_last_log_idx() + 1);
-                p->set_matched_idx(sync_ctx->get_snapshot()->get_last_log_idx());
-                p->set_next_log_idx_floor(
-                    sync_ctx->get_snapshot()->get_last_log_idx() + 1);
-                clear_snapshot_sync_ctx(*p);
+                finish_snapshot_install(*p, snp->get_last_log_idx());
 
                 if (p->is_snapshot_sync_needed()) {
                     p->set_snapshot_sync_is_needed(false);
@@ -578,14 +650,15 @@ void raft_server::handle_install_snapshot_resp(resp_msg& resp) {
         }
 
     } else {
+        ulong next_idx = cap_peer_next_idx(resp.get_next_idx());
         p_wn( "peer %d declined snapshot: p->get_next_log_idx(): %" PRIu64 ", "
-              "log_store_->next_slot(): %" PRIu64,
-              p->get_id(), p->get_next_log_idx(), log_store_->next_slot() );
-        p->set_next_log_idx(resp.get_next_idx());
+              "log_store_->next_slot(): %" PRIu64 ", "
+              "reported next idx %" PRIu64 ", capped to %" PRIu64,
+              p->get_id(), p->get_next_log_idx(), log_store_->next_slot(),
+              resp.get_next_idx(), next_idx );
+        p->set_next_log_idx(next_idx);
         p->set_next_log_idx_floor(0);
 
-        // Added by Jung-Sang Ahn (Oct 11 2017)
-        // Declining snapshot implies that the peer already has the up-to-date snapshot.
         need_to_catchup = p->get_next_log_idx() < log_store_->next_slot();
 
         // Should reset current snapshot context,
@@ -603,6 +676,8 @@ void raft_server::handle_install_snapshot_resp(resp_msg& resp) {
     }
 }
 
+// `handle_ext_resp` passes only a reply from `srv_to_join_`. Tests call this
+// handler directly, so it checks that a join exists.
 void raft_server::handle_install_snapshot_resp_new_member(resp_msg& resp) {
     if (!srv_to_join_) {
         p_in("no server to join, the response must be very old.");
@@ -610,13 +685,6 @@ void raft_server::handle_install_snapshot_resp_new_member(resp_msg& resp) {
     }
 
     srv_to_join_->reset_cnt_backward_log_probe();
-    if (!resp.get_accepted()) {
-        p_wn("peer doesn't accept the snapshot installation request, "
-             "next log idx %" PRIu64 ", "
-             "but we can move forward",
-             resp.get_next_idx());
-        srv_to_join_->set_next_log_idx(resp.get_next_idx());
-    }
     srv_to_join_->reset_resp_timer();
 
     // A terminal context may identify the installed snapshot. Unlike an
@@ -624,54 +692,26 @@ void raft_server::handle_install_snapshot_resp_new_member(resp_msg& resp) {
     // handler through `ex_resp_handler_`.
     ulong acked_snp_idx = 0;
     bool has_acked_snp_idx = false;
-    bool ctx_is_well_formed = true;
-    if (resp.get_ctx()) {
-        ctx_is_well_formed = snp_install_done_ctx::parse(
-            *resp.get_ctx(), acked_snp_idx, has_acked_snp_idx);
-    }
-
-    // Credit a terminal acknowledgement only when it belongs to the current
-    // leader term and describes a valid, already-written snapshot boundary.
-    auto advance_joiner_to_acked_idx = [&](ulong acked_idx) -> bool {
-        if (resp.get_term() != state_->get_term()) {
-            p_wn("ignore the install of snapshot idx %" PRIu64 " acknowledged by joining peer %d: "
-                 "response term %" PRIu64 " is not the current term %" PRIu64,
-                 acked_idx, srv_to_join_->get_id(), resp.get_term(), state_->get_term());
-            return false;
-        }
-        if (acked_idx == 0 ||
-            acked_idx == std::numeric_limits<ulong>::max()) {
-            p_wn("ignore the install acknowledged by joining peer %d: "
-                 "snapshot idx %" PRIu64 " is out of range",
-                 srv_to_join_->get_id(), acked_idx);
-            return false;
-        }
-        if (acked_idx > precommit_index_) {
-            p_wn("ignore the install of snapshot idx %" PRIu64 " acknowledged by joining peer %d: "
-                 "it is beyond this server's precommit index %" PRIu64,
-                 acked_idx, srv_to_join_->get_id(), precommit_index_.load());
-            return false;
-        }
-
-        srv_to_join_->set_matched_idx(
-            std::max(srv_to_join_->get_matched_idx(), acked_idx));
-        srv_to_join_->set_next_log_idx_floor(
-            std::max(srv_to_join_->get_next_log_idx_floor(), acked_idx + 1));
-        srv_to_join_->set_next_log_idx(
-            std::max(srv_to_join_->get_next_log_idx(), acked_idx + 1));
-        return true;
-    };
+    bool ctx_is_well_formed = snp_install_done_ctx::parse_resp(
+        resp, acked_snp_idx, has_acked_snp_idx);
 
     ptr<snapshot_sync_ctx> sync_ctx = srv_to_join_->get_snapshot_sync_ctx();
     if (!ctx_is_well_formed) {
         p_wn("joining peer %d sent an install snapshot response with a malformed terminal context "
              "of %zu bytes, drop the response",
              srv_to_join_->get_id(), resp.get_ctx()->size());
+        // The object is no longer in flight: send it again at the next heartbeat.
+        if (sync_ctx) {
+            sync_ctx->finish_async_snapshot_request();
+        }
+        join_.snp_retry_required_ = true;
         return;
     }
 
     if (sync_ctx == nullptr) {
-        if (has_acked_snp_idx && advance_joiner_to_acked_idx(acked_snp_idx)) {
+        if ( has_acked_snp_idx &&
+             credit_snapshot_ack(*srv_to_join_, resp, acked_snp_idx,
+                                 "install acknowledgement") ) {
             p_in("snapshot install is done for joining peer %d: "
                  "late acknowledgement of snapshot idx %" PRIu64
                  ", the sync context was already gone",
@@ -685,17 +725,33 @@ void raft_server::handle_install_snapshot_resp_new_member(resp_msg& resp) {
     }
 
     if (!resp.get_accepted()) {
+        // A decline reports the joiner's log end, which can count uncommitted entries.
+        // Only the marker of a snapshot its commit index covers is progress.
+        ulong snp_idx = sync_ctx->get_snapshot()->get_last_log_idx();
         clear_snapshot_sync_ctx(*srv_to_join_);
-        sync_log_to_new_srv(srv_to_join_->get_next_log_idx());
+        if ( resp.get_ctx() && !has_acked_snp_idx &&
+             credit_snapshot_ack(*srv_to_join_, resp, snp_idx,
+                                 "already-covered marker") ) {
+            p_in("joining peer %d has committed snapshot idx %" PRIu64 ", "
+                 "reported next log idx %" PRIu64,
+                 srv_to_join_->get_id(), snp_idx, resp.get_next_idx());
+            sync_log_to_new_srv(srv_to_join_->get_next_log_idx());
+            return;
+        }
+        p_wn("joining peer %d declined snapshot idx %" PRIu64 ", "
+             "reported next log idx %" PRIu64 ", not progress",
+             srv_to_join_->get_id(), snp_idx, resp.get_next_idx());
+        if (is_join_stalled()) {
+            end_join();
+            return;
+        }
+        // As after a failed snapshot read, send it again at the next heartbeat.
+        join_.snp_retry_required_ = true;
         return;
     }
 
     ptr<snapshot> snp = sync_ctx->get_snapshot();
-    bool snp_install_done =
-        ( snp->get_type() == snapshot::raw_binary &&
-          resp.get_next_idx() >= snp->size() )         ||
-        ( snp->get_type() == snapshot::logical_object &&
-          resp.get_ctx() );
+    bool snp_install_done = is_snapshot_install_done(*snp, resp);
 
     if ( snp_install_done && has_acked_snp_idx &&
          acked_snp_idx != snp->get_last_log_idx() ) {
@@ -703,19 +759,13 @@ void raft_server::handle_install_snapshot_resp_new_member(resp_msg& resp) {
              "snapshot idx %" PRIu64 " is in flight, "
              "do not treat the in-flight install as done",
              srv_to_join_->get_id(), acked_snp_idx, snp->get_last_log_idx());
-        advance_joiner_to_acked_idx(acked_snp_idx);
+        credit_snapshot_ack(*srv_to_join_, resp, acked_snp_idx,
+                            "install acknowledgement");
 
     } else if (snp_install_done) {
         // snapshot is done
         p_in("snapshot install is done\n");
-        srv_to_join_->set_next_log_idx
-            ( sync_ctx->get_snapshot()->get_last_log_idx() + 1 );
-        srv_to_join_->set_matched_idx
-            ( sync_ctx->get_snapshot()->get_last_log_idx() );
-        srv_to_join_->set_next_log_idx_floor
-            ( sync_ctx->get_snapshot()->get_last_log_idx() + 1 );
-
-        clear_snapshot_sync_ctx(*srv_to_join_);
+        finish_snapshot_install(*srv_to_join_, snp->get_last_log_idx());
 
         p_in( "snapshot has been copied and applied to new server, "
               "continue to sync logs after snapshot, "
@@ -732,36 +782,26 @@ void raft_server::handle_install_snapshot_resp_new_member(resp_msg& resp) {
     sync_log_to_new_srv(srv_to_join_->get_next_log_idx());
 }
 
-bool raft_server::handle_snapshot_sync_req(snapshot_sync_req& req, std::unique_lock<std::recursive_mutex>& guard) {
- const auto handle_install_failure = [&]
- {
+void raft_server::exit_on_snapshot_install_failure() {
     ctx_->state_mgr_->system_exit(raft_err::N13_snapshot_install_failed);
     _sys_exit(-1);
- };
+}
 
+bool raft_server::handle_snapshot_sync_req(snapshot_sync_req& req, std::unique_lock<std::recursive_mutex>& guard) {
  try {
     // if offset == 0, it is the first object.
     bool is_first_obj = (req.get_offset()) ? false : true;
     bool is_last_obj = req.is_done();
-    if (is_first_obj || is_last_obj) {
-        // INFO level: log only first and last object.
-        p_in("save snapshot (idx %" PRIu64 ", term %" PRIu64 ") offset 0x%" PRIx64
-             ", %s %s",
-             req.get_snapshot().get_last_log_idx(),
-             req.get_snapshot().get_last_log_term(),
-             req.get_offset(),
-             (is_first_obj) ? "first obj" : "",
-             (is_last_obj)  ? "last obj"  : "" );
-    } else {
-        // above DEBUG: log all.
-        p_db("save snapshot (idx %" PRIu64 ", term %" PRIu64 ") offset 0x%" PRIx64
-             ", %s %s",
-             req.get_snapshot().get_last_log_idx(),
-             req.get_snapshot().get_last_log_term(),
-             req.get_offset(),
-             (is_first_obj) ? "first obj" : "",
-             (is_last_obj)  ? "last obj"  : "" );
-    }
+    // The first and the last object at INFO level, the others at DEBUG.
+    int obj_log_lv = (is_first_obj || is_last_obj) ? L_INFO : L_DEBUG;
+    p_lv( obj_log_lv,
+          "save snapshot (idx %" PRIu64 ", term %" PRIu64 ") offset 0x%" PRIx64
+          ", %s %s",
+          req.get_snapshot().get_last_log_idx(),
+          req.get_snapshot().get_last_log_term(),
+          req.get_offset(),
+          (is_first_obj) ? "first obj" : "",
+          (is_last_obj)  ? "last obj"  : "" );
 
     cb_func::Param param(id_, leader_);
     param.ctx = &req;
@@ -801,132 +841,219 @@ bool raft_server::handle_snapshot_sync_req(snapshot_sync_req& req, std::unique_l
                                              is_first_obj,
                                              is_last_obj);
         req.set_offset(obj_id);
+        if (is_last_obj && !is_first_obj && obj_id == 0) {
+            // Resetting a later object's ID to 0 asks to restart the transfer:
+            // the snapshot is incomplete.
+            p_wn("state machine asked to restart the transfer of snapshot (idx %" PRIu64
+                 ", term %" PRIu64 ") at its last object",
+                 req.get_snapshot().get_last_log_idx(),
+                 req.get_snapshot().get_last_log_term());
+            req.set_done(false);
+            return true;
+        }
     }
 
     if (is_last_obj) {
-        // let's pause committing in backgroud so it doesn't access logs
-        // while they are being compacted
-        guard.unlock();
-        pause_state_machine_execution();
-        size_t wait_count = 0;
-        while (!wait_for_state_machine_pause(500)) {
-            p_in("waiting for state machine pause before applying snapshot: count %zu",
-                 ++wait_count);
-        }
-        
-        guard.lock();
-
-        struct ExecAutoResume {
-            explicit ExecAutoResume(std::function<void()> func) : clean_func_(func) {}
-            ~ExecAutoResume() { clean_func_(); }
-            std::function<void()> clean_func_;
-        } exec_auto_resume([this](){ resume_state_machine_execution(); });
-
-        if (req.get_snapshot().get_last_log_idx() <= quick_commit_index_) {
-            p_wn( "snapshot (idx %" PRIu64 ", term %" PRIu64 ") is already "
-                  "covered by current commit idx %" PRIu64 ", skip applying it",
-                  req.get_snapshot().get_last_log_idx(),
-                  req.get_snapshot().get_last_log_term(),
-                  quick_commit_index_.load() );
-            return true;
-        }
-
-        state_->set_receiving_snapshot(false);
-        ctx_->state_mgr_->save_state(*state_);
-        p_in("clear receiving snapshot flag");
-
-        // Only follower will run this piece of code, but let's check it again
-        if (role_ != srv_role::follower) {
-            // LCOV_EXCL_START
-            p_er("bad server role for applying a snapshot, exit for debugging");
-            ctx_->state_mgr_->system_exit(raft_err::N11_not_follower_for_snapshot);
-            _sys_exit(-1);
-            // LCOV_EXCL_STOP
-        }
-
-        p_in( "successfully receive a snapshot (idx %" PRIu64 " term %" PRIu64
-              ") from leader",
-              req.get_snapshot().get_last_log_idx(),
-              req.get_snapshot().get_last_log_term() );
-        if (log_store_->compact(req.get_snapshot().get_last_log_idx())) {
-            // The state machine will not be able to commit anything before the
-            // snapshot is applied, so make this synchronously with election
-            // timer stopped as usually applying a snapshot may take a very
-            // long time
-            stop_election_timer();
-            p_in("successfully compact the log store, will now ask the "
-                 "statemachine to apply the snapshot");
-            if (!state_machine_->apply_snapshot(req.get_snapshot())) {
-                // LCOV_EXCL_START
-                p_er("failed to apply the snapshot after log compacted, "
-                     "to ensure the safety, will shutdown the system");
-                ctx_->state_mgr_->system_exit(raft_err::N12_apply_snapshot_failed);
-                _sys_exit(-1);
-                return false;
-                // LCOV_EXCL_STOP
-            }
-
-            auto snap_conf = req.get_snapshot().get_last_config();
-            ptr<cluster_config> c_conf = get_config();
-            if (snap_conf->get_log_idx() > c_conf->get_log_idx()) {
-                ctx_->state_mgr_->save_config(*snap_conf);
-                reconfigure(snap_conf);
-                c_conf = get_config();
-            } else {
-                p_in("snapshot config idx %" PRIu64 " prev idx %" PRIu64
-                     " is not newer than "
-                     "current config idx %" PRIu64 " prev idx %" PRIu64
-                     ", will not apply it",
-                     snap_conf->get_log_idx(),
-                     snap_conf->get_prev_log_idx(),
-                     c_conf->get_log_idx(),
-                     c_conf->get_prev_log_idx());
-            }
-
-            precommit_index_ = req.get_snapshot().get_last_log_idx();
-            sm_commit_index_ = req.get_snapshot().get_last_log_idx();
-            quick_commit_index_ = req.get_snapshot().get_last_log_idx();
-            lagging_sm_target_index_ = req.get_snapshot().get_last_log_idx();
-
-            ctx_->state_mgr_->save_state(*state_);
-
-            ptr<snapshot> new_snp = cs_new<snapshot>
-                                    ( req.get_snapshot().get_last_log_idx(),
-                                      req.get_snapshot().get_last_log_term(),
-                                      c_conf,
-                                      req.get_snapshot().size(),
-                                      req.get_snapshot().get_type() );
-            set_last_snapshot(new_snp);
-
-            restart_election_timer();
-            p_in("snapshot idx %" PRIu64 " term %" PRIu64 " is successfully applied, "
-                 "log start %" PRIu64 " last idx %" PRIu64,
-                 new_snp->get_last_log_idx(),
-                 new_snp->get_last_log_term(),
-                 log_store_->start_index(),
-                 log_store_->next_slot() - 1);
-
-        } else {
-            p_er("failed to compact the log store after a snapshot is received, "
-                 "will ask the leader to retry");
-            return false;
-        }
+        return install_received_snapshot(req, guard);
     }
 
  } catch (const std::exception & e) {
     // LCOV_EXCL_START
     p_er("failed to handle snapshot installation due to error: %s", e.what());
-    handle_install_failure();
+    exit_on_snapshot_install_failure();
     return false;
     // LCOV_EXCL_STOP
  } catch (...) {
     // LCOV_EXCL_START
     p_er("failed to handle snapshot installation due to system errors");
-    handle_install_failure();
+    exit_on_snapshot_install_failure();
     return false;
     // LCOV_EXCL_STOP
  }
 
+    return true;
+}
+
+// The last object of a snapshot is saved: install the snapshot. `guard`
+// (`lock_`) is released while the state machine pauses its commit.
+bool raft_server::install_received_snapshot
+     ( snapshot_sync_req& req,
+       std::unique_lock<std::recursive_mutex>& guard )
+{
+    ulong save_seq = ++last_obj_save_seq_;
+
+    // let's pause committing in backgroud so it doesn't access logs
+    // while they are being compacted
+    guard.unlock();
+    snp_install_pauses_++;
+    size_t wait_count = 0;
+    while (!wait_for_state_machine_pause(500)) {
+        p_in("waiting for state machine pause before applying snapshot: count %zu",
+             ++wait_count);
+    }
+
+    guard.lock();
+
+    // Resumes the commit of the state machine when this function returns.
+    struct install_resume {
+        explicit install_resume(raft_server& srv) : srv_(srv) {}
+        ~install_resume() {
+            srv_.snp_install_pauses_--;
+            srv_.wake_up_sm_commit();
+        }
+        raft_server& srv_;
+    } resume(*this);
+
+    // `lock_` was released above, `shutdown()` may have run meanwhile.
+    if (stopping_) {
+        p_wn("server is shutting down, do not apply the snapshot");
+        return false;
+    }
+
+    if (req.get_snapshot().get_last_log_idx() <= quick_commit_index_) {
+        p_wn( "snapshot (idx %" PRIu64 ", term %" PRIu64 ") is already "
+              "covered by current commit idx %" PRIu64 ", skip applying it",
+              req.get_snapshot().get_last_log_idx(),
+              req.get_snapshot().get_last_log_term(),
+              quick_commit_index_.load() );
+        return true;
+    }
+
+    if (last_obj_save_seq_ != save_seq || role_ != srv_role::follower) {
+        p_wn( "another snapshot's last object was saved after this one, or "
+              "this server is not a follower anymore, skip applying snapshot "
+              "(idx %" PRIu64 ", term %" PRIu64 ")",
+              req.get_snapshot().get_last_log_idx(),
+              req.get_snapshot().get_last_log_term() );
+        return false;
+    }
+
+    state_->set_receiving_snapshot(false);
+    ctx_->state_mgr_->save_state(*state_);
+    p_in("clear receiving snapshot flag");
+
+    p_in( "successfully receive a snapshot (idx %" PRIu64 " term %" PRIu64
+          ") from leader",
+          req.get_snapshot().get_last_log_idx(),
+          req.get_snapshot().get_last_log_term() );
+
+    bool discarded = false;
+    if (!prepare_log_for_snapshot(req.get_snapshot(), discarded)) {
+        // LCOV_EXCL_START
+        p_er("failed to %s the log store after a snapshot is received, "
+             "to ensure the safety, will shutdown the system",
+             discarded ? "discard" : "compact");
+        exit_on_snapshot_install_failure();
+        return false;
+        // LCOV_EXCL_STOP
+    }
+    return apply_received_snapshot(req.get_snapshot(), discarded);
+}
+
+// Raft keeps the log entries following the snapshot only if the log has an
+// entry with the snapshot's last index and term. Compacts the log up to the
+// snapshot, or discards it all (`discarded`): then it first fails the pending
+// follower responses and rolls back the discarded entries. Then it recomputes
+// `config_changing_` from the entries after the snapshot. `false` if the log
+// store fails.
+bool raft_server::prepare_log_for_snapshot(snapshot& snp, bool& discarded) {
+    ulong snp_idx = snp.get_last_log_idx();
+    ulong snp_term = snp.get_last_log_term();
+    discarded = snp_idx < log_store_->next_slot() &&
+                term_for_log(snp_idx) != snp_term;
+    bool log_ready = false;
+    if (!discarded) {
+        log_ready = log_store_->compact(snp_idx);
+    } else {
+        ulong last_idx = log_store_->next_slot() - 1;
+        p_wn( "log entry %" PRIu64 " has term %" PRIu64 ", snapshot term %"
+              PRIu64 ", will discard logs %" PRIu64 " - %" PRIu64,
+              snp_idx, term_for_log(snp_idx), snp_term,
+              log_store_->start_index(), last_idx );
+
+        // Roll back while the entries are still in the log, as the
+        // overwrite path in `handle_append_entries` does, and before
+        // `apply_snapshot`, where a state machine may re-apply its
+        // uncommitted entries after the snapshot (Keeper does).
+        fail_pending_follower_resps(cmd_result_code::TERM_MISMATCH);
+        rollback_log_range(snp_idx + 1, last_idx);
+        log_ready = log_store_->discard_all(snp_idx);
+    }
+    if (!log_ready) return false;
+
+    // The log entries after the snapshot are not committed yet, so a
+    // config change is pending only if one of them is a config.
+    config_changing_ = false;
+    for (ulong idx = snp_idx + 1; idx < log_store_->next_slot(); ++idx) {
+        if (log_store_->is_conf(idx)) {
+            config_changing_ = true;
+            break;
+        }
+    }
+    return true;
+}
+
+// Applies the snapshot to the state machine, takes its config if it is newer
+// than the current one, and takes its last index as this server's commit
+// state. `discarded`: the log was discarded, for the log line.
+bool raft_server::apply_received_snapshot(snapshot& snp, bool discarded) {
+    // The state machine will not be able to commit anything before the
+    // snapshot is applied, so make this synchronously with election
+    // timer stopped as usually applying a snapshot may take a very
+    // long time
+    stop_election_timer();
+    p_in("successfully %s the log store, will now ask the "
+         "statemachine to apply the snapshot",
+         discarded ? "discarded" : "compacted");
+    if (!state_machine_->apply_snapshot(snp)) {
+        // LCOV_EXCL_START
+        p_er("failed to apply the snapshot after log compacted, "
+             "to ensure the safety, will shutdown the system");
+        ctx_->state_mgr_->system_exit(raft_err::N12_apply_snapshot_failed);
+        _sys_exit(-1);
+        return false;
+        // LCOV_EXCL_STOP
+    }
+
+    auto snap_conf = snp.get_last_config();
+    ptr<cluster_config> c_conf = get_config();
+    if (snap_conf->get_log_idx() > c_conf->get_log_idx()) {
+        ctx_->state_mgr_->save_config(*snap_conf);
+        reconfigure(snap_conf);
+        c_conf = get_config();
+    } else {
+        p_in("snapshot config idx %" PRIu64 " prev idx %" PRIu64
+             " is not newer than "
+             "current config idx %" PRIu64 " prev idx %" PRIu64
+             ", will not apply it",
+             snap_conf->get_log_idx(),
+             snap_conf->get_prev_log_idx(),
+             c_conf->get_log_idx(),
+             c_conf->get_prev_log_idx());
+    }
+
+    precommit_index_ = snp.get_last_log_idx();
+    sm_commit_index_ = snp.get_last_log_idx();
+    quick_commit_index_ = snp.get_last_log_idx();
+    lagging_sm_target_index_ = snp.get_last_log_idx();
+
+    ctx_->state_mgr_->save_state(*state_);
+
+    ptr<snapshot> new_snp = cs_new<snapshot>
+                            ( snp.get_last_log_idx(),
+                              snp.get_last_log_term(),
+                              c_conf,
+                              snp.size(),
+                              snp.get_type() );
+    set_last_snapshot(new_snp);
+
+    restart_election_timer();
+    p_in("snapshot idx %" PRIu64 " term %" PRIu64 " is successfully applied, "
+         "log start %" PRIu64 " last idx %" PRIu64,
+         new_snp->get_last_log_idx(),
+         new_snp->get_last_log_term(),
+         log_store_->start_index(),
+         log_store_->next_slot() - 1);
     return true;
 }
 

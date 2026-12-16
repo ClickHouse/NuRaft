@@ -31,7 +31,8 @@ namespace nuraft {
 void peer::send_req( ptr<peer> myself,
                      ptr<req_msg>& req,
                      rpc_handler& handler,
-                     bool streaming )
+                     bool streaming,
+                     uint64_t timeout_ms )
 {
     if (abandoned_) {
         p_er("peer %d has been shut down, cannot send request",
@@ -66,6 +67,7 @@ void peer::send_req( ptr<peer> myself,
         }
     }
 
+    uint64_t req_send_time_us = timer_helper::get_timeofday_us();
     rpc_handler h = (rpc_handler)std::bind
                     ( &peer::handle_rpc_result,
                       this,
@@ -75,11 +77,12 @@ void peer::send_req( ptr<peer> myself,
                       pending,
                       streaming,
                       req_size_bytes,
+                      req_send_time_us,
                       std::placeholders::_1,
                       std::placeholders::_2 );
     if (rpc_local) {
         myself->bytes_in_flight_add(req_size_bytes);
-        rpc_local->send(req, h);
+        rpc_local->send(req, h, timeout_ms);
     }
 }
 
@@ -100,6 +103,7 @@ void peer::handle_rpc_result( ptr<peer> myself,
                               ptr<rpc_result>& pending_result,
                               bool streaming,
                               size_t req_size_bytes,
+                              uint64_t req_send_time_us,
                               ptr<resp_msg>& resp,
                               ptr<rpc_exception>& err )
 {
@@ -174,6 +178,8 @@ void peer::handle_rpc_result( ptr<peer> myself,
         ptr<rpc_exception> no_except;
         resp->set_peer(myself);
         resp->set_rpc_client_id(my_rpc_client_id);
+        resp->set_req_send_time_us(req_send_time_us);
+        resp->set_req_commit_idx(req->get_commit_idx());
         try {
             pending_result->set_result(resp, no_except);
         } catch (...) {
@@ -217,22 +223,8 @@ void peer::handle_rpc_result( ptr<peer> myself,
         {   std::lock_guard<std::mutex> l(rpc_protector_);
             uint64_t cur_rpc_id = rpc_ ? rpc_->get_id() : 0;
             if (cur_rpc_id == my_rpc_client_id) {
-                rpc_.reset();
-                uint64_t last_streamed_log_idx = get_last_streamed_log_idx();
-                reset_stream();
-                if (last_streamed_log_idx) {
-                    p_in("stop stream mode for peer %d at idx: %" PRIu64 "",
-                         get_id(), last_streamed_log_idx);
-                }
-                reset_stale_rpc_responses();
-                reset_bytes_in_flight();
+                close_rpc_locked();
                 try_set_free(req->get_type(), streaming);
-
-                // On disconnection, reset `snapshot_sync_is_needed` flag.
-                // The first request on the next connection will re-check
-                // the flag.
-                set_snapshot_sync_is_needed(false);
-                reset_cnt_backward_log_probe();
 
             } else {
                 // WARNING (MONSTOR-9378):
@@ -268,6 +260,31 @@ void peer::handle_rpc_result( ptr<peer> myself,
     }
 }
 
+void peer::close_rpc_locked() {
+    rpc_.reset();
+    uint64_t last_streamed_log_idx = get_last_streamed_log_idx();
+    reset_stream();
+    if (last_streamed_log_idx) {
+        p_in("stop stream mode for peer %d at idx: %" PRIu64 "",
+             get_id(), last_streamed_log_idx);
+    }
+    reset_stale_rpc_responses();
+    reset_bytes_in_flight();
+
+    // On disconnection, reset `snapshot_sync_is_needed` flag.
+    // The first request on the next connection will re-check
+    // the flag.
+    set_snapshot_sync_is_needed(false);
+    reset_cnt_backward_log_probe();
+}
+
+void peer::close_rpc(uint64_t rpc_client_id) {
+    std::lock_guard<std::mutex> l(rpc_protector_);
+    if (rpc_ && rpc_->get_id() == rpc_client_id) {
+        close_rpc_locked();
+    }
+}
+
 void peer::try_set_free(msg_type type, bool streaming) {
     const static std::unordered_set<int> msg_types_to_free( {
         // msg_type::append_entries_request,
@@ -277,7 +294,9 @@ void peer::try_set_free(msg_type type, bool streaming) {
         msg_type::leave_cluster_request,
         msg_type::custom_notification_request,
         msg_type::reconnect_request,
-        msg_type::priority_change_request
+        msg_type::priority_change_request,
+        msg_type::join_cluster_request,
+        msg_type::sync_log_request
     } );
 
     if ( msg_types_to_free.find(type) !=
@@ -341,7 +360,6 @@ bool peer::recreate_rpc(ptr<srv_config>& config,
         // request sent through the new client.
         deferred_free_rpc_id_ = 0;
         set_free();
-        set_manual_free();
         reset_cnt_backward_log_probe();
         return true;
 
@@ -359,6 +377,9 @@ bool peer::is_current_rpc(uint64_t rpc_client_id)
 
 void peer::shutdown() {
     p_tr("peer %d shutdown", get_id());
+    // Once the peer is abandoned, `enable_hb()` cannot cancel the task.
+    enable_hb(false);
+
     // Should set the flag to block all incoming requests.
     abandoned_ = true;
 

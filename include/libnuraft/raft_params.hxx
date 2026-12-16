@@ -54,6 +54,12 @@ struct raft_params {
         /**
          * `append_entries()` and background worker threads will
          * use separate mutexes.
+         *
+         * On the leader, `append_entries()` holds its mutex from the
+         * `PreAppendLogLeader` callback to the `AppendLogs` callback, across
+         * the log store append and `pre_commit`. Those calls must not call a
+         * function that takes the mutex of the background threads, such as a
+         * config change, or they may deadlock.
          */
         dual_mutex = 0x1,
 
@@ -200,6 +206,7 @@ struct raft_params {
      * For new member that just joined the cluster, we will use
      * log sync to ask it to catch up, and this parameter is to
      * specify how many log entries to pack for each sync request.
+     * See `log_sync_batch_size_`.
      *
      * @param batch_size
      * @return self
@@ -213,9 +220,7 @@ struct raft_params {
      * For new member that just joined the cluster, we will use
      * log sync to ask it to catch up, and this parameter is to
      * tell when to stop using log sync but appendEntries for the
-     * new server.
-     * When `leaderCommitIndex - indexCaughtUp < logSyncStopGap`,
-     * then appendEntries will be used.
+     * new server. See `log_sync_stop_gap_`.
      *
      * @param gap
      * @return self
@@ -431,6 +436,7 @@ public:
     /**
      * Max number of logs that can be packed in a RPC
      * for catch-up of joining an empty node.
+     * A value that is not positive is taken as 1.
      */
     int32 log_sync_batch_size_;
 
@@ -439,9 +445,15 @@ public:
      * joining a new node. Once this condition meets,
      * that newly joined node is added to peer list
      * and starts to receive heartbeat from leader.
+     * The gap is the leader's commit index minus the next
+     * log index the new node asks for.
      *
+     * If positive and `use_new_joiner_type_` is off, the new
+     * node is added once the gap is less than this value.
      * If zero, the new node will be added to the peer list
      * immediately.
+     * If negative and `use_new_joiner_type_` is off,
+     * it is added once the gap is zero.
      */
     int32 log_sync_stop_gap_;
 
@@ -458,6 +470,8 @@ public:
     /**
      * Timeout(ms) for snapshot_sync_ctx, if a single snapshot syncing request
      * exceeds this, it will be considered as timeout and ctx will be released.
+     * A join whose new server needs a snapshot is also abandoned when it has
+     * not advanced for this long.
      * 0 means it will be set to the default value
      * `heart_beat_interval_ * response_limit_`.
      */
@@ -585,10 +599,30 @@ public:
     bool use_bg_thread_for_urgent_commit_;
 
     /**
-     * If true, a server who is currently receiving snapshot will not be
-     * counted in quorum. It is useful when there are only two servers
+     * If true, a voting member who is currently receiving a snapshot will
+     * not be counted in quorum. It is useful when there are only two servers
      * in the cluster. Once the follower is receiving snapshot, the
      * leader cannot make any progress.
+     *
+     * The option applies only with two voters that both have to vote in an
+     * election. Every server must set it, with the same
+     * `custom_election_quorum_size_` and
+     * `auto_adjust_quorum_for_small_cluster_`: the leader checks only its own
+     * election quorum. A server with the option reports to the leader the
+     * log index of its configuration, and while that configuration has two
+     * voters, it refuses the vote to a server that neither it nor the newest
+     * configuration in its log lists as a voter. The leader leaves out the
+     * receiver only once the other voter has reported, over the current
+     * connection to it, applying the leader's configuration, and while no
+     * configuration change is pending. Without
+     * `auto_adjust_quorum_for_small_cluster_`, a server still on an older
+     * configuration then cannot be elected without the leader. A server
+     * reports only in the append responses it accepts, so a voter that needs
+     * a snapshot after its connection to the leader was replaced, for example
+     * after a restart, is not left out during it. A server must keep the
+     * option, on a version that has it, until it has caught up after any
+     * snapshot transfer to it. With more voters, the commit quorum stays the
+     * one without the option.
      */
     bool exclude_snp_receiver_from_quorum_;
 
@@ -596,6 +630,10 @@ public:
      * If `true` and the size of the cluster is 2, the quorum size
      * will be adjusted to 1 automatically, once one of two nodes
      * becomes offline.
+     *
+     * The default quorum comes back when this server steps down, when the
+     * other voter catches up again, or when the voters change. A different
+     * quorum set by `update_params` is kept.
      */
     bool auto_adjust_quorum_for_small_cluster_;
 
@@ -726,6 +764,10 @@ public:
      * (Experimental)
      * If `true`, the leader will track the commit index of each peers' state machine.
      * It can be used along with `use_full_consensus_among_healthy_members_`
+     *
+     * Only voting members are waited for: a learner, a new joiner or a server
+     * being removed does not hold back a result, and the leader sends it no
+     * extra message to learn what its state machine has applied.
      */
     bool track_peers_sm_commit_idx_;
 

@@ -75,17 +75,7 @@ void raft_server::commit(ulong target_idx) {
 
     if ( log_store_->next_slot() - 1 > sm_commit_index_ &&
          quick_commit_index_ > sm_commit_index_ ) {
-
-        global_mgr* mgr = get_global_mgr();
-        if (mgr) {
-            // Global thread pool exists, request it.
-            p_tr("request commit to global thread pool");
-            mgr->request_commit( this->shared_from_this() );
-        } else {
-            p_ts("commit_cv_ notify (local thread)");
-            std::unique_lock<std::mutex> lock(commit_cv_lock_);
-            commit_cv_.notify_one();
-        }
+        wake_up_sm_commit();
 
     } else {
         /*
@@ -108,7 +98,7 @@ void raft_server::commit(ulong target_idx) {
 
 void raft_server::commit_in_bg() {
     std::string thread_name = "nuraft_commit";
-#ifdef __linux__
+#if defined(__linux__) || defined(__FreeBSD__)
     pthread_setname_np(pthread_self(), thread_name.c_str());
 #elif __APPLE__
     pthread_setname_np(thread_name.c_str());
@@ -123,12 +113,9 @@ void raft_server::commit_in_bg() {
 
      try {
         // WARNING:
-        //   If `sm_commit_paused_` is set, we shouldn't enter
+        //   If commit is paused, we shouldn't enter
         //   `commit_in_bg_exec()`, as it will cause an infinite loop.
-        while ( ( quick_commit_index_ <= sm_commit_index_ ||
-                  sm_commit_index_ >= log_store_->next_slot() - 1 ||
-                  sm_commit_paused_ ) &&
-                sm_commit_notifier_target_idx_ == sm_commit_notifier_notified_idx_ ) {
+        while (!has_sm_commit_work() && !is_sm_commit_notify_pending()) {
             std::unique_lock<std::mutex> lock(commit_cv_lock_);
 
             auto wait_check = [this]() {
@@ -138,14 +125,7 @@ void raft_server::commit_in_bg() {
                     // WARNING: `stopping_` flag should have the highest priority.
                     return true;
                 }
-                if (sm_commit_notifier_target_idx_ > sm_commit_notifier_notified_idx_) {
-                    return true;
-                }
-                if (sm_commit_paused_) {
-                    return false;
-                }
-                return ( log_store_->next_slot() - 1 > sm_commit_index_ &&
-                         quick_commit_index_ > sm_commit_index_ );
+                return is_sm_commit_notify_pending() || has_sm_commit_work();
             };
             p_ts("commit_cv_ sleep\n");
             commit_cv_.wait(lock, wait_check);
@@ -177,10 +157,7 @@ void raft_server::commit_in_bg() {
 
         commit_in_bg_exec(0, is_log_store_commit_exec);
 
-        if (sm_commit_notifier_target_idx_ > sm_commit_notifier_notified_idx_) {
-            uint64_t target_idx = sm_commit_notifier_target_idx_;
-            scan_sm_commit_and_notify(target_idx);
-        }
+        scan_sm_commit_and_notify();
 
      } catch (std::exception& err) {
         // LCOV_EXCL_START
@@ -257,7 +234,7 @@ bool raft_server::commit_in_bg_exec(size_t timeout_ms, bool initial_commit_exec)
             return false;
 
         // Break the loop if state machine commit is paused.
-        if (sm_commit_paused_) {
+        if (is_sm_commit_paused()) {
             break;
         }
 
@@ -287,7 +264,7 @@ bool raft_server::commit_in_bg_exec(size_t timeout_ms, bool initial_commit_exec)
         }
 
         if (le->get_val_type() == log_val_type::app_log) {
-            commit_app_log(index_to_commit, le, need_to_handle_commit_elem, initial_commit_exec);
+            commit_app_log(index_to_commit, le, need_to_handle_commit_elem);
 
         } else if (le->get_val_type() == log_val_type::conf) {
             commit_conf(index_to_commit, le);
@@ -379,8 +356,7 @@ bool raft_server::commit_in_bg_exec(size_t timeout_ms, bool initial_commit_exec)
 
 void raft_server::commit_app_log(ulong idx_to_commit,
                                  ptr<log_entry>& le,
-                                 bool need_to_handle_commit_elem,
-                                 bool initial_commit_exec)
+                                 bool need_to_handle_commit_elem)
 {
     ptr<buffer> ret_value = nullptr;
     ptr<buffer> buf = le->get_buf_ptr();
@@ -403,32 +379,19 @@ void raft_server::commit_app_log(ulong idx_to_commit,
     std::list< ptr<commit_ret_elem> > async_elems;
     if (need_to_handle_commit_elem) {
         std::unique_lock<std::mutex> cre_lock(commit_ret_elems_lock_);
-        /// Sometimes user can batch requests to RAFT: for example send 30
-        /// append entries requests in a single batch. For such request batch
-        /// user will receive a single response: all was successful or all
-        /// failed. Obviously we don't need to add info about responses
-        /// (commit_ret_elems) for 29 requests from batch and need to do it only
-        /// for 30-th request. precommit_index is exact value which identify ID
-        /// of the last request from the latest batch. So if we commiting this
-        /// last request and for some reason it was not added into
-        /// commit_ret_elems in the handle_cli_req method (logical race
-        /// condition) we have to add it here. Otherwise we don't need to add
-        /// anything into commit_ret_elems_, because nobody will wait for the
-        /// responses of the intermediate requests from requests batch.
-        bool need_to_check_commit_ret = sm_idx == pc_idx;
-
         auto entry = commit_ret_elems_.find(sm_idx);
         if (entry != commit_ret_elems_.end()) {
             ptr<commit_ret_elem> elem = entry->second;
             if (elem->idx_ == sm_idx) {
                 elem->result_code_ = cmd_result_code::OK;
                 elem->ret_value_ = ret_value;
-                need_to_check_commit_ret = false;
                 p_ts("notify cb %" PRIu64, sm_idx);
 
                 if (params->track_peers_sm_commit_idx_) {
-                    // Respond upon all peers' SM commit.
-                    // It will be handled later in `commit_in_bg_exec`.
+                    // Respond once the leader and the commit quorum have
+                    // applied the entry (see `find_sm_commit_idx_to_notify`).
+                    // `commit_in_bg_exec` raises the notify target, and its
+                    // caller scans up to it.
 
                 } else {
                     // Respond upon the leader's SM commit.
@@ -454,37 +417,6 @@ void raft_server::commit_app_log(ulong idx_to_commit,
                     }
                 }
             }
-        }
-
-        if (need_to_check_commit_ret && !initial_commit_exec) {
-            // If not found, commit thread is invoked earlier than user thread.
-            // Create one here.
-            ptr<commit_ret_elem> elem = cs_new<commit_ret_elem>();
-            elem->idx_ = sm_idx;
-            elem->result_code_ = cmd_result_code::OK;
-            elem->ret_value_ = ret_value;
-            p_tr("commit thread is invoked earlier than user thread, "
-                 "log %" PRIu64, sm_idx);
-
-            if (params->track_peers_sm_commit_idx_) {
-                // Ditto.
-            } else {
-                switch (params->return_method_) {
-                case raft_params::blocking:
-                default:
-                    elem->awaiter_.invoke(); // Callback will not sleep.
-                    break;
-                case raft_params::async_handler:
-                    // Async handler:
-                    //   Set the result, but should not put it into the
-                    //   `async_elems` list, as the user thread (supposed to be
-                    //   executed right after this) will invoke the callback immediately.
-                    elem->async_result_ =
-                        cs_new< cmd_result< ptr<buffer> > >( elem->ret_value_ );
-                    break;
-                }
-            }
-            commit_ret_elems_.insert( std::make_pair(sm_idx, elem) );
         }
     }
 
@@ -548,7 +480,46 @@ void raft_server::commit_conf(ulong idx_to_commit,
     // }
 }
 
-void raft_server::scan_sm_commit_and_notify(uint64_t idx_upto) {
+void raft_server::scan_sm_commit_and_notify() {
+    if ( !is_sm_commit_notify_pending() ||
+         ctx_->get_params()->track_peers_sm_commit_idx_ == false ) {
+        return;
+    }
+
+    std::unique_lock<std::mutex> l(sm_commit_notifier_lock_);
+    if (sm_commit_notifier_running_) {
+        // The running scan scans again, so that this thread does not wait
+        // for its handlers.
+        sm_commit_notifier_rescan_ = true;
+        return;
+    }
+    sm_commit_notifier_running_ = true;
+
+    // Clear the flag once we exit this function, also by an exception.
+    struct NotifierAutoCleaner {
+        NotifierAutoCleaner(std::function<void()> func) : clean_func_(func) {}
+        ~NotifierAutoCleaner() { clean_func_(); }
+        std::function<void()> clean_func_;
+    } notifier_auto_cleaner([this, &l]() {
+        if (!l.owns_lock()) l.lock();
+        sm_commit_notifier_running_ = false;
+        sm_commit_notifier_cv_.notify_all();
+    });
+
+    do {
+        sm_commit_notifier_rescan_ = false;
+        l.unlock();
+        notify_sm_commit_up_to_target();
+        l.lock();
+    } while (sm_commit_notifier_rescan_);
+}
+
+void raft_server::notify_sm_commit_up_to_target() {
+    uint64_t idx_upto = sm_commit_notifier_target_idx_;
+    if (idx_upto <= sm_commit_notifier_notified_idx_) {
+        return;
+    }
+
     auto params = ctx_->get_params();
     if (params->track_peers_sm_commit_idx_ == false) {
         return;
@@ -593,6 +564,10 @@ void raft_server::scan_sm_commit_and_notify(uint64_t idx_upto) {
         }
     }
 
+    // Call the handlers outside `commit_ret_elems_lock_`. The caller keeps
+    // `sm_commit_notifier_running_` set, so that the scans deliver in turn
+    // and `shutdown` waits for the delivery.
+    cre_lock.unlock();
     for (auto& entry: async_elems) {
         ptr<commit_ret_elem>& elem = entry;
         if (elem->async_result_) {
@@ -618,22 +593,21 @@ uint64_t raft_server::find_sm_commit_idx_to_notify() {
         quick_commit_index_ > (uint64_t)params->max_append_size_
         ? quick_commit_index_ - params->max_append_size_ : 0;
 
-    uint64_t min_commit_idx = sm_commit_index_;
+    uint64_t my_sm_commit_idx = sm_commit_index_;
     std::vector<uint64_t> commit_idx_list;
     commit_idx_list.reserve(16);
-    commit_idx_list.push_back(sm_commit_index_);
+    commit_idx_list.push_back(my_sm_commit_idx);
 
-    for (auto& pp: peers_) {
-        uint64_t last_resp_time_ms = pp.second->get_resp_timer_us() / 1000;
-        if (is_excluded_from_quorum(*pp.second, last_resp_time_ms,
+    for_each_voting_members([&](const ptr<peer>& pp, int32_t resp_elapsed_ms) {
+        if (is_excluded_from_quorum(*pp, resp_elapsed_ms,
                                     expiry, required_log_idx)) {
-            continue;
+            return;
         }
-        if (pp.second->get_sm_committed_idx() == 0) {
-            continue;
+        if (pp->get_sm_committed_idx() == 0) {
+            return;
         }
-        commit_idx_list.push_back(pp.second->get_sm_committed_idx());
-    }
+        commit_idx_list.push_back(pp->get_sm_committed_idx());
+    });
     // Sort it (decending order).
     std::sort(commit_idx_list.begin(), commit_idx_list.end(),
               std::greater<uint64_t>());
@@ -645,9 +619,11 @@ uint64_t raft_server::find_sm_commit_idx_to_notify() {
         // If custom quorum size is set, pick the index based on it.
         idx_to_pick = params->custom_commit_quorum_size_ - 1;
     }
-    min_commit_idx = commit_idx_list[idx_to_pick];
+    uint64_t quorum_idx = commit_idx_list[idx_to_pick];
 
-    return min_commit_idx;
+    // A result carries the leader's return value, so never notify
+    // past what the leader's own state machine has applied.
+    return std::min(quorum_idx, my_sm_commit_idx);
 }
 
 uint64_t raft_server::update_sm_commit_notifier_target_idx(uint64_t to) {
@@ -658,12 +634,6 @@ uint64_t raft_server::update_sm_commit_notifier_target_idx(uint64_t to) {
     }
     sm_commit_notifier_target_idx_ = to;
     return sm_commit_notifier_target_idx_;
-}
-
-bool raft_server::reset_sm_commit_notifier_target_idx(uint64_t expected) {
-    recur_lock(lock_);
-    sm_commit_notifier_notified_idx_ = expected;
-    return true;
 }
 
 bool raft_server::apply_config_log_entry(ptr<log_entry>& le,
@@ -819,17 +789,39 @@ bool raft_server::snapshot_and_compact(ulong committed_idx, bool forced_creation
             p_in("snapshot creation is scheduled by user");
         }
 
-        while ( conf->get_log_idx() > committed_idx &&
-                conf->get_prev_log_idx() >= log_store_->start_index() ) {
-            ptr<log_entry> conf_log
-                ( log_store_->entry_at( conf->get_prev_log_idx() ) );
-            conf = cluster_config::deserialize(conf_log->get_buf());
-        }
+        // Logs of older versions can store a config entry after the index it
+        // names, so take the latest config only if it is stored at that index
+        // or is the last snapshot's config, and is not newer than the snapshot.
+        // Else take the newest config entry above the last snapshot, or its config.
+        ulong conf_idx = conf->get_log_idx();
+        bool take_latest_conf =
+            conf_idx <= committed_idx &&
+            ( conf_idx >= log_store_->start_index()
+              ? log_store_->is_conf(conf_idx)
+              : ( local_snp &&
+                  local_snp->get_last_config()->get_log_idx() == conf_idx ) );
+        if (!take_latest_conf) {
+            ulong lowest_idx = log_store_->start_index();
+            if (local_snp) {
+                lowest_idx = std::max(lowest_idx, local_snp->get_last_log_idx() + 1);
+            }
+            ptr<cluster_config> found_conf;
+            for (ulong ii = committed_idx; ii >= lowest_idx && ii > 0; --ii) {
+                if (log_store_->is_conf(ii)) {
+                    found_conf = cluster_config::deserialize
+                                 ( log_store_->entry_at(ii)->get_buf() );
+                    break;
+                }
+            }
 
-        if ( conf->get_log_idx() > committed_idx &&
-             conf->get_prev_log_idx() > 0 &&
-             conf->get_prev_log_idx() < log_store_->start_index() ) {
-            if (!local_snp) {
+            if (found_conf) {
+                conf = found_conf;
+
+            } else if (local_snp) {
+                conf = local_snp->get_last_config();
+
+            } else if ( conf_idx > committed_idx &&
+                        log_store_->start_index() > 1 ) {
                 // LCOV_EXCL_START
                 p_er("No snapshot could be found while no configuration "
                      "cannot be found in current committed logs, "
@@ -838,22 +830,20 @@ bool raft_server::snapshot_and_compact(ulong committed_idx, bool forced_creation
                 _sys_exit(-1);
                 return false;
                 // LCOV_EXCL_STOP
-            }
-            conf = local_snp->get_last_config();
 
-        } else if ( conf->get_log_idx() > committed_idx &&
-                    conf->get_prev_log_idx() == 0 ) {
-            // Modified by Jung-Sang Ahn in May, 2018:
-            //  Since we remove configure from state machine
-            //  (necessary when we clone a node to another node),
-            //  config at log idx 1 may not be visiable in some condition.
-            p_wn("config at log idx 1 is not availabe, "
-                 "config log idx %" PRIu64 ", prev log idx %" PRIu64
-                 ", committed idx %" PRIu64,
-                 conf->get_log_idx(), conf->get_prev_log_idx(), committed_idx);
-            //ctx_->state_mgr_->system_exit(raft_err::N7_no_config_at_idx_one);
-            //_sys_exit(-1);
-            //return;
+            } else if (conf_idx > committed_idx) {
+                // Modified by Jung-Sang Ahn in May, 2018:
+                //  Since we remove configure from state machine
+                //  (necessary when we clone a node to another node),
+                //  config at log idx 1 may not be visiable in some condition.
+                p_wn("config at log idx 1 is not availabe, "
+                     "config log idx %" PRIu64 ", prev log idx %" PRIu64
+                     ", committed idx %" PRIu64,
+                     conf->get_log_idx(), conf->get_prev_log_idx(), committed_idx);
+                //ctx_->state_mgr_->system_exit(raft_err::N7_no_config_at_idx_one);
+                //_sys_exit(-1);
+                //return;
+            }
         }
 
         ulong log_term_to_compact = log_store_->term_at(committed_idx);
@@ -960,6 +950,32 @@ void raft_server::on_log_compacted(ulong log_idx,
     // Place holder. Just move forward.
 }
 
+static bool same_members(const cluster_config& a, const cluster_config& b) {
+    if (a.get_servers().size() != b.get_servers().size()) return false;
+    for (const ptr<srv_config>& s: a.get_servers()) {
+        ptr<srv_config> o = b.get_server(s->get_id());
+        if ( !o || o->is_learner() != s->is_learner() ||
+             o->is_new_joiner() != s->is_new_joiner() ) return false;
+    }
+    return true;
+}
+
+// Whether `conf` is the newest membership change before the config entry
+// at `leader_idx` (appended by `become_leader`): no config entry between
+// them changes its members or their learner or new-joiner flags.
+static bool is_newest_member_change(log_store& ls, ulong leader_idx,
+                                    const cluster_config& conf) {
+    if (conf.get_log_idx() >= leader_idx) return false;
+    ulong start = std::max(conf.get_log_idx() + 1, ls.start_index());
+    for (ulong ii = start; ii < leader_idx; ++ii) {
+        if (!ls.is_conf(ii)) continue;
+        ptr<cluster_config> cc =
+            cluster_config::deserialize(ls.entry_at(ii)->get_buf());
+        if (!same_members(*cc, conf)) return false;
+    }
+    return true;
+}
+
 void raft_server::reconfigure(const ptr<cluster_config>& new_config) {
     ptr<cluster_config> cur_config = get_config();
     p_in( "new config log idx %" PRIu64 ", prev log idx %" PRIu64 ", "
@@ -1028,17 +1044,7 @@ void raft_server::reconfigure(const ptr<cluster_config>& new_config) {
     for ( std::vector<ptr<srv_config>>::const_iterator it = srvs_added.begin();
           it != srvs_added.end(); ++it ) {
         ptr<srv_config> srv_added = *it;
-        timer_task<int32>::executor exec =
-            (timer_task<int32>::executor)
-            std::bind( &raft_server::handle_hb_timeout,
-                       this,
-                       std::placeholders::_1 );
-        ptr<peer> p = cs_new< peer,
-                              ptr<srv_config>&,
-                              context&,
-                              timer_task<int32>::executor&,
-                              ptr<logger>& >
-                            ( srv_added, *ctx_, exec, l_ );
+        ptr<peer> p = new_member_peer(srv_added);
         p->set_next_log_idx(log_store_->next_slot());
 
         str_buf << "add peer " << srv_added->get_id()
@@ -1056,9 +1062,7 @@ void raft_server::reconfigure(const ptr<cluster_config>& new_config) {
             enable_hb_for_peer(*p);
             if (srv_to_join_ && srv_to_join_->get_id() == p->get_id()) {
                 p->set_next_log_idx(srv_to_join_->get_next_log_idx());
-                clear_snapshot_sync_ctx(*srv_to_join_);
-                srv_to_join_->shutdown();
-                srv_to_join_.reset();
+                reset_srv_to_join();
             }
         }
     }
@@ -1116,7 +1120,21 @@ void raft_server::reconfigure(const ptr<cluster_config>& new_config) {
             // commit index, S3 will be just force removed.
             const ptr<peer>& pp = pit->second;
 
-            if (role_ == srv_role::leader && srv_to_leave_) {
+            if ( role_ == srv_role::leader && !srv_to_leave_ &&
+                 is_newest_member_change( *log_store_,
+                                          index_at_becoming_leader_,
+                                          *new_config ) ) {
+                // The newest membership change before this leadership removed
+                // the server: take it over, so that the server gets this commit.
+                pp->set_leave_flag();
+                set_srv_to_leave(pp, new_config->get_log_idx());
+                p_in("server %d is removed by config %" PRIu64 " of an earlier "
+                     "leader, set srv_to_leave_",
+                     srv_removed, srv_to_leave_target_idx_);
+            }
+
+            if (role_ == srv_role::leader && srv_to_leave_ &&
+                srv_to_leave_->get_id() == srv_removed) {
                 // If leader, keep the to-be-removed server in peer list
                 // until 1) catch-up is done, or 2) timeout.
                 p_in("srv_to_leave_: %d", srv_to_leave_->get_id());
@@ -1125,12 +1143,11 @@ void raft_server::reconfigure(const ptr<cluster_config>& new_config) {
                     p_in("srv_to_leave_ has snapshot context, destroy it");
                     clear_snapshot_sync_ctx(*srv_to_leave_);
                 }
-
-                // However, if `srv_to_leave_` is NULL,
-                // it is replaying old config. We can remove it
-                // immediately without setting `srv_to_leave_`.
-
             } else {
+                // Not the leader, `srv_to_leave_` is another server, or a later
+                // membership change precedes this leadership: it was admitted
+                // only after this removal ended. Nothing waits for the catch-up
+                // or the leave timeout of this server. Remove it now.
                 if (!srv_to_leave_) {
                     p_in("srv_to_leave_ is currently empty "
                          "on config for removing %d",
@@ -1151,13 +1168,20 @@ void raft_server::reconfigure(const ptr<cluster_config>& new_config) {
 
     set_config(new_config);
 
-    if ( uncommitted_config_ &&
-         uncommitted_config_->get_log_idx() == new_config->get_log_idx() ) {
-        // All configs are committed.
-        p_in("clearing uncommitted config at log %" PRIu64 ", prev %" PRIu64,
-             uncommitted_config_->get_log_idx(),
-             uncommitted_config_->get_prev_log_idx());
-        uncommitted_config_.reset();
+    if (quorum_auto_adjusted_) {
+        auto voters = [](const cluster_config& conf) {
+            std::vector<int32> ids;
+            for (const ptr<srv_config>& s: conf.get_servers()) {
+                if (!s->is_learner() && !s->is_new_joiner()) {
+                    ids.push_back(s->get_id());
+                }
+            }
+            std::sort(ids.begin(), ids.end());
+            return ids;
+        };
+        if (voters(*cur_config) != voters(*new_config)) {
+            restore_auto_adjusted_quorum("voters changed");
+        }
     }
 
     if (invoke_join_cb) {
@@ -1195,6 +1219,9 @@ void raft_server::reconfigure(const ptr<cluster_config>& new_config) {
          str_buf2.str().c_str(), id_, leader_.load(), state_->get_term());
 
     update_target_priority();
+    // A config change is not a message from the leader: only the leader
+    // itself is marked alive.
+    if (is_leader()) hb_alive_ = true;
 }
 
 void raft_server::remove_peer_from_peers(const ptr<peer>& pp) {
@@ -1228,7 +1255,10 @@ void raft_server::resume_state_machine_execution() {
           sm_commit_paused_ ? "PAUSED" : "ACTIVE",
           sm_commit_exec_in_progress_ ? "RUNNING" : "SLEEPING" );
     sm_commit_paused_ = false;
+    wake_up_sm_commit();
+}
 
+void raft_server::wake_up_sm_commit() {
     global_mgr* mgr = get_global_mgr();
     if (mgr) {
         // Global mgr.
@@ -1240,8 +1270,22 @@ void raft_server::resume_state_machine_execution() {
     }
 }
 
+bool raft_server::is_sm_commit_paused() const {
+    return sm_commit_paused_ || snp_install_pauses_;
+}
+
+bool raft_server::has_sm_commit_work() const {
+    return !is_sm_commit_paused() &&
+           quick_commit_index_ > sm_commit_index_ &&
+           log_store_->next_slot() - 1 > sm_commit_index_;
+}
+
+bool raft_server::is_sm_commit_notify_pending() const {
+    return sm_commit_notifier_target_idx_ > sm_commit_notifier_notified_idx_;
+}
+
 bool raft_server::is_state_machine_execution_paused() const {
-    if (sm_commit_paused_ && !sm_commit_exec_in_progress_) {
+    if (is_sm_commit_paused() && !sm_commit_exec_in_progress_) {
         return true;
     }
     return false;

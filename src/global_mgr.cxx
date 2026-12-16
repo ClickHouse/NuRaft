@@ -237,6 +237,13 @@ void nuraft_global_mgr::request_append(ptr<raft_server> server) {
 }
 
 void nuraft_global_mgr::request_commit(ptr<raft_server> server) {
+    if (server->stopping_) {
+        // A stopping server commits nothing, and `commit_in_bg_exec` returns
+        // that it did not finish. Queuing it again would spin the worker and
+        // keep the server alive through the queue's reference.
+        return;
+    }
+
     {
         std::lock_guard<std::mutex> l(commit_queue_lock_);
         // First search the set if the server is duplicate.
@@ -270,7 +277,7 @@ void nuraft_global_mgr::request_commit(ptr<raft_server> server) {
 
 void nuraft_global_mgr::commit_worker_loop(ptr<worker_handle> handle) {
     std::string thread_name = "nuraft_g_c" + std::to_string(handle->id_);
-#ifdef __linux__
+#if defined(__linux__) || defined(__FreeBSD__)
     pthread_setname_np(pthread_self(), thread_name.c_str());
 #elif __APPLE__
     pthread_setname_np(thread_name.c_str());
@@ -317,28 +324,21 @@ void nuraft_global_mgr::commit_worker_loop(ptr<worker_handle> handle) {
 
         p_tr("execute commit for server %d", target->id_);
 
-        if (target->sm_commit_notifier_target_idx_ >
-                target->sm_commit_notifier_notified_idx_) {
-            target->scan_sm_commit_and_notify(target->sm_commit_notifier_target_idx_);
-        }
+        target->scan_sm_commit_and_notify();
 
-        if (target->sm_commit_paused_) {
-            p_tr("commit of this server has been paused");
-            // Since there can be other Raft server waiting for being served,
-            // need to skip nest sleep.
-            continue;
-        }
-
-        if ( target->quick_commit_index_ <= target->sm_commit_index_ ||
-             target->log_store_->next_slot() - 1 <= target->sm_commit_index_ ) {
-            // State machine's commit index is large enough not to execute commit
-            // (see the comment in `commit_in_bg()`).
+        if (!target->has_sm_commit_work()) {
+            // Paused, or the state machine's commit index is large enough not
+            // to execute commit (see the comment in `commit_in_bg()`).
+            // Other Raft servers can wait for being served, so the next sleep
+            // is skipped.
             continue;
         }
 
         p_tr("execute commit by global worker, queue length %zu", queue_length);
         bool finished_in_time =
             target->commit_in_bg_exec(config_.max_scheduling_unit_ms_, is_initial_commit_exec);
+        // The pass can raise the notify target.
+        target->scan_sm_commit_and_notify();
         if (!finished_in_time) {
             // Commit took too long time and aborted in the middle.
             // Put this server to queue again.
@@ -353,7 +353,7 @@ void nuraft_global_mgr::commit_worker_loop(ptr<worker_handle> handle) {
 
 void nuraft_global_mgr::append_worker_loop(ptr<worker_handle> handle) {
     std::string thread_name = "nuraft_g_a" + std::to_string(handle->id_);
-#ifdef __linux__
+#if defined(__linux__) || defined(__FreeBSD__)
     pthread_setname_np(pthread_self(), thread_name.c_str());
 #elif __APPLE__
     pthread_setname_np(thread_name.c_str());

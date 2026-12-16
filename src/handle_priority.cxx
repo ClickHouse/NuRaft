@@ -41,7 +41,7 @@ bool raft_server::set_priority_v2(const int srv_id,
     p_in("set_priority_v2 called for server %d to new priority %d",
          srv_id, new_priority);
 
-    if (id_ != leader_) {
+    if (!is_leader()) {
         p_in("Got set_priority request but I'm not a leader: my ID %d, leader %d",
              id_, leader_.load());
 
@@ -86,7 +86,8 @@ bool raft_server::set_priority_v2(const int srv_id,
         v.push_back(le);
 
         auto result = send_msg_to_leader(req);
-        return result->get_result_code() == cmd_result_code::OK;
+        return result->get_result_code() == cmd_result_code::OK &&
+               result->get_accepted();
     }
     else {
         p_in("I am the leader, will set priority directly");
@@ -95,51 +96,8 @@ bool raft_server::set_priority_v2(const int srv_id,
             return false;
         }
 
-        // Clone current cluster config.
-        ptr<cluster_config> cur_config = get_config();
-
-        // NOTE: Need to honor uncommitted config,
-        //       refer to comment in `sync_log_to_new_srv()`
-        if (uncommitted_config_) {
-            p_in("uncommitted config exists at log %" PRIu64 ", prev log %" PRIu64,
-                 uncommitted_config_->get_log_idx(),
-                 uncommitted_config_->get_prev_log_idx());
-            cur_config = uncommitted_config_;
-        }
-
-        ptr<buffer> enc_conf = cur_config->serialize();
-        ptr<cluster_config> cloned_config = cluster_config::deserialize(*enc_conf);
-
-        std::list<ptr<srv_config>>& s_confs = cloned_config->get_servers();
-
-        for (auto& entry: s_confs) {
-            srv_config* s_conf = entry.get();
-            if (s_conf->get_id() == srv_id) {
-                p_in("Change server %d priority %d -> %d",
-                     srv_id, s_conf->get_priority(), new_priority);
-                s_conf->set_priority(new_priority);
-            }
-        }
-
-        // Create a log for new configuration, it should be replicated.
-        cloned_config->set_log_idx(log_store_->next_slot());
-        ptr<buffer> new_conf_buf(cloned_config->serialize());
-        ptr<log_entry> entry( cs_new<log_entry>
-                              ( state_->get_term(),
-                                new_conf_buf,
-                                log_val_type::conf,
-                                timer_helper::get_timeofday_us() ) );
-
-        config_changing_ = true;
-        uncommitted_config_ = cloned_config;
-
-        store_log_entry(entry);
-        request_append_entries();
-
-        return true;
+        return append_priority_change(srv_id, new_priority);
     }
-
-
 }
 
 raft_server::PrioritySetResult
@@ -148,7 +106,7 @@ raft_server::set_priority(const int srv_id,
                           bool broadcast_when_leader_exists) {
     recur_lock(lock_);
 
-    if (id_ != leader_) {
+    if (!is_leader()) {
         p_in("Got set_priority request but I'm not a leader: my ID %d, leader %d",
              id_, leader_.load());
 
@@ -174,47 +132,30 @@ raft_server::set_priority(const int srv_id,
         return PrioritySetResult::BROADCAST;
     }
 
-    // Clone current cluster config.
-    ptr<cluster_config> cur_config = get_config();
+    if (!append_priority_change(srv_id, new_priority)) {
+        return PrioritySetResult::IGNORED;
+    }
+    return PrioritySetResult::SET;
+}
 
-    // NOTE: Need to honor uncommitted config,
-    //       refer to comment in `sync_log_to_new_srv()`
-    if (uncommitted_config_) {
-        p_in("uncommitted config exists at log %" PRIu64 ", prev log %" PRIu64,
-             uncommitted_config_->get_log_idx(),
-             uncommitted_config_->get_prev_log_idx());
-        cur_config = uncommitted_config_;
+bool raft_server::append_priority_change(const int srv_id,
+                                         const int new_priority)
+{
+    ptr<cluster_config> cloned_config = clone_latest_config();
+    ptr<srv_config> s_conf = cloned_config->get_server(srv_id);
+    if (!s_conf) {
+        p_wn("cannot change priority of server %d: not in the config", srv_id);
+        return false;
     }
 
-    ptr<buffer> enc_conf = cur_config->serialize();
-    ptr<cluster_config> cloned_config = cluster_config::deserialize(*enc_conf);
-
-    std::list<ptr<srv_config>>& s_confs = cloned_config->get_servers();
-
-    for (auto& entry: s_confs) {
-        srv_config* s_conf = entry.get();
-        if (s_conf->get_id() == srv_id) {
-            p_in("Change server %d priority %d -> %d",
-                 srv_id, s_conf->get_priority(), new_priority);
-            s_conf->set_priority(new_priority);
-        }
-    }
+    p_in("Change server %d priority %d -> %d",
+         srv_id, s_conf->get_priority(), new_priority);
+    s_conf->set_priority(new_priority);
 
     // Create a log for new configuration, it should be replicated.
-    cloned_config->set_log_idx(log_store_->next_slot());
-    ptr<buffer> new_conf_buf(cloned_config->serialize());
-    ptr<log_entry> entry( cs_new<log_entry>
-                          ( state_->get_term(),
-                            new_conf_buf,
-                            log_val_type::conf,
-                            timer_helper::get_timeofday_us() ) );
-
-    config_changing_ = true;
-    uncommitted_config_ = cloned_config;
-
-    store_log_entry(entry);
+    store_config_entry(cloned_config);
     request_append_entries();
-    return PrioritySetResult::SET;
+    return true;
 }
 
 void raft_server::broadcast_priority_change(const int srv_id,
@@ -326,7 +267,7 @@ ptr<resp_msg> raft_server::handle_priority_change_req_v2(req_msg& req) {
             id_,
             req.get_src() ) );
 
-    if (id_ != leader_) {
+    if (!is_leader()) {
         p_wn("not a leader, cannot handle priority change request");
         return resp;
     }
@@ -359,50 +300,11 @@ ptr<resp_msg> raft_server::handle_priority_change_req_v2(req_msg& req) {
         return resp;
     }
 
-    // Clone current cluster config.
-    ptr<cluster_config> cur_config = get_config();
-
-    // NOTE: Need to honor uncommitted config,
-    //       refer to comment in `sync_log_to_new_srv()`
-    if (uncommitted_config_) {
-        p_in("uncommitted config exists at log %" PRIu64 ", prev log %" PRIu64,
-             uncommitted_config_->get_log_idx(),
-             uncommitted_config_->get_prev_log_idx());
-        cur_config = uncommitted_config_;
+    ulong entry_idx = log_store_->next_slot();
+    if (append_priority_change(t_id, t_priority)) {
+        resp->accept(entry_idx);
     }
-
-    ptr<buffer> enc_conf = cur_config->serialize();
-    ptr<cluster_config> cloned_config = cluster_config::deserialize(*enc_conf);
-
-    std::list<ptr<srv_config>>& s_confs = cloned_config->get_servers();
-
-    for (auto& entry: s_confs) {
-        srv_config* s_conf = entry.get();
-        if (s_conf->get_id() == t_id) {
-            p_in("Change server %d priority %d -> %d",
-                 t_id, s_conf->get_priority(), t_priority);
-            s_conf->set_priority(t_priority);
-            resp->accept(log_store_->next_slot());
-        }
-    }
-
-    // Create a log for new configuration, it should be replicated.
-    cloned_config->set_log_idx(log_store_->next_slot());
-    ptr<buffer> new_conf_buf(cloned_config->serialize());
-    ptr<log_entry> entry( cs_new<log_entry>
-                          ( state_->get_term(),
-                            new_conf_buf,
-                            log_val_type::conf,
-                            timer_helper::get_timeofday_us() ) );
-
-    config_changing_ = true;
-    uncommitted_config_ = cloned_config;
-
-    store_log_entry(entry);
-    request_append_entries();
-
     return resp;
-
 }
 
 void raft_server::handle_priority_change_resp(resp_msg& resp) {
@@ -443,7 +345,6 @@ void raft_server::update_target_priority() {
     priority_change_timer_.reset();
 
 
-    hb_alive_ = true;
     pre_vote_.reset(state_->get_term());
     p_ts("(update) new target priority: %d", target_priority_);
 }

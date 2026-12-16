@@ -31,14 +31,26 @@ limitations under the License.
 
 namespace nuraft {
 
+timer_task<int32>::executor raft_server::member_hb_exec() {
+    return std::bind( &raft_server::handle_hb_timeout,
+                      this,
+                      std::placeholders::_1 );
+}
+
+ptr<peer> raft_server::new_member_peer(ptr<srv_config>& conf) {
+    timer_task<int32>::executor exec = member_hb_exec();
+    return cs_new< peer,
+                   ptr<srv_config>&,
+                   context&,
+                   timer_task<int32>::executor&,
+                   ptr<logger>& >
+                 ( conf, *ctx_, exec, l_ );
+}
+
 void raft_server::enable_hb_for_peer(peer& p) {
     p.resume_hb_speed();
     if (p.is_abandoned()) {
-        timer_task<int32>::executor exec =
-        (timer_task<int32>::executor)
-        std::bind( &raft_server::handle_hb_timeout,
-                    this,
-                    std::placeholders::_1 );
+        timer_task<int32>::executor exec = member_hb_exec();
         p.reopen(*ctx_, exec);
     }
     p.enable_hb(true);
@@ -57,13 +69,64 @@ void raft_server::check_srv_to_leave_timeout() {
              "force remove now",
              srv_to_leave_->get_id(),
              last_resp_ms);
-        remove_peer_from_peers(srv_to_leave_);
-        reset_srv_to_leave();
+        finish_srv_to_leave();
     }
+}
+
+// The heartbeat task of the current join runs until the join stores its
+// config. It ends the join when it stalls, and retries a snapshot request
+// that failed or was declined.
+void raft_server::handle_join_hb_timeout(ulong join_seq, int32 srv_id) {
+    recur_lock(lock_);
+
+    if (stopping_) {
+        p_wn("Triggered HB timer but server is shutting down");
+        return;
+    }
+
+    if (!srv_to_join_ || join_seq != join_.seq_) {
+        p_in("heartbeat task of an ended join of server %d, ignore it", srv_id);
+        return;
+    }
+    // The join stored its config.
+    if (!srv_to_join_->is_hb_enabled()) return;
+
+    // Nothing advances the join while its snapshot object is in flight, so it
+    // is not timed then: a new server that stops answering inside an object
+    // keeps the join until the next membership change.
+    bool object_in_flight = srv_to_join_->get_snapshot_sync_ctx() &&
+                            !join_.snp_retry_required_;
+    if (!object_in_flight && is_join_stalled()) {
+        end_join();
+        return;
+    }
+
+    if (join_.snp_retry_required_) {
+        p_in("retrying snapshot sync for server %d", srv_id);
+        // A failed send may not have dropped its client yet.
+        reconnect_srv_to_join();
+        if (srv_to_join_->need_to_reconnect()) {
+            p_in("no rpc client for server %d yet, retry later", srv_id);
+        } else {
+            sync_log_to_new_srv(0);
+            if ( !srv_to_join_ || join_seq != join_.seq_ ||
+                 !srv_to_join_->is_hb_enabled() ) {
+                return;
+            }
+        }
+    }
+    schedule_task( srv_to_join_->get_hb_task(),
+                   ctx_->get_params()->heart_beat_interval_ );
 }
 
 void raft_server::handle_hb_timeout(int32 srv_id) {
     recur_lock(lock_);
+
+    // Server is being shut down.
+    if (stopping_) {
+        p_wn("Triggered HB timer but server is shutting down");
+        return;
+    }
 
     check_srv_to_leave_timeout();
 
@@ -78,36 +141,6 @@ void raft_server::handle_hb_timeout(int32 srv_id) {
         return;
     }
 
-    if ( srv_to_join_snp_retry_required_ &&
-         srv_to_join_ &&
-         srv_to_join_->get_id() == srv_id ) {
-        p_in("retrying snapshot read for server %d", srv_id);
-        if (srv_to_join_->need_to_reconnect()) {
-            p_in("rpc client for %d needs reconnection", srv_id);
-
-            ptr<raft_params> params = ctx_->get_params();
-            uint64_t resp_timer_ms = srv_to_join_->get_resp_timer_us() / 1000;
-            if ( resp_timer_ms >= (uint64_t)params->heart_beat_interval_ *
-                                  raft_server::raft_limits_.response_limit_ ) {
-                p_in("response timeout: %" PRIu64 " ms, will not retry", resp_timer_ms);
-                clear_snapshot_sync_ctx(*srv_to_join_);
-                return;
-            }
-
-            ptr<srv_config> s_config =
-                srv_config::deserialize( *srv_to_join_->get_config().serialize() );
-            bool succ = srv_to_join_->recreate_rpc(s_config, *ctx_);
-            if (!succ) {
-                // Reconnection failed.
-                p_wn("reconnection failed, will not retry");
-                clear_snapshot_sync_ctx(*srv_to_join_);
-                return;
-            }
-        }
-        sync_log_to_new_srv(0);
-        return;
-    }
-
     auto pit = peers_.find(srv_id);
     if (pit == peers_.end()) {
         p_er("heartbeat handler error: server %d not exist", srv_id);
@@ -117,19 +150,30 @@ void raft_server::handle_hb_timeout(int32 srv_id) {
     // To avoid freeing this pointer in the middle of this function.
     ptr<peer> p = pit->second;
 
-    if (p->is_leave_flag_set()) {
-        // Leave request has been sent but not removed yet,
-        // increase the counter.
+    // Before its removal config exists, a leaving server is counted from the
+    // leave request; after, only once that config is committed.
+    bool removal_config = (p == srv_to_leave_);
+    if ( p->is_leave_flag_set() &&
+         ( !removal_config ||
+           quick_commit_index_ >= srv_to_leave_target_idx_ ) ) {
         p->inc_hb_cnt_since_leave();
+        if (removal_config) p->inc_hb_cnt_since_removal();
         int32 cur_cnt = p->get_hb_cnt_since_leave();
-        p_in("peer %d is not responding for %d HBs since leave request",
-             p->get_id(), cur_cnt);
+        int32 removal_cnt = p->get_hb_cnt_since_removal();
+        p_in("peer %d is leaving, heartbeat count %d, since its removal %d",
+             p->get_id(), cur_cnt, removal_cnt);
 
-        if (cur_cnt >= raft_server::raft_limits_.leave_limit_) {
+        if ( cur_cnt >= raft_server::raft_limits_.leave_limit_ ||
+             removal_cnt >= raft_server::raft_limits_.response_limit_ ) {
             // Force remove the server.
             p_er("force remove peer %d", p->get_id());
-            handle_join_leave_rpc_err(msg_type::leave_cluster_request, p);
-            return;
+            if (removal_config) {
+                force_remove_leaving_srv(p);
+                return;
+            }
+            // The peer stays, also as the only peer, until it gets the
+            // commit of this config.
+            rm_srv_from_cluster(p->get_id());
         }
     }
 
@@ -139,7 +183,7 @@ void raft_server::handle_hb_timeout(int32 srv_id) {
     CbReturnCode rc = ctx_->cb_func_.call(cb_func::HeartBeat, &param);
     (void)rc;
 
-    // Server is being shut down.
+    // The callback may have shut the server down.
     if (stopping_) {
         p_wn("Triggered HB timer but server is shutting down");
         return;
@@ -150,6 +194,14 @@ void raft_server::handle_hb_timeout(int32 srv_id) {
     p_ts("heartbeat timeout for %d", p->get_id());
     if (role_ == srv_role::leader) {
         update_target_priority();
+        hb_alive_ = true;
+        // The leader alone can become enough to commit without a new write,
+        // e.g. when a voter starts to receive a snapshot after an append.
+        uint64_t leader_index = get_current_leader_index();
+        if ( get_quorum_for_commit() == 0 &&
+             leader_index > quick_commit_index_ ) {
+            commit(leader_index);
+        }
         request_append_entries(p);
         {
             std::lock_guard<std::mutex> guard(p->get_lock());
@@ -165,6 +217,12 @@ void raft_server::handle_hb_timeout(int32 srv_id) {
         p_wn("Receive a heartbeat event for %d "
              "while no longer as a leader", p->get_id());
     }
+}
+
+void raft_server::mark_leader_alive() {
+    if (role_ != srv_role::follower) return;
+    restart_election_timer();
+    hb_alive_ = true;
 }
 
 void raft_server::restart_election_timer() {
@@ -259,27 +317,30 @@ void raft_server::handle_election_timeout() {
         return;
     }
 
-    if (out_of_log_range_) {
-        p_wn("Triggered election timer but server is out of log range");
-        return;
-    }
-
-    if (state_->is_receiving_snapshot()) {
-        // If this node is receiving snapshot, it should never initiate election.
-        et_cnt_receiving_snapshot_.fetch_add(1);
-        p_wn("election timeout while receiving snapshot, count %" PRIu64 ", "
-             "ignore it.", et_cnt_receiving_snapshot_.load());
-        restart_election_timer();
-        return;
-    }
-
     int time_ms = last_election_timer_reset_.get_us() / 1000;
     if ( serving_req_ ||
          time_ms < ctx_->get_params()->election_timeout_lower_bound_ ) {
         // Handling appending entries is now taking long time,
         // so that server keeps skipping sending heartbeat.
         // It doesn't mean server is gone. Just ignore.
-        p_in("election timeout while serving append entries, ignore it.");
+        p_in("election timeout while serving a leader request, ignore it.");
+        restart_election_timer();
+        return;
+    }
+
+    if (out_of_log_range_ || state_->is_receiving_snapshot()) {
+        // A node out of log range or receiving snapshot should never initiate
+        // election, but it has lost its leader, so it must not deny pre-votes either.
+        hb_alive_ = false;
+        if (state_->is_receiving_snapshot()) {
+            et_cnt_receiving_snapshot_.fetch_add(1);
+            p_wn("election timeout while receiving snapshot, count %" PRIu64 ", "
+                 "grant pre-votes but do not start an election.",
+                 et_cnt_receiving_snapshot_.load());
+        } else {
+            p_wn("election timeout while out of log range, "
+                 "grant pre-votes but do not start an election.");
+        }
         restart_election_timer();
         return;
     }
@@ -288,6 +349,42 @@ void raft_server::handle_election_timeout() {
         p_er( "A leader should never encounter election timeout, "
               "illegal application state, ignore it.");
         return;
+    }
+
+    // The timer is re-armed after the vote, also when it throws. Armed before
+    // the vote, a short timeout fires during it, and its callback, waiting for
+    // `lock_`, meets a server that this vote made the leader.
+    try {
+        start_election_on_timeout();
+    } catch (...) {
+        restart_election_timer();
+        throw;
+    }
+
+    // Restart the election timer, unless this server is the leader now.
+    restart_election_timer();
+}
+
+void raft_server::start_election_on_timeout() {
+    ulong voter_change_idx = get_unapplied_voter_change_idx();
+    if (voter_change_idx) {
+        // Also lost its leader: it must not deny pre-votes.
+        forget_leader();
+        p_wn("election timeout while config %" PRIu64 " is committed but not "
+             "applied and changes the voters (or cannot be read), grant "
+             "pre-votes but do not start an election.", voter_change_idx);
+        return;
+    }
+
+    if (refused_takeover_term_) {
+        bool same_term = refused_takeover_term_ == state_->get_term();
+        refused_takeover_term_ = 0;
+        if (same_term) {
+            p_in("[LEADERSHIP TAKEOVER] initiate the force vote refused "
+                 "in term %" PRIu64, state_->get_term());
+            initiate_vote(true);
+            return;
+        }
     }
 
     // Only voting member can suggest vote.
@@ -328,11 +425,6 @@ void raft_server::handle_election_timeout() {
         }
 
     }
-
-    // restart the election timer if this is not yet a leader
-    if (role_ != srv_role::leader) {
-        restart_election_timer();
-    }
 }
 
 void raft_server::cancel_schedulers() {
@@ -347,9 +439,6 @@ void raft_server::cancel_schedulers() {
 
     for (peer_itor it = peers_.begin(); it != peers_.end(); ++it) {
         const ptr<peer>& p = it->second;
-        if (p->get_hb_task()) {
-            cancel_task(p->get_hb_task());
-        }
         // Shutdown peer to cut off smart pointers.
         p_tr("cancel_schedulers shutdown peer: %d", p->get_id());
         p->shutdown();
