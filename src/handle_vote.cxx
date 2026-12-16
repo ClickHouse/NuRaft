@@ -243,6 +243,9 @@ void raft_server::initiate_vote(bool force_vote) {
         // Request vote when
         //  1) my priority satisfies the target, OR
         //  2) I'm the only node in the group.
+        // Cleared before the term, so the new term is never paired with
+        // the previous leader.
+        leader_ = -1;
         state_->inc_term();
         state_->set_voted_for(-1);
         role_ = srv_role::candidate;

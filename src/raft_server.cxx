@@ -1151,10 +1151,10 @@ void raft_server::send_reconnect_request() {
         }
 
     } else {
-        // LCOV_EXCL_START
-        p_ft("cannot find leader!");
-        ctx_->state_mgr_->system_exit(N22_unrecoverable_isolation);
-        // LCOV_EXCL_STOP
+        // No leader is known in the current term, or it is not in the config
+        // yet, e.g. a new member before this server applies the config.
+        p_wn("leader %d is not a known peer, cannot send reconnect request",
+             leader_.load());
     }
 }
 
@@ -1836,6 +1836,9 @@ bool raft_server::update_term(ulong term) {
             //   and change `role_` first before setting the term.
             std::lock_guard<std::recursive_mutex> ll(cli_lock_);
             role_ = srv_role::follower;
+            // The leader of the new term is unknown until it contacts this
+            // server. Cleared before the term, like `role_`.
+            leader_ = -1;
             state_->set_term(term);
         }
         state_->set_voted_for(-1);

@@ -1028,6 +1028,11 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
             p_lv(log_lv, "appended extra order %s",
                  resp_appendix::extra_order_msg(appendix.extra_order_));
         }
+        // A denied append of the current term still comes from its leader.
+        if ( req.get_term() == state_->get_term() &&
+             role_ == srv_role::follower ) {
+            leader_ = req.get_src();
+        }
         resp->set_next_batch_size_hint_in_bytes(
             state_machine_->get_next_batch_size_hint_in_bytes());
         return resp;

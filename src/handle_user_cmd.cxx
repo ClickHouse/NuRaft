@@ -439,9 +439,9 @@ void raft_server::cleanup_auto_fwd_pkgs() {
 ptr<client_req_stream> raft_server::open_client_req_stream(
     uint64_t send_timeout_ms)
 {
-    // Term first: `update_term` demotes `role_` before it stores the new term,
-    // so `get_leader` cannot report this node as leader of the term read here
-    // after it became a follower.
+    // Term first: `update_term` clears `leader_` and demotes `role_` before it
+    // stores the new term, so the leader read below is not one of an earlier
+    // term.
     ulong term = state_->get_term();
     if (term == 0) {
         p_tr("open_client_req_stream: term is 0; cluster not yet "
