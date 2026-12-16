@@ -234,6 +234,14 @@ ptr< cmd_result< ptr<buffer> > > raft_server::send_msg_to_leader
     bool is_blocking_mode = (params->return_method_ == raft_params::blocking);
 
     ptr<cluster_config> c_conf = get_config();
+    if (!c_conf->get_server(leader_id)) {
+        // E.g. a new member that is the leader, before this server applies
+        // the config that adds it.
+        p_wn("leader %d is not in the config, cannot forward the request",
+             leader_id);
+        return cs_new< cmd_result< ptr<buffer> > >
+               (result, cmd_result_code::NOT_LEADER);
+    }
     ptr<rpc_client> rpc_cli;
     ptr<auto_fwd_pkg> cur_pkg = nullptr;
     {
@@ -452,6 +460,14 @@ ptr<client_req_stream> raft_server::open_client_req_stream(
     int32 leader = get_leader();
     if (leader == -1) {
         p_tr("open_client_req_stream: no current leader");
+        return nullptr;
+    }
+
+    // The leader of a term in which it tried to roll back committed logs is
+    // refused for the whole term.
+    if (term == rejected_leader_term_) {
+        p_tr("open_client_req_stream: leader %d of term %" PRIu64 " is refused",
+             leader, term);
         return nullptr;
     }
 

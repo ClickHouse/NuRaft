@@ -1855,9 +1855,9 @@ protected:
     /**
      * Term whose leader is proven invalid, because it tried to roll back
      * committed logs. All `AppendEntries` requests of this term are denied.
-     * 0 if there is none. Accessed only under `lock_`.
+     * 0 if there is none.
      */
-    ulong rejected_leader_term_;
+    std::atomic<ulong> rejected_leader_term_;
 
     /**
      * Timer that will be reset on receiving

@@ -407,6 +407,21 @@ ptr<resp_msg> raft_server::handle_install_snapshot_req(req_msg& req, std::unique
     }
 
     if (handle_snapshot_sync_req(*sync_req, guard)) {
+        // Like an append, an accepted snapshot request of the current term comes
+        // from its leader, unless that leader was refused for this term. The
+        // term can change while the last chunk waits for the state machine to
+        // pause. A next object of 0 asks to restart: the chunk was not saved.
+        snapshot::type snp_type = sync_req->get_snapshot().get_type();
+        bool saved = snp_type == snapshot::raw_binary ||
+                     ( snp_type == snapshot::logical_object &&
+                       sync_req->get_offset() != 0 );
+        if ( req.get_term() == state_->get_term() &&
+             saved &&
+             ( !rejected_leader_term_ ||
+               req.get_term() != rejected_leader_term_ ) ) {
+            leader_ = req.get_src();
+        }
+
         if (sync_req->get_snapshot().get_type() == snapshot::raw_binary) {
             // LCOV_EXCL_START
             // Raw binary: add received byte to offset.
