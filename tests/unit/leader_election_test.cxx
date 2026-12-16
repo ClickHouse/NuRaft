@@ -3198,6 +3198,68 @@ int unknown_snapshot_type_does_not_set_leader_test() {
     return 0;
 }
 
+int single_object_snapshot_sets_leader_test() {
+    // The next object ID is meaningless after the last object, so a state
+    // machine may leave it at 0. An installed single-object snapshot of the
+    // current term still comes from its leader.
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2};
+
+    struct LastObjectSm : TestSm {
+        using TestSm::TestSm;
+        void save_logical_snp_obj(snapshot& s, ulong& obj_id, buffer& data,
+                                  bool is_first_obj, bool is_last_obj) override {
+            TestSm::save_logical_snp_obj(s, obj_id, data, is_first_obj, is_last_obj);
+            if (is_last_obj) obj_id = 0;
+        }
+    };
+    auto init_cb = [&](RaftPkg* pp) {
+        if (pp != &s2) return;
+        pp->sm = cs_new<LastObjectSm>( f_base->getLogger() );
+        pp->ctx->state_machine_ = pp->sm;
+    };
+    CHK_Z( launch_servers( pkgs, nullptr, false, cb_default, init_cb ) );
+    CHK_Z( make_group( pkgs ) );
+
+    // S2 restarts, so it knows no leader, and catches up through a snapshot
+    // of one object.
+    s2.raftServer->shutdown();
+    s2.restartServer();
+    s2.fNet->listen(s2.raftServer);
+    CHK_EQ( -1, s2.raftServer->get_leader() );
+
+    uint64_t term = s1.raftServer->get_term();
+    uint64_t snp_idx = s2.raftServer->get_last_log_idx() + 1;
+    ptr<snapshot> snp = cs_new<snapshot>
+        ( snp_idx, term, s2.raftServer->get_config(), 0, snapshot::logical_object );
+    ptr<buffer> meta = buffer::alloc(16);
+    buffer_serializer bs(meta);
+    bs.put_u64(0);
+    bs.put_u64(snp_idx);
+    snapshot_sync_req chunk(snp, 0, meta, true);
+    ptr<req_msg> req = cs_new<req_msg>
+        ( term, msg_type::install_snapshot_request, 1, 2, term, snp_idx, snp_idx );
+    req->log_entries().push_back
+        ( cs_new<log_entry>(term, chunk.serialize(), log_val_type::snp_sync_req) );
+    s2.fNet->gotMsg(req);
+    CHK_EQ( snp_idx, s2.raftServer->get_committed_log_idx() );
+    CHK_EQ( 1, s2.raftServer->get_leader() );
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
 }  // namespace leader_election_test;
 using namespace leader_election_test;
 
@@ -3332,6 +3394,9 @@ int main(int argc, char** argv) {
 
     ts.doTest( "unknown snapshot type does not set leader test",
                unknown_snapshot_type_does_not_set_leader_test );
+
+    ts.doTest( "single object snapshot sets leader test",
+               single_object_snapshot_sets_leader_test );
 
     ts.doTest( "stale pre-vote response test",
                stale_prevote_resp_test,

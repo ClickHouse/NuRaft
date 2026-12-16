@@ -461,12 +461,13 @@ ptr<resp_msg> raft_server::handle_install_snapshot_req(req_msg& req, std::unique
     } else if (handle_snapshot_sync_req(*sync_req, guard)) {
         // Like an append, a saved snapshot chunk of the current term comes from
         // its leader. The term can change while the last chunk waits for the
-        // state machine to pause. A next object of 0 asks to restart: the chunk
-        // was not saved.
+        // state machine to pause. Before the last object, a next object of 0
+        // asks to restart: the chunk was not saved. The last object is applied
+        // whatever the next object is.
         snapshot::type snp_type = sync_req->get_snapshot().get_type();
         bool saved = snp_type == snapshot::raw_binary ||
                      ( snp_type == snapshot::logical_object &&
-                       sync_req->get_offset() != 0 );
+                       ( sync_req->is_done() || sync_req->get_offset() != 0 ) );
         if (req.get_term() == state_->get_term() && saved) {
             leader_ = req.get_src();
         }
