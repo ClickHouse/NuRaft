@@ -2676,7 +2676,10 @@ int follower_knows_leader_from_snapshot_test() {
     CHK_EQ( s1.raftServer->get_term(), s3.raftServer->get_term() );
 
     CHK_EQ( 1, s3.raftServer->get_leader() );
-    CHK_NONNULL( s3.raftServer->open_client_req_stream(1000).get() );
+    ptr<client_req_stream> stream = s3.raftServer->open_client_req_stream(1000);
+    CHK_NONNULL( stream.get() );
+    CHK_EQ( s3.raftServer->get_term(), stream->get_term() );
+    stream.reset();
 
     s1.raftServer->shutdown();
     s2.raftServer->shutdown();

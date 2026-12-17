@@ -96,6 +96,9 @@ public:
      */
     bool is_idle() const;
 
+    // The term this stream was opened for.
+    uint64_t get_term() const { return stream_term_; }
+
 private:
     struct State {
         std::atomic<bool> abandoned_ {};
