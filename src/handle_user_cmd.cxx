@@ -662,16 +662,27 @@ void raft_server::cleanup_auto_fwd_pkgs() {
 ptr<client_req_stream> raft_server::open_client_req_stream(
     uint64_t send_timeout_ms)
 {
-    int32 leader = leader_;
+    // Term first: `update_term` clears `leader_` and demotes `role_` before it
+    // stores the new term, so the leader read below is not one of an earlier
+    // term.
+    ulong term = state_->get_term();
+    if (term == 0) {
+        p_tr("open_client_req_stream: term is 0; cluster not yet "
+             "initialized");
+        return nullptr;
+    }
+
+    int32 leader = get_leader();
     if (leader == -1) {
         p_tr("open_client_req_stream: no current leader");
         return nullptr;
     }
 
-    ulong term = state_->get_term();
-    if (term == 0) {
-        p_tr("open_client_req_stream: term is 0; cluster not yet "
-             "initialized");
+    // The leader of a term in which it tried to roll back committed logs is
+    // refused for the whole term.
+    if (term == rejected_leader_term_) {
+        p_tr("open_client_req_stream: leader %d of term %" PRIu64 " is refused",
+             leader, term);
         return nullptr;
     }
 

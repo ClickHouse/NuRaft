@@ -2439,6 +2439,830 @@ int config_keeping_voters_keeps_vote_test() {
     return 0;
 }
 
+int old_leader_opens_no_stream_to_itself_test() {
+    // A leader that sees a newer term in a response becomes a follower but
+    // keeps itself as `leader_` until the new leader's first append. A stream
+    // opened in that window must not point at this node, which rejects every
+    // request.
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    for (RaftPkg* pp: pkgs) {
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        pp->raftServer->update_params(param);
+    }
+
+    CHK_TRUE( s1.raftServer->is_leader() );
+    uint64_t old_term = s1.raftServer->get_term();
+    CHK_NONNULL( s1.raftServer->open_client_req_stream(1000).get() );
+
+    auto append_msg = [](RaftPkg& pkg, const std::string& str) {
+        ptr<buffer> msg = buffer::alloc(str.size() + 1);
+        msg->put(str);
+        pkg.raftServer->append_entries( {msg} );
+    };
+
+    // S2 and S3 elect S3 without S1 hearing anything.
+    s2.fTimer->invoke( timer_task_type::election_timer );
+    s2.fNet->makeReqFailAll(s1_addr);
+    s2.fNet->execReqResp(s3_addr);
+    s3.fTimer->invoke( timer_task_type::election_timer );
+    s3.fNet->makeReqFailAll(s1_addr);
+    // Pre-vote, then vote.
+    s3.fNet->execReqResp(s2_addr);
+    s3.fNet->execReqResp(s2_addr);
+    CHK_TRUE( s3.raftServer->is_leader() );
+    s3.fNet->makeReqFailAll(s1_addr);
+    CHK_EQ( old_term, s1.raftServer->get_term() );
+
+    // S1 learns the new term from S2's answer to its append.
+    append_msg(s1, "stale");
+    s1.fNet->execReqResp(s2_addr);
+    CHK_GT( s1.raftServer->get_term(), old_term );
+    CHK_FALSE( s1.raftServer->is_leader() );
+    CHK_EQ( -1, s1.raftServer->get_leader() );
+    CHK_NULL( s1.raftServer->open_client_req_stream(1000).get() );
+
+    // Once S1 hears from S3, the stream goes to S3.
+    append_msg(s3, "fresh");
+    for (size_t ii = 0; ii < 5 && s1.raftServer->get_leader() != 3; ++ii) {
+        s3.fNet->execReqResp(s1_addr);
+    }
+    CHK_EQ( 3, s1.raftServer->get_leader() );
+    CHK_NONNULL( s1.raftServer->open_client_req_stream(1000).get() );
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+int follower_opens_no_stream_to_old_leader_test() {
+    // A follower that votes in a newer term must not open a stream to the
+    // previous leader before the new leader contacts it: the previous leader
+    // rejects every request, and the stream carries the new term.
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    uint64_t old_term = s3.raftServer->get_term();
+    CHK_EQ( 1, s3.raftServer->get_leader() );
+    CHK_NONNULL( s3.raftServer->open_client_req_stream(1000).get() );
+
+    // S1 hands leadership to S2, and S3 votes for S2.
+    s1.raftServer->yield_leadership(false, 2);
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    s1.fNet->execReqResp();
+    s1.fNet->execReqResp();
+    CHK_FALSE( s1.raftServer->is_leader() );
+    s2.fNet->execReqResp(s3_addr);
+    CHK_TRUE( s2.raftServer->is_leader() );
+    CHK_GT( s3.raftServer->get_term(), old_term );
+    CHK_EQ( s2.raftServer->get_term(), s3.raftServer->get_term() );
+
+    CHK_EQ( -1, s3.raftServer->get_leader() );
+    CHK_NULL( s3.raftServer->open_client_req_stream(1000).get() );
+
+    // Once S3 hears from S2, the stream goes to S2.
+    for (size_t ii = 0; ii < 5 && s3.raftServer->get_leader() != 2; ++ii) {
+        s2.fNet->execReqResp(s3_addr);
+    }
+    CHK_EQ( 2, s3.raftServer->get_leader() );
+    CHK_NONNULL( s3.raftServer->open_client_req_stream(1000).get() );
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+int candidate_clears_old_leader_before_new_term_test() {
+    // A candidate must not know the previous leader once it is in the new
+    // term: a stream opened then would carry the new term to a server that
+    // rejects every request.
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    CHK_EQ( 1, s2.raftServer->get_leader() );
+    int32 leader_at_term_change = 0;
+    s2.raftServer->set_inc_term_func([&](ulong cur_term) {
+        leader_at_term_change = s2.raftServer->get_leader();
+        return cur_term + 1;
+    });
+
+    // S1 hands leadership to S2.
+    s1.raftServer->yield_leadership(false, 2);
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    s1.fNet->execReqResp();
+    s1.fNet->execReqResp();
+    s2.fNet->execReqResp(s3_addr);
+    CHK_TRUE( s2.raftServer->is_leader() );
+    CHK_EQ( -1, leader_at_term_change );
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+int follower_knows_leader_from_snapshot_test() {
+    // A follower that learns the new term from a snapshot chunk must know its
+    // sender as the leader, so it can forward requests during the transfer.
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    for (RaftPkg* pp: pkgs) {
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        pp->raftServer->update_params(param);
+    }
+    uint64_t old_term = s3.raftServer->get_term();
+    uint64_t s3_last_idx = s3.raftServer->get_last_log_idx();
+
+    // S1 and S2 move past S3, and S1 compacts the entries S3 lacks.
+    for (size_t ii = 0; ii < 20; ++ii) {
+        ptr<buffer> msg = buffer::alloc(8);
+        msg->put("behind");
+        s1.raftServer->append_entries( {msg} );
+        s1.fNet->execReqResp(s2_addr);
+        s1.fNet->execReqResp(s2_addr);
+        s1.fNet->makeReqFailAll(s3_addr);
+    }
+    CHK_Z( wait_for_sm_exec({&s1, &s2}, COMMIT_TIMEOUT_SEC) );
+    CHK_EQ( s3_last_idx, s3.raftServer->get_last_log_idx() );
+    CHK_GT( s1.raftServer->get_log_store()->start_index(), s3_last_idx + 1 );
+
+    // S2 re-elects S1 in a new term; S3 hears nothing of it.
+    s1.raftServer->yield_leadership(true);
+    s2.fTimer->invoke( timer_task_type::election_timer );
+    s2.fNet->makeReqFailAll(s1_addr);
+    s2.fNet->makeReqFailAll(s3_addr);
+    s1.fTimer->invoke( timer_task_type::election_timer );
+    s1.fNet->execReqResp(s2_addr);
+    s1.fNet->execReqResp(s2_addr);
+    CHK_TRUE( s1.raftServer->is_leader() );
+    CHK_GT( s1.raftServer->get_term(), old_term );
+    CHK_EQ( old_term, s3.raftServer->get_term() );
+    s1.fNet->makeReqFailAll(s3_addr);
+
+    // The first request S3 gets in the new term is a snapshot chunk.
+    bool delivered_snapshot = false;
+    for (size_t ii = 0; ii < 10 && !delivered_snapshot; ++ii) {
+        s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+        ptr<req_msg> req = s1.fNet->getFirstPendingReq(s3_addr);
+        if (!req) continue;
+        delivered_snapshot =
+            req->get_type() == msg_type::install_snapshot_request;
+        CHK_TRUE( s1.fNet->execReqResp(s3_addr) );
+    }
+    CHK_TRUE( delivered_snapshot );
+    CHK_EQ( s1.raftServer->get_term(), s3.raftServer->get_term() );
+
+    CHK_EQ( 1, s3.raftServer->get_leader() );
+    ptr<client_req_stream> stream = s3.raftServer->open_client_req_stream(1000);
+    CHK_NONNULL( stream.get() );
+    CHK_EQ( s3.raftServer->get_term(), stream->get_term() );
+    stream.reset();
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+int reconnect_request_without_leader_test() {
+    // Between voting in a new term and the new leader's first append, a
+    // follower knows no leader; a reconnect request then must not end the
+    // process.
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    // S1 hands leadership to S2, and S3 votes for S2.
+    s1.raftServer->yield_leadership(false, 2);
+    s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    s1.fNet->execReqResp();
+    s1.fNet->execReqResp();
+    s2.fNet->execReqResp(s3_addr);
+    CHK_TRUE( s2.raftServer->is_leader() );
+    CHK_EQ( -1, s3.raftServer->get_leader() );
+
+    s3.raftServer->send_reconnect_request();
+
+    // S3 still follows S2 once it hears from it.
+    for (size_t ii = 0; ii < 5 && s3.raftServer->get_leader() != 2; ++ii) {
+        s2.fNet->execReqResp(s3_addr);
+    }
+    CHK_EQ( 2, s3.raftServer->get_leader() );
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+int follower_knows_leader_from_mismatched_append_test() {
+    // An append of the current term comes from its leader even when this
+    // follower lacks the entry before it, so it must know the sender as the
+    // leader and can forward requests while it catches up.
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    uint64_t term = s3.raftServer->get_term() + 1;
+    uint64_t last_idx = s3.raftServer->get_last_log_idx();
+
+    // S2, the leader of a new term, has entries that S3 lacks.
+    ptr<req_msg> req = cs_new<req_msg>
+        ( term, msg_type::append_entries_request, 2, 3,
+          term, last_idx + 5, s3.raftServer->get_committed_log_idx() );
+    CHK_FALSE( s3.fNet->gotMsg(req)->get_accepted() );
+    CHK_EQ( term, s3.raftServer->get_term() );
+    CHK_EQ( 2, s3.raftServer->get_leader() );
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+int rejected_snapshot_does_not_set_leader_test() {
+    // A snapshot request that this server rejects, malformed or from a leader
+    // it refused, must not make its sender the leader.
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    uint64_t term = s3.raftServer->get_term() + 1;
+    uint64_t committed = s3.raftServer->get_committed_log_idx();
+    CHK_GT( committed, 0 );
+    auto message = [] {
+        ptr<buffer> data = buffer::alloc(2);
+        data->put("a");
+        return data;
+    };
+
+    // S2 claims a new term and tries to roll back S3's committed log: S3
+    // refuses S2 for that whole term.
+    ptr<req_msg> conflicting = cs_new<req_msg>
+        ( term, msg_type::append_entries_request, 2, 3, 0, 0, 0 );
+    conflicting->log_entries().push_back( cs_new<log_entry>(term, message()) );
+    CHK_FALSE( s3.fNet->gotMsg(conflicting)->get_accepted() );
+    CHK_EQ( term, s3.raftServer->get_term() );
+    CHK_EQ( -1, s3.raftServer->get_leader() );
+
+    // A snapshot request without a chunk is rejected.
+    ptr<req_msg> malformed = cs_new<req_msg>
+        ( term, msg_type::install_snapshot_request, 2, 3,
+          term, committed + 1, committed + 1 );
+    CHK_FALSE( s3.fNet->gotMsg(malformed)->get_accepted() );
+    CHK_EQ( -1, s3.raftServer->get_leader() );
+
+    // A valid chunk from the refused leader.
+    ptr<cluster_config> config =
+        cluster_config::deserialize( *s3.sMgr->load_config()->serialize() );
+    ptr<snapshot> snp = cs_new<snapshot>
+        ( committed + 1, term, config, 0, snapshot::logical_object );
+    ptr<buffer> meta = buffer::alloc(16);
+    buffer_serializer bs(meta);
+    bs.put_u64(1);
+    bs.put_u64(committed + 1);
+    snapshot_sync_req chunk(snp, 0, meta, false);
+    ptr<req_msg> refused = cs_new<req_msg>
+        ( term, msg_type::install_snapshot_request, 2, 3,
+          term, committed + 1, committed + 1 );
+    refused->log_entries().push_back
+        ( cs_new<log_entry>(term, chunk.serialize(), log_val_type::snp_sync_req) );
+    s3.fNet->gotMsg(refused);
+    CHK_EQ( -1, s3.raftServer->get_leader() );
+    CHK_NULL( s3.raftServer->open_client_req_stream(1000).get() );
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+int leader_missing_from_config_test() {
+    // A follower can know a leader that its config does not have yet, e.g. a
+    // new member that sends it a snapshot. Forwarding to that leader and
+    // reconnecting to it must fail cleanly.
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    uint64_t term = s3.raftServer->get_term() + 1;
+    uint64_t committed = s3.raftServer->get_committed_log_idx();
+
+    // The first chunk of a snapshot from S4, whose config has S4.
+    ptr<cluster_config> config =
+        cluster_config::deserialize( *s3.sMgr->load_config()->serialize() );
+    config->get_servers().push_back( cs_new<srv_config>(4, "S4") );
+    ptr<snapshot> snp = cs_new<snapshot>
+        ( committed + 1, term, config, 0, snapshot::logical_object );
+    ptr<buffer> meta = buffer::alloc(16);
+    buffer_serializer bs(meta);
+    bs.put_u64(1);
+    bs.put_u64(committed + 1);
+    snapshot_sync_req chunk(snp, 0, meta, false);
+    ptr<req_msg> req = cs_new<req_msg>
+        ( term, msg_type::install_snapshot_request, 4, 3,
+          term, committed + 1, committed + 1 );
+    req->log_entries().push_back
+        ( cs_new<log_entry>(term, chunk.serialize(), log_val_type::snp_sync_req) );
+    CHK_TRUE( s3.fNet->gotMsg(req)->get_accepted() );
+    CHK_EQ( 4, s3.raftServer->get_leader() );
+    CHK_NULL( s3.raftServer->get_config()->get_server(4).get() );
+
+    s3.raftServer->send_reconnect_request();
+
+    raft_params param = s3.raftServer->get_current_params();
+    param.return_method_ = raft_params::async_handler;
+    param.auto_forwarding_ = true;
+    s3.raftServer->update_params(param);
+    ptr<buffer> msg = buffer::alloc(8);
+    msg->put("forward");
+    ptr<raft_result> ret = s3.raftServer->append_entries( {msg} );
+    CHK_EQ( cmd_result_code::NOT_LEADER, ret->get_result_code() );
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+int declined_snapshot_does_not_set_leader_test() {
+    // A snapshot chunk that this server cannot decode, or that its state
+    // machine declines, must not make its sender the leader of the new term.
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    uint64_t term = s3.raftServer->get_term() + 1;
+    uint64_t committed = s3.raftServer->get_committed_log_idx();
+
+    // A chunk whose payload is cut short.
+    ptr<buffer> truncated_payload = buffer::alloc(1);
+    truncated_payload->put( (byte)snapshot::logical_object );
+    truncated_payload->pos(0);
+    ptr<req_msg> truncated = cs_new<req_msg>
+        ( term, msg_type::install_snapshot_request, 2, 3,
+          term, committed + 1, committed + 1 );
+    truncated->log_entries().push_back
+        ( cs_new<log_entry>(term, truncated_payload, log_val_type::snp_sync_req) );
+    try {
+        s3.fNet->gotMsg(truncated);
+    } catch (...) {
+    }
+    CHK_EQ( term, s3.raftServer->get_term() );
+    CHK_EQ( -1, s3.raftServer->get_leader() );
+
+    // A valid chunk that the state machine declines.
+    s3.ctx->set_cb_func([](cb_func::Type type, cb_func::Param*) {
+        return type == cb_func::SaveSnapshot ? cb_func::ReturnNull : cb_func::Ok;
+    });
+    ptr<cluster_config> config =
+        cluster_config::deserialize( *s3.sMgr->load_config()->serialize() );
+    ptr<snapshot> snp = cs_new<snapshot>
+        ( committed + 1, term, config, 0, snapshot::logical_object );
+    ptr<buffer> meta = buffer::alloc(16);
+    buffer_serializer bs(meta);
+    bs.put_u64(1);
+    bs.put_u64(committed + 1);
+    snapshot_sync_req chunk(snp, 0, meta, false);
+    ptr<req_msg> declined = cs_new<req_msg>
+        ( term, msg_type::install_snapshot_request, 2, 3,
+          term, committed + 1, committed + 1 );
+    declined->log_entries().push_back
+        ( cs_new<log_entry>(term, chunk.serialize(), log_val_type::snp_sync_req) );
+    CHK_FALSE( s3.fNet->gotMsg(declined)->get_accepted() );
+    CHK_EQ( -1, s3.raftServer->get_leader() );
+    CHK_NULL( s3.raftServer->open_client_req_stream(1000).get() );
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+int snapshot_of_earlier_term_does_not_set_leader_test() {
+    // A snapshot chunk handled while this server moves to a newer term, as
+    // when a vote arrives while it waits for the state machine to pause, must
+    // not leave the sender of the earlier term as leader.
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    uint64_t term = s3.raftServer->get_term();
+    uint64_t committed = s3.raftServer->get_committed_log_idx();
+
+    ptr<req_msg> vote = cs_new<req_msg>
+        ( term + 1, msg_type::request_vote_request, 2, 3,
+          term, s3.raftServer->get_last_log_idx(), committed );
+    s3.ctx->set_cb_func([&](cb_func::Type type, cb_func::Param*) {
+        if (type == cb_func::SaveSnapshot) s3.fNet->gotMsg(vote);
+        return cb_func::Ok;
+    });
+
+    ptr<cluster_config> config =
+        cluster_config::deserialize( *s3.sMgr->load_config()->serialize() );
+    ptr<snapshot> snp = cs_new<snapshot>
+        ( committed + 1, term, config, 0, snapshot::logical_object );
+    ptr<buffer> meta = buffer::alloc(16);
+    buffer_serializer bs(meta);
+    bs.put_u64(1);
+    bs.put_u64(committed + 1);
+    snapshot_sync_req chunk(snp, 0, meta, false);
+    ptr<req_msg> req = cs_new<req_msg>
+        ( term, msg_type::install_snapshot_request, 1, 3,
+          term, committed + 1, committed + 1 );
+    req->log_entries().push_back
+        ( cs_new<log_entry>(term, chunk.serialize(), log_val_type::snp_sync_req) );
+    s3.fNet->gotMsg(req);
+    CHK_EQ( term + 1, s3.raftServer->get_term() );
+    CHK_EQ( -1, s3.raftServer->get_leader() );
+    CHK_NULL( s3.raftServer->open_client_req_stream(1000).get() );
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+int snapshot_restart_does_not_set_leader_test() {
+    // A snapshot chunk that the state machine asks the sender to send again
+    // from the start was not saved, so it must not make its sender the leader.
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    struct RestartingSm : TestSm {
+        using TestSm::TestSm;
+        void save_logical_snp_obj(snapshot&, ulong& obj_id, buffer&, bool, bool) override {
+            obj_id = 0;
+        }
+    };
+    auto init_cb = [&](RaftPkg* pp) {
+        if (pp != &s3) return;
+        pp->sm = cs_new<RestartingSm>( f_base->getLogger() );
+        pp->ctx->state_machine_ = pp->sm;
+    };
+    CHK_Z( launch_servers( pkgs, nullptr, false, cb_default, init_cb ) );
+    CHK_Z( make_group( pkgs ) );
+
+    uint64_t term = s3.raftServer->get_term() + 1;
+    uint64_t committed = s3.raftServer->get_committed_log_idx();
+
+    // A later chunk of a snapshot from S2 in a new term.
+    ptr<cluster_config> config =
+        cluster_config::deserialize( *s3.sMgr->load_config()->serialize() );
+    ptr<snapshot> snp = cs_new<snapshot>
+        ( committed + 1, term, config, 0, snapshot::logical_object );
+    ptr<buffer> data = buffer::alloc(8);
+    data->put("chunk");
+    snapshot_sync_req chunk(snp, 1, data, false);
+    ptr<req_msg> req = cs_new<req_msg>
+        ( term, msg_type::install_snapshot_request, 2, 3,
+          term, committed + 1, committed + 1 );
+    req->log_entries().push_back
+        ( cs_new<log_entry>(term, chunk.serialize(), log_val_type::snp_sync_req) );
+    s3.fNet->gotMsg(req);
+    CHK_EQ( term, s3.raftServer->get_term() );
+    CHK_EQ( -1, s3.raftServer->get_leader() );
+    CHK_NULL( s3.raftServer->open_client_req_stream(1000).get() );
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+int refused_snapshot_leader_gets_no_stream_test() {
+    // A follower that knows its leader from a snapshot and then refuses it for
+    // trying to roll back committed logs must not open a stream to it: that
+    // leader is invalid for the whole term.
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    // S2 restarts, so it knows no leader, and catches up through a snapshot.
+    s2.raftServer->shutdown();
+    s2.restartServer();
+    s2.fNet->listen(s2.raftServer);
+    CHK_EQ( -1, s2.raftServer->get_leader() );
+
+    uint64_t term = s1.raftServer->get_term();
+    uint64_t snp_idx = s2.raftServer->get_last_log_idx() + 1;
+    ptr<snapshot> snp = cs_new<snapshot>
+        ( snp_idx, term, s2.raftServer->get_config(), 0, snapshot::logical_object );
+    ptr<buffer> meta = buffer::alloc(16);
+    buffer_serializer bs(meta);
+    bs.put_u64(0);
+    bs.put_u64(snp_idx);
+    snapshot_sync_req chunk(snp, 0, meta, true);
+    ptr<req_msg> req = cs_new<req_msg>
+        ( term, msg_type::install_snapshot_request, 1, 2, term, snp_idx, snp_idx );
+    req->log_entries().push_back
+        ( cs_new<log_entry>(term, chunk.serialize(), log_val_type::snp_sync_req) );
+    CHK_TRUE( s2.fNet->gotMsg(req)->get_accepted() );
+    CHK_EQ( 1, s2.raftServer->get_leader() );
+
+    // S1 then tries to roll back S2's committed log.
+    ptr<buffer> data = buffer::alloc(2);
+    data->put("a");
+    ptr<req_msg> conflicting = cs_new<req_msg>
+        ( term, msg_type::append_entries_request, 1, 2, 0, 0, 0 );
+    conflicting->log_entries().push_back( cs_new<log_entry>(term, data) );
+    CHK_FALSE( s2.fNet->gotMsg(conflicting)->get_accepted() );
+    CHK_EQ( snp_idx, s2.raftServer->get_committed_log_idx() );
+
+    CHK_NULL( s2.raftServer->open_client_req_stream(1000).get() );
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+int unknown_snapshot_type_does_not_set_leader_test() {
+    // A snapshot chunk of a type this server does not know must not make its
+    // sender the leader.
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+    std::string s3_addr = "S3";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    RaftPkg s3(f_base, 3, s3_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    uint64_t term = s3.raftServer->get_term() + 1;
+    uint64_t committed = s3.raftServer->get_committed_log_idx();
+
+    ptr<cluster_config> config =
+        cluster_config::deserialize( *s3.sMgr->load_config()->serialize() );
+    ptr<snapshot> snp = cs_new<snapshot>
+        ( committed + 1, term, config, 0, snapshot::logical_object );
+    ptr<buffer> meta = buffer::alloc(16);
+    buffer_serializer bs(meta);
+    bs.put_u64(1);
+    bs.put_u64(committed + 1);
+    snapshot_sync_req chunk(snp, 0, meta, false);
+    ptr<buffer> encoded = chunk.serialize();
+    buffer_serializer type_byte(*encoded);
+    type_byte.put_u8(0x7f);
+    ptr<req_msg> req = cs_new<req_msg>
+        ( term, msg_type::install_snapshot_request, 2, 3,
+          term, committed + 1, committed + 1 );
+    req->log_entries().push_back
+        ( cs_new<log_entry>(term, encoded, log_val_type::snp_sync_req) );
+    s3.fNet->gotMsg(req);
+    CHK_EQ( term, s3.raftServer->get_term() );
+    CHK_EQ( -1, s3.raftServer->get_leader() );
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
+int single_object_snapshot_sets_leader_test() {
+    // The next object ID is meaningless after the last object, so a state
+    // machine may leave it at 0. An installed single-object snapshot of the
+    // current term still comes from its leader.
+    reset_log_files();
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+
+    std::string s1_addr = "S1";
+    std::string s2_addr = "S2";
+
+    RaftPkg s1(f_base, 1, s1_addr);
+    RaftPkg s2(f_base, 2, s2_addr);
+    std::vector<RaftPkg*> pkgs = {&s1, &s2};
+
+    struct LastObjectSm : TestSm {
+        using TestSm::TestSm;
+        void save_logical_snp_obj(snapshot& s, ulong& obj_id, buffer& data,
+                                  bool is_first_obj, bool is_last_obj) override {
+            TestSm::save_logical_snp_obj(s, obj_id, data, is_first_obj, is_last_obj);
+            if (is_last_obj) obj_id = 0;
+        }
+    };
+    auto init_cb = [&](RaftPkg* pp) {
+        if (pp != &s2) return;
+        pp->sm = cs_new<LastObjectSm>( f_base->getLogger() );
+        pp->ctx->state_machine_ = pp->sm;
+    };
+    CHK_Z( launch_servers( pkgs, nullptr, false, cb_default, init_cb ) );
+    CHK_Z( make_group( pkgs ) );
+
+    // S2 restarts, so it knows no leader, and catches up through a snapshot
+    // of one object.
+    s2.raftServer->shutdown();
+    s2.restartServer();
+    s2.fNet->listen(s2.raftServer);
+    CHK_EQ( -1, s2.raftServer->get_leader() );
+
+    uint64_t term = s1.raftServer->get_term();
+    uint64_t snp_idx = s2.raftServer->get_last_log_idx() + 1;
+    ptr<snapshot> snp = cs_new<snapshot>
+        ( snp_idx, term, s2.raftServer->get_config(), 0, snapshot::logical_object );
+    ptr<buffer> meta = buffer::alloc(16);
+    buffer_serializer bs(meta);
+    bs.put_u64(0);
+    bs.put_u64(snp_idx);
+    snapshot_sync_req chunk(snp, 0, meta, true);
+    ptr<req_msg> req = cs_new<req_msg>
+        ( term, msg_type::install_snapshot_request, 1, 2, term, snp_idx, snp_idx );
+    req->log_entries().push_back
+        ( cs_new<log_entry>(term, chunk.serialize(), log_val_type::snp_sync_req) );
+    s2.fNet->gotMsg(req);
+    CHK_EQ( snp_idx, s2.raftServer->get_committed_log_idx() );
+    CHK_EQ( 1, s2.raftServer->get_leader() );
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+
+    f_base->destroy();
+
+    return 0;
+}
+
 }  // namespace leader_election_test;
 using namespace leader_election_test;
 
@@ -2534,6 +3358,48 @@ int main(int argc, char** argv) {
 
     ts.doTest( "new leader ignores earlier term match test",
                new_leader_ignores_earlier_term_match_test );
+
+    ts.doTest( "old leader opens no stream to itself test",
+               old_leader_opens_no_stream_to_itself_test );
+
+    ts.doTest( "follower opens no stream to old leader test",
+               follower_opens_no_stream_to_old_leader_test );
+
+    ts.doTest( "candidate clears old leader before new term test",
+               candidate_clears_old_leader_before_new_term_test );
+
+    ts.doTest( "follower knows leader from snapshot test",
+               follower_knows_leader_from_snapshot_test );
+
+    ts.doTest( "reconnect request without leader test",
+               reconnect_request_without_leader_test );
+
+    ts.doTest( "follower knows leader from mismatched append test",
+               follower_knows_leader_from_mismatched_append_test );
+
+    ts.doTest( "rejected snapshot does not set leader test",
+               rejected_snapshot_does_not_set_leader_test );
+
+    ts.doTest( "leader missing from config test",
+               leader_missing_from_config_test );
+
+    ts.doTest( "declined snapshot does not set leader test",
+               declined_snapshot_does_not_set_leader_test );
+
+    ts.doTest( "snapshot of earlier term does not set leader test",
+               snapshot_of_earlier_term_does_not_set_leader_test );
+
+    ts.doTest( "snapshot restart does not set leader test",
+               snapshot_restart_does_not_set_leader_test );
+
+    ts.doTest( "refused snapshot leader gets no stream test",
+               refused_snapshot_leader_gets_no_stream_test );
+
+    ts.doTest( "unknown snapshot type does not set leader test",
+               unknown_snapshot_type_does_not_set_leader_test );
+
+    ts.doTest( "single object snapshot sets leader test",
+               single_object_snapshot_sets_leader_test );
 
     ts.doTest( "stale pre-vote response test",
                stale_prevote_resp_test,

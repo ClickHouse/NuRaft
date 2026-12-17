@@ -2043,7 +2043,9 @@ bool raft_server::update_term(ulong term) {
             //   and change `role_` first before setting the term.
             std::lock_guard<std::recursive_mutex> ll(cli_lock_);
             role_ = srv_role::follower;
-            if (leader_ == id_) leader_ = -1;
+            // The leader of the new term is unknown until it contacts this
+            // server. Cleared before the term, like `role_`.
+            leader_ = -1;
             state_->set_term(term);
         }
         state_->allow_election_timer(true);

@@ -2195,9 +2195,9 @@ protected:
      * term started is cancelled, unless a committed config has removed this
      * server. Set only by a refused append, so never while a snapshot is
      * received. Kept only in memory, so it is lost at a restart.
-     * 0 if there is none. Accessed only under `lock_`.
+     * 0 if there is none.
      */
-    ulong rejected_leader_term_;
+    std::atomic<ulong> rejected_leader_term_;
 
     /**
      * Term of the leave request that started the `steps_to_down_` countdown,
