@@ -48,6 +48,12 @@ $ sudo apt-get install cmake openssl libssl-dev libz-dev
 $ brew install cmake
 $ brew install openssl
 ```
+
+* FreeBSD (OpenSSL and zlib are in the base system)
+```sh
+# pkg install cmake bash
+```
+
 * Windows
     * Download and install [CMake](https://cmake.org/download/).
     * Currently, we do not support SSL for Windows.
@@ -62,7 +68,7 @@ $ git submodule update --init
 
 ##### Other ways to fetch:
 
-* Linux & OSX: using the bash script
+* Linux, OSX & FreeBSD: using the bash script
 
 ```sh
 $ ./prepare.sh
@@ -77,7 +83,7 @@ C:\NuRaft> git clone https://github.com/chriskohlhoff/asio -b asio-1-24-0
 
 #### 3. Build static library, tests, and examples: ####
 
-* Linux & OSX
+* Linux, OSX & FreeBSD
 ```sh
 $ mkdir build
 $ cd build
@@ -136,6 +142,7 @@ Supported Platforms
 -------------------
 * Linux, OSX (extensively tested and widely used)
 * Windows (built with MSVC 2019, limited testing)
+* FreeBSD (built with Clang, limited testing)
 
 
 Contributing to This Project
