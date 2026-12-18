@@ -6930,6 +6930,102 @@ int global_commit_worker_drops_stopped_server_test() {
     return 0;
 }
 
+// A global commit worker drops a commit request when another thread holds
+// `commit_lock_`. The holder must request the commit after releasing it.
+// `holder` 0: the other worker, at the end of its pass (2 workers);
+// 1: `create_snapshot` that serializes commits (1 worker).
+int global_commit_worker_dropped_request_test(size_t holder) {
+    reset_log_files();
+    nuraft_global_config g_config;
+    g_config.num_commit_threads_ = holder == 0 ? 2 : 1;
+    nuraft_global_mgr::init(g_config);
+    ptr<FakeNetworkBase> f_base = cs_new<FakeNetworkBase>();
+    RaftPkg s1(f_base, 1, "S1");
+    // A single-node cluster on the same workers, to fence them.
+    RaftPkg s2(f_base, 2, "S2");
+
+    std::atomic<bool> hook_armed(holder == 0);
+    std::atomic<bool> in_hook(false);
+    EventAwaiter ea_in_hook;
+    EventAwaiter ea_release;
+    std::thread snapshot_thread;
+    std::atomic<ulong> snp_idx(0);
+
+    auto hold = [&](cb_func::Type t, cb_func::Param* p) -> cb_func::ReturnCode {
+        cb_func::Type hold_type = holder == 0
+                                  ? cb_func::Type::InitialBatchCommited
+                                  : cb_func::Type::SnapshotCreationBegin;
+        if (t == hold_type && hook_armed.exchange(false)) {
+            in_hook = true;
+            ea_in_hook.invoke();
+            ea_release.wait_ms(2 * COMMIT_TIMEOUT_SEC * 1000);
+        }
+        return cb_default(t, p);
+    };
+
+    TestSuite::GcFunc teardown([&]() {
+        ea_release.invoke();
+        if (snapshot_thread.joinable()) snapshot_thread.join();
+        if (s1.raftServer) s1.raftServer->shutdown();
+        if (s2.raftServer) s2.raftServer->shutdown();
+        f_base->destroy();
+        nuraft_global_mgr::shutdown();
+    });
+
+    // The default blocking return would wait in `append_one` for a commit
+    // that, without the fix, never happens.
+    auto set_async = [](RaftPkg& pkg) {
+        raft_params param = pkg.raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        pkg.raftServer->update_params(param);
+    };
+
+    CHK_Z( launch_servers( {&s2} ) );
+    CHK_Z( wait_for_sm_exec({&s2}, COMMIT_TIMEOUT_SEC) );
+    CHK_TRUE( s2.raftServer->is_leader() );
+    set_async(s2);
+
+    CHK_Z( launch_servers( {&s1}, nullptr, false, hold ) );
+    if (holder == 0) {
+        // A worker holds `commit_lock_` at the end of S1's first pass.
+        ea_in_hook.wait_ms(COMMIT_TIMEOUT_SEC * 1000);
+        CHK_TRUE( in_hook );
+        CHK_TRUE( s1.raftServer->is_leader() );
+        set_async(s1);
+    } else {
+        CHK_Z( wait_for_sm_exec({&s1}, COMMIT_TIMEOUT_SEC) );
+        CHK_TRUE( s1.raftServer->is_leader() );
+        set_async(s1);
+        CHK_TRUE( append_one(s1, 4)->get_accepted() );
+        CHK_Z( wait_for_sm_exec({&s1}, COMMIT_TIMEOUT_SEC) );
+        snapshot_thread = std::thread([&]() {
+            hook_armed = true;
+            raft_server::create_snapshot_options opt;
+            opt.serialize_commit_ = true;
+            snp_idx = s1.raftServer->create_snapshot(opt);
+        });
+        ea_in_hook.wait_ms(COMMIT_TIMEOUT_SEC * 1000);
+        CHK_TRUE( in_hook );
+    }
+
+    // The free worker takes this request and cannot get the lock.
+    CHK_TRUE( append_one(s1, 4)->get_accepted() );
+    CHK_GT( s1.raftServer->get_target_committed_log_idx(),
+            s1.raftServer->get_committed_log_idx() );
+    // With one free worker, S2's commit runs after that request.
+    CHK_TRUE( append_one(s2, 4)->get_accepted() );
+    CHK_Z( wait_for_sm_exec({&s2}, COMMIT_TIMEOUT_SEC) );
+
+    ea_release.invoke();
+    if (holder == 1) {
+        snapshot_thread.join();
+        CHK_GT( snp_idx.load(), (ulong)0 );
+    }
+    // The holder requests the commit after releasing the lock.
+    CHK_Z( wait_for_sm_exec({&s1}, COMMIT_TIMEOUT_SEC) );
+    return 0;
+}
+
 // `mode` 0: the voters report last; 1: the leader applies last;
 // 2: the leader applies last and two state machines are the quorum;
 // 3: as 2, but S3 does not apply the entry, so S1 and S2 return it;
@@ -8368,6 +8464,10 @@ int main(int argc, char** argv) {
 
     ts.doTest( "global commit worker drops stopped server test",
                global_commit_worker_drops_stopped_server_test );
+
+    ts.doTest( "global commit worker dropped request test",
+               global_commit_worker_dropped_request_test,
+               TestRange<size_t>({0, 1}) );
 
     ts.doTest( "apply config log entry test",
                apply_config_test );
