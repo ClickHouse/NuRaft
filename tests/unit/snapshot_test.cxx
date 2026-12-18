@@ -159,11 +159,13 @@ public:
     }
 };
 
-static ptr<buffer> make_resp_appendix_ctx(uint8_t order) {
-    ptr<buffer> ctx = buffer::alloc(2);
+static ptr<buffer> make_resp_appendix_ctx(uint8_t order,
+                                         uint64_t config_idx = 0) {
+    ptr<buffer> ctx = buffer::alloc(config_idx ? 10 : 2);
     buffer_serializer bs(*ctx);
     bs.put_u8(0);
     bs.put_u8(order);
+    if (config_idx) bs.put_u64(config_idx);
     return ctx;
 }
 
@@ -840,6 +842,179 @@ int snapshot_receiver_waits_for_vote_rule_test(int kind) {
         CHK_GT( y_idx, s1.raftServer->get_target_committed_log_idx() );
         s1.fTimer->invoke( timer_task_type::heartbeat_timer );
         CHK_GT( y_idx, s1.raftServer->get_target_committed_log_idx() );
+    }
+
+    s1.fNet->makeReqFailAll(s2.myEndpoint);
+
+    return 0;
+}
+
+// S2's connection is replaced, then S2 needs a snapshot: its log is behind S1's
+// log start (kind 0), or it restarted while receiving one (kind 1). S2 reports
+// in the append it rejects, so S1 leaves it out during the transfer. Kind 2 is
+// kind 0 with S2 tracking without the option: S1 never leaves it out.
+int snapshot_receiver_reports_in_rejected_append_test(int kind) {
+    FakeCluster c(2);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    for (RaftPkg* pp: pkgs) {
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        if (pp == &s1 || kind != 2) {
+            param.exclude_snp_receiver_from_quorum_ = true;
+        } else {
+            param.track_peers_sm_commit_idx_ = true;
+        }
+        pp->raftServer->update_params(param);
+    }
+
+    CHK_Z( append_and_replicate(s1, pkgs, 0, 6) );
+    CHK_NONNULL( s1.fNet->getLastSnapshot(s1.raftServer.get()).get() );
+    CHK_GT( drain_peer(s1, s2.myEndpoint, 10), -1 );
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    // S2 reports that it applied S1's config.
+    if (!s1.fNet->getNumPendingReqs(s2.myEndpoint)) {
+        s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    }
+    CHK_TRUE( s1.fNet->execReqResp(s2.myEndpoint) );
+    ptr<peer> p2 = s1.fNet->getPeer(s1.raftServer.get(), 2);
+    ulong config_idx = s1.raftServer->get_config()->get_log_idx();
+    if (kind == 2) {
+        CHK_Z( p2->get_reported_config_idx() );
+    } else {
+        CHK_EQ( config_idx, p2->get_reported_config_idx() );
+    }
+
+    auto restart_s2 = [&]() {
+        raft_params params = s2.raftServer->get_current_params();
+        s2.raftServer->shutdown();
+        raft_server::init_options opt(false, true, true);
+        opt.raft_callback_ = cb_default;
+        s2.restartServer(&params, opt);
+        s2.fNet->listen(s2.raftServer);
+    };
+
+    raft_params s1_params = s1.raftServer->get_current_params();
+    int32 commit_quorum = s1_params.custom_commit_quorum_size_;
+    s1_params.custom_commit_quorum_size_ = 1;
+
+    if (kind == 1) {
+        // S1 commits alone while its request to S2 is in flight, until its
+        // snapshot is newer than the commit of S2. S2 accepts the request,
+        // then S1 sends it that snapshot.
+        s1.raftServer->update_params(s1_params);
+        for (size_t ii = 0; ii < 5; ++ii) {
+            if ( s1.fNet->getLastSnapshot(s1.raftServer.get())
+                     ->get_last_log_idx() >
+                 s2.raftServer->get_committed_log_idx() ) {
+                break;
+            }
+            CHK_TRUE( append_one(s1)->get_accepted() );
+            CHK_Z( wait_for_sm_exec({&s1}, COMMIT_TIMEOUT_SEC) );
+        }
+        CHK_GT( s1.fNet->getLastSnapshot(s1.raftServer.get())
+                    ->get_last_log_idx(),
+                s2.raftServer->get_committed_log_idx() );
+        s1_params.custom_commit_quorum_size_ = commit_quorum;
+        s1.raftServer->update_params(s1_params);
+        CHK_EQ( 1, s1.fNet->getNumPendingReqs(s2.myEndpoint) );
+        CHK_TRUE( s1.fNet->execReqResp(s2.myEndpoint) );
+        CHK_EQ( config_idx, p2->get_reported_config_idx() );
+        CHK_TRUE( s1.fNet->hasPeerSnapshotSyncCtx(s1.raftServer.get(),
+                                                  s2.myId) );
+        CHK_TRUE( s1.fNet->execReqResp(s2.myEndpoint) );
+        CHK_TRUE( s2.raftServer->is_receiving_snapshot() );
+        CHK_TRUE( append_one(s1)->get_accepted() );
+        ulong x_idx = s1.raftServer->get_last_log_idx();
+        CHK_GTEQ( s1.raftServer->get_target_committed_log_idx(), x_idx );
+
+        s1.fNet->makeReqFailAll(s2.myEndpoint);
+        restart_s2();
+        CHK_TRUE( s2.raftServer->is_receiving_snapshot() );
+        CHK_Z( p2->get_reported_config_idx() );
+        CHK_TRUE( s1.fNet->hasPeerSnapshotSyncCtx(s1.raftServer.get(),
+                                                  s2.myId) );
+        CHK_TRUE( append_one(s1)->get_accepted() );
+        ulong y_idx = s1.raftServer->get_last_log_idx();
+        CHK_GT( y_idx, s1.raftServer->get_target_committed_log_idx() );
+
+        // S2 rejects the first append on the new connection.
+        if (!s1.fNet->getNumPendingReqs(s2.myEndpoint)) {
+            s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+        }
+        ptr<req_msg> req = s1.fNet->getFirstPendingReq(s2.myEndpoint);
+        CHK_NONNULL( req.get() );
+        CHK_EQ( (int)msg_type::append_entries_request, (int)req->get_type() );
+        CHK_TRUE( s1.fNet->execReqResp(s2.myEndpoint) );
+        CHK_EQ( config_idx, p2->get_reported_config_idx() );
+
+        CHK_TRUE( append_one(s1)->get_accepted() );
+        ulong z_idx = s1.raftServer->get_last_log_idx();
+        CHK_GTEQ( s1.raftServer->get_target_committed_log_idx(), z_idx );
+
+        s1.fNet->makeReqFailAll(s2.myEndpoint);
+        return 0;
+    }
+
+    // S1 commits alone while its requests to S2 fail, until its log starts
+    // past the log of S2.
+    s1.raftServer->update_params(s1_params);
+    for (size_t ii = 0; ii < 6; ++ii) {
+        CHK_TRUE( append_one(s1)->get_accepted() );
+        s1.fNet->makeReqFailAll(s2.myEndpoint);
+    }
+    CHK_Z( wait_for_sm_exec({&s1}, COMMIT_TIMEOUT_SEC) );
+    CHK_EQ( s1.raftServer->get_last_log_idx(),
+            s1.raftServer->get_committed_log_idx() );
+    s1_params.custom_commit_quorum_size_ = commit_quorum;
+    s1.raftServer->update_params(s1_params);
+
+    restart_s2();
+    CHK_GT( s1.getTestMgr()->load_log_store()->start_index(),
+            s2.raftServer->get_last_log_idx() + 1 );
+    CHK_Z( p2->get_reported_config_idx() );
+    CHK_FALSE( s2.raftServer->is_receiving_snapshot() );
+
+    // S2 rejects the first append on the new connection.
+    if (!s1.fNet->getNumPendingReqs(s2.myEndpoint)) {
+        s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    }
+    ptr<req_msg> req = s1.fNet->getFirstPendingReq(s2.myEndpoint);
+    CHK_NONNULL( req.get() );
+    CHK_EQ( (int)msg_type::append_entries_request, (int)req->get_type() );
+    ulong s2_last = s2.raftServer->get_last_log_idx();
+    CHK_TRUE( s1.fNet->execReqResp(s2.myEndpoint) );
+    CHK_EQ( s2_last, s2.raftServer->get_last_log_idx() );
+    CHK_EQ( s2_last + 1, p2->get_next_log_idx() );
+    if (kind == 0) {
+        CHK_EQ( config_idx, p2->get_reported_config_idx() );
+    } else {
+        CHK_Z( p2->get_reported_config_idx() );
+    }
+
+    for (size_t ii = 0; ii < 3; ++ii) {
+        if (s1.fNet->hasPeerSnapshotSyncCtx(s1.raftServer.get(), s2.myId)) {
+            break;
+        }
+        s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+    }
+    CHK_TRUE( s1.fNet->hasPeerSnapshotSyncCtx(s1.raftServer.get(), s2.myId) );
+    CHK_TRUE( s1.fNet->execReqResp(s2.myEndpoint) );
+    CHK_TRUE( s2.raftServer->is_receiving_snapshot() );
+
+    CHK_TRUE( append_one(s1)->get_accepted() );
+    ulong z_idx = s1.raftServer->get_last_log_idx();
+    if (kind == 0) {
+        CHK_GTEQ( s1.raftServer->get_target_committed_log_idx(), z_idx );
+    } else {
+        CHK_GT( z_idx, s1.raftServer->get_target_committed_log_idx() );
+        s1.fTimer->invoke( timer_task_type::heartbeat_timer );
+        CHK_GT( z_idx, s1.raftServer->get_target_committed_log_idx() );
     }
 
     s1.fNet->makeReqFailAll(s2.myEndpoint);
@@ -3525,7 +3700,9 @@ int snapshot_null_snapshot_join_test() {
     return 0;
 }
 
-int snapshot_append_rejection_compacted_boundary_test() {
+// Kind 1 runs with the snapshot receiver exclusion: S3 reports its config
+// log index in the compacted boundary rejection.
+int snapshot_append_rejection_compacted_boundary_test(int kind) {
     FakeCluster c(3);
     RaftPkg& s1 = c[1];
     RaftPkg& s3 = c[3];
@@ -3542,6 +3719,9 @@ int snapshot_append_rejection_compacted_boundary_test() {
         RaftPkg* pp = entry;
         raft_params param = pp->raftServer->get_current_params();
         param.return_method_ = raft_params::async_handler;
+        if (kind == 1) {
+            param.exclude_snp_receiver_from_quorum_ = true;
+        }
         if (pp->raftServer->get_id() == 3) {
             param.snapshot_distance_ = 5;
             param.reserved_log_items_ = 0;
@@ -3568,6 +3748,12 @@ int snapshot_append_rejection_compacted_boundary_test() {
             boundary_next_idx );
 
     ulong matched_before = 1;
+    ulong config_idx = s1.raftServer->get_config()->get_log_idx();
+    ptr<peer> p3 = s1.fNet->getPeer(s1.raftServer.get(), 3);
+    if (kind == 1) {
+        CHK_TRUE( s1.fNet->forceRecreatePeerRpc(s1.raftServer.get(), 3) );
+        CHK_Z( p3->get_reported_config_idx() );
+    }
     s1.fNet->setPeerNextLogIdx(s1.raftServer.get(), 3, snapshot_idx);
     s1.fNet->setPeerNextLogIdxFloor(s1.raftServer.get(), 3, 0);
     s1.fNet->setPeerMatchedIdx(s1.raftServer.get(), 3, matched_before);
@@ -3577,6 +3763,9 @@ int snapshot_append_rejection_compacted_boundary_test() {
     s1.fTimer->invoke(timer_task_type::heartbeat_timer);
     CHK_TRUE( s1.fNet->delieverReqTo("S3") );
     CHK_TRUE( s1.fNet->handleRespFrom("S3") );
+    if (kind == 1) {
+        CHK_EQ( config_idx, p3->get_reported_config_idx() );
+    }
 
     CHK_EQ( boundary_next_idx,
             s1.fNet->getPeerNextLogIdx(s1.raftServer.get(), 3) );
@@ -5095,6 +5284,55 @@ int append_rejection_unknown_extra_order_probe_reset_test() {
     return 0;
 }
 
+// A rejection reports the config log index only after the orders that carry
+// it, never as the payload of another order.
+int append_rejection_config_report_layout_test(int kind) {
+    const uint8_t orders[] = {2, 3, 1, 255};
+    FakeCluster c(2);
+    RaftPkg& s1 = c[1];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+    for (RaftPkg* pp: pkgs) {
+        raft_params param = pp->raftServer->get_current_params();
+        param.return_method_ = raft_params::async_handler;
+        param.exclude_snp_receiver_from_quorum_ = true;
+        pp->raftServer->update_params(param);
+    }
+    CHK_Z( append_and_replicate(s1, pkgs, 0, 3) );
+    CHK_GT( drain_peer(s1, "S2", 10), -1 );
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+
+    ulong config_idx = s1.raftServer->get_config()->get_log_idx();
+    ptr<peer> p2 = s1.fNet->getPeer(s1.raftServer.get(), 2);
+    CHK_TRUE( s1.fNet->forceRecreatePeerRpc(s1.raftServer.get(), 2) );
+    CHK_Z( p2->get_reported_config_idx() );
+
+    s1.fTimer->invoke(timer_task_type::heartbeat_timer);
+    CHK_TRUE( s1.fNet->delieverReqTo("S2") );
+    ptr<resp_msg> denial = cs_new<resp_msg>(
+        s1.raftServer->get_term(),
+        msg_type::append_entries_response,
+        2,
+        1,
+        s1.raftServer->get_last_log_idx() + 1,
+        false );
+    denial->set_ctx(make_resp_appendix_ctx(orders[kind], config_idx));
+    CHK_TRUE( s1.fNet->replaceLastPendingResp("S2", denial) );
+    CHK_TRUE( s1.fNet->handleRespFrom("S2") );
+
+    if (kind < 2) {
+        CHK_EQ( config_idx, p2->get_reported_config_idx() );
+    } else {
+        CHK_Z( p2->get_reported_config_idx() );
+    }
+
+    s1.fNet->makeReqFailAll("S2");
+
+    return 0;
+}
+
 int append_rejection_short_appendix_test() {
     FakeCluster c(3);
     RaftPkg& s1 = c[1];
@@ -6478,6 +6716,10 @@ int main(int argc, char* argv[]) {
                snapshot_receiver_waits_for_vote_rule_test,
                TestRange<int>({0, 1, 2, 3}) );
 
+    ts.doTest( "snapshot receiver reports in rejected append test",
+               snapshot_receiver_reports_in_rejected_append_test,
+               TestRange<int>({0, 1, 2}) );
+
     ts.doTest( "snapshot new member restart test",
                snapshot_new_member_restart_test );
 
@@ -6549,7 +6791,8 @@ int main(int argc, char* argv[]) {
                snapshot_null_snapshot_join_test );
 
     ts.doTest( "snapshot append rejection compacted boundary test",
-               snapshot_append_rejection_compacted_boundary_test );
+               snapshot_append_rejection_compacted_boundary_test,
+               TestRange<int>({0, 1}) );
 
     ts.doTest( "snapshot stops stream mode test",
                snapshot_stops_stream_mode_test );
@@ -6608,6 +6851,10 @@ int main(int argc, char* argv[]) {
 
     ts.doTest( "append rejection unknown extra order probe reset test",
                append_rejection_unknown_extra_order_probe_reset_test );
+
+    ts.doTest( "append rejection config report layout test",
+               append_rejection_config_report_layout_test,
+               TestRange<int>({0, 1, 2, 3}) );
 
     ts.doTest( "append rejection short appendix test",
                append_rejection_short_appendix_test );
