@@ -445,12 +445,28 @@ ptr<resp_msg> raft_server::handle_install_snapshot_req(req_msg& req, std::unique
         return resp;
     }
     bool sync_declined = false;
-    if (sync_req->get_snapshot().get_last_log_idx() <= quick_commit_index_) {
+    const snapshot& snp = sync_req->get_snapshot();
+    const ulong snp_idx = snp.get_last_log_idx();
+    if (snp_idx <= quick_commit_index_) {
+        const ulong next_idx = resp->get_next_idx();
         p_wn( "received a snapshot (%" PRIu64 ") that is older than "
               "current commit idx (%" PRIu64 "), last log idx %" PRIu64,
-              sync_req->get_snapshot().get_last_log_idx(),
-              quick_commit_index_.load(),
-              log_store_->next_slot() - 1);
+              snp_idx, quick_commit_index_.load(), next_idx - 1);
+
+        // A restart can load the saved snapshot before the install cleared
+        // the flag or reconciled the log and config. Do not clear while an
+        // install is paused in this process or on a matching older prefix.
+        if ( state_->is_receiving_snapshot() &&
+             state_machine_->keeps_received_snapshot_apart() &&
+             !snp_install_pauses_ &&
+             snp_idx == quick_commit_index_ &&
+             snp.get_last_config()->get_log_idx() <= get_config()->get_log_idx() &&
+             snp_idx < next_idx &&
+             term_for_log(snp_idx) == snp.get_last_log_term() ) {
+            state_->set_receiving_snapshot(false);
+            ctx_->state_mgr_->save_state(*state_);
+            p_in("clear receiving snapshot flag");
+        }
         // Put dummy CTX to end the snapshot sync.
         ptr<buffer> done_ctx = buffer::alloc(1);
         done_ctx->pos(0);
@@ -885,8 +901,8 @@ bool raft_server::install_received_snapshot
 
     // let's pause committing in backgroud so it doesn't access logs
     // while they are being compacted
-    guard.unlock();
     snp_install_pauses_++;
+    guard.unlock();
     size_t wait_count = 0;
     while (!wait_for_state_machine_pause(500)) {
         p_in("waiting for state machine pause before applying snapshot: count %zu",

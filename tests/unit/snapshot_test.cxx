@@ -6441,6 +6441,228 @@ int snapshot_config_ignores_misplaced_config_test() {
     return 0;
 }
 
+class StopAfterSaveSm : public TestSm {
+public:
+    raft_server* server = nullptr;
+    ptr<snapshot> saved;
+    bool mid_transfer = false;
+
+    void save_logical_snp_obj(snapshot& s, ulong& obj_id, buffer& data,
+                              bool first, bool last) override {
+        TestSm::save_logical_snp_obj(s, obj_id, data, first, last);
+        if (!saved && (last || (mid_transfer && obj_id == s.get_last_log_idx()))) {
+            saved = snapshot::deserialize(*s.serialize());
+            server->stop_server();
+        }
+    }
+};
+
+// 0: compacted empty log, 1: retained matching log entry, 2: log behind,
+// 3: conflicting suffix, 4: config not restored, 5: in-place save,
+// 6: in-place mid-transfer restart.
+int snapshot_restart_after_save_test(size_t variant) {
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    auto sm = cs_new<StopAfterSaveSm>();
+    const bool retained_match = variant == 1;
+    const bool diverged = variant == 3;
+    const bool should_clear = variant == 0 || variant == 1;
+    sm->setKeepReceivedSnapshotApart(variant < 5);
+    sm->mid_transfer = variant == 6;
+    CHK_Z( launch_servers(c.pkgs, nullptr, false, cb_default, [&](RaftPkg* p) {
+        if (p == &s1) p->sm = p->ctx->state_machine_ = sm;
+    }) );
+    CHK_Z( make_group(c.pkgs) );
+    sm->server = s1.raftServer.get();
+    auto common_config = s1.raftServer->get_config();
+    for (RaftPkg* p: c.pkgs) {
+        raft_params params = p->raftServer->get_current_params();
+        params.return_method_ = raft_params::async_handler;
+        params.snapshot_distance_ = 100;
+        p->raftServer->update_params(params);
+    }
+
+    if (diverged) {
+        for (size_t i = 0; i < 10; ++i) append_test_msg(s1, "old");
+    }
+    s2.fTimer->invoke(timer_task_type::election_timer);
+    c[3].fTimer->invoke(timer_task_type::election_timer);
+    for (size_t i = 0; i < 4; ++i) s2.fNet->execReqResp("S3");
+    CHK_TRUE( s2.raftServer->is_leader() );
+    const ulong leader_term = s2.raftServer->get_term();
+
+    if (retained_match) {
+        s2.fNet->makeReqFailAll("S1");
+        CHK_TRUE( s2.fNet->forceRecreatePeerRpc(s2.raftServer.get(), 1) );
+        s2.fTimer->invoke(timer_task_type::heartbeat_timer);
+        CHK_TRUE( s2.fNet->execReqResp("S1") );
+        s2.fNet->execReqResp("S1");
+    }
+    std::vector<ptr<buffer>> batch;
+    for (size_t i = 0; i < 5; ++i) batch.push_back(make_test_msg("new" + std::to_string(i)));
+    CHK_TRUE( s2.raftServer->append_entries(batch)->get_accepted() );
+    if (retained_match) {
+        // S1 stores matching entries past the upcoming snapshot while its commit stays behind.
+        CHK_TRUE( s2.fNet->delieverReqTo("S1") );
+        s2.fNet->makeReqFailAll("S1");
+        CHK_TRUE( s2.fNet->forceRecreatePeerRpc(s2.raftServer.get(), 1) );
+        // Queue only the first batch to S3 before appending "extra".
+        CHK_TRUE( s2.fNet->execReqResp("S3") );
+        CHK_TRUE( append_test_msg(s2, "extra")->get_accepted() );
+        s2.fNet->setPeerNextLogIdx(s2.raftServer.get(), 1, s2.raftServer->get_last_log_idx());
+        s2.fTimer->invoke(timer_task_type::heartbeat_timer);
+        CHK_TRUE( s2.fNet->delieverReqTo("S1") );
+        s2.fNet->makeReqFailAll("S1");
+        CHK_TRUE( s2.fNet->execReqResp("S3") );
+        CHK_Z( wait_for_sm_exec({&s2}, COMMIT_TIMEOUT_SEC) );
+    } else {
+        for (size_t i = 0; i < 4; ++i) s2.fNet->execReqResp("S3");
+        CHK_Z( wait_for_sm_exec({&s2, &c[3]}, COMMIT_TIMEOUT_SEC) );
+    }
+    const ulong idx = s2.raftServer->create_snapshot();
+    auto log = s1.getTestMgr()->get_inmem_log_store();
+    const ulong next = log->next_slot();
+    if (retained_match) {
+        CHK_GT( next, idx + 1 );
+        CHK_EQ( leader_term, log->term_at(idx) );
+        CHK_SM( s1.raftServer->get_committed_log_idx(), idx );
+    } else if (diverged) {
+        CHK_GT( next, idx + 1 );
+        CHK_NEQ( leader_term, log->term_at(idx) );
+    } else {
+        CHK_SM( next, idx );
+    }
+
+    s2.fNet->makeReqFailAll("S1");
+    CHK_TRUE( s2.fNet->forceRecreatePeerRpc(s2.raftServer.get(), 1) );
+    s2.fNet->setPeerNextLogIdx(s2.raftServer.get(), 1, idx);
+    s2.fTimer->invoke(timer_task_type::heartbeat_timer);
+    for (size_t i = 0; i < 32 && !sm->saved; ++i) {
+        CHK_TRUE( s2.fNet->execReqResp("S1") );
+    }
+    CHK_NONNULL( sm->saved.get() );
+    CHK_Z( sm->getNumSnapshotApplies() );
+    CHK_TRUE( s1.getTestMgr()->read_state()->is_receiving_snapshot() );
+    s1.raftServer->shutdown();
+    CHK_EQ( next, log->next_slot() );
+    if (!sm->mid_transfer) {
+        sm->apply_snapshot(*sm->saved);
+        if (variant != 4) s1.getTestMgr()->save_config(*sm->saved->get_last_config());
+        if (variant == 0 || variant == 4 || variant == 5) {
+            log->compact(idx);
+        }
+    }
+    s1.restartServer();
+    s1.fNet->listen(s1.raftServer);
+    CHK_TRUE( s1.raftServer->is_receiving_snapshot() );
+    const ulong covered = sm->mid_transfer ? idx - 1 : idx;
+    CHK_EQ( covered, s1.raftServer->get_committed_log_idx() );
+    auto before = s1.getTestMgr()->read_state();
+
+    if (should_clear || variant == 2) {
+        // Drive leader S2 to re-offer the snapshot and try a quorum write with S1.
+        c[3].fNet->goesOffline();
+        s2.fNet->makeReqFailAll("S1");
+        CHK_TRUE( s2.fNet->forceRecreatePeerRpc(s2.raftServer.get(), 1) );
+        CHK_TRUE( append_test_msg(s2, "quorum")->get_accepted() );
+        const ulong target = s2.raftServer->get_last_log_idx();
+        for (size_t i = 0; i < 20; ++i) {
+            if (!s2.fNet->getNumPendingReqs("S1")) {
+                s2.fTimer->invoke(timer_task_type::heartbeat_timer);
+            }
+            s2.fNet->execReqResp("S1");
+            s2.fNet->makeReqFailAll("S3");
+            if (should_clear && s1.raftServer->get_committed_log_idx() == target) break;
+        }
+        CHK_Z( wait_for_sm_exec({&s1, &s2}, COMMIT_TIMEOUT_SEC) );
+        CHK_EQ( leader_term, s1.raftServer->get_term() );
+        CHK_EQ( leader_term, s2.raftServer->get_term() );
+        CHK_EQ( should_clear ? target : idx, s2.raftServer->get_committed_log_idx() );
+        CHK_EQ( should_clear ? target : idx, s1.raftServer->get_committed_log_idx() );
+        if (should_clear) {
+            CHK_OK( sm->isSame(*s2.getTestSm()) );
+        } else {
+            CHK_EQ( next, log->next_slot() );
+        }
+    } else {
+        auto req = make_install_snapshot_req(leader_term, 2, 1, covered,
+                                             sm->saved->get_last_log_term(),
+                                             sm->saved->get_last_config());
+        auto resp = s1.fNet->gotMsg(req);
+        CHK_NONNULL( resp.get() );
+        CHK_FALSE( resp->get_accepted() );
+        if (variant == 3) {
+            ulong common = common_config->get_log_idx();
+            auto older = make_install_snapshot_req(leader_term, 2, 1, common,
+                                                   log->term_at(common),
+                                                   common_config);
+            s1.fNet->gotMsg(older);
+        }
+    }
+
+    CHK_EQ( !should_clear, s1.raftServer->is_receiving_snapshot() );
+    auto after = s1.getTestMgr()->read_state();
+    CHK_EQ( !should_clear, after->is_receiving_snapshot() );
+    if (should_clear) CHK_NEQ( before.get(), after.get() );
+    c.shutdown();
+    return 0;
+}
+
+int snapshot_decline_during_paused_install_test() {
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s3 = c[3];
+    auto sm = cs_new<LastObjectRaceSm>();
+    sm->setKeepReceivedSnapshotApart(true);
+    CHK_Z( launch_servers(c.pkgs, nullptr, false, cb_default, [&](RaftPkg* p) {
+        if (p == &s3) p->sm = p->ctx->state_machine_ = sm;
+    }) );
+    CHK_Z( make_group(c.pkgs) );
+    sm->server = s3.raftServer.get();
+    for (RaftPkg* p: c.pkgs) {
+        raft_params params = p->raftServer->get_current_params();
+        params.return_method_ = raft_params::async_handler;
+        params.snapshot_distance_ = 100;
+        p->raftServer->update_params(params);
+    }
+
+    // Hold S3's commit thread at k so install_received_snapshot pauses after
+    // saving a newer snapshot n while quick_commit_index_ and the log are at k.
+    const ulong k = s1.raftServer->get_last_log_idx() + 1;
+    sm->blockIdx = k;
+    CHK_TRUE( append_test_msg(s1, "hold")->get_accepted() );
+    s1.fNet->execReqResp();
+    s1.fNet->execReqResp();
+    sm->commitStarted.wait_ms(LastObjectRaceSm::WAIT_LIMIT_MS);
+    CHK_EQ( k, s3.raftServer->get_target_committed_log_idx() );
+
+    const ulong term = s3.raftServer->get_term();
+    const ulong n = k + 5;
+    auto conf = s3.raftServer->get_config();
+    auto new_req = make_install_snapshot_req(term, 1, 3, n, term, conf);
+    auto old_req = make_install_snapshot_req(term, 1, 3, k, term, conf);
+    sm->saved[n];
+
+    std::thread install_thread([&]() { s3.fNet->gotMsg(new_req); });
+    sm->saved.at(n).wait_ms(LastObjectRaceSm::WAIT_LIMIT_MS);
+
+    auto old_resp = s3.fNet->gotMsg(old_req);
+    const bool live_flag = s3.raftServer->is_receiving_snapshot();
+    const bool saved_flag = s3.getTestMgr()->read_state()->is_receiving_snapshot();
+
+    s3.raftServer->stop_server();
+    sm->releaseCommit.invoke();
+    install_thread.join();
+    CHK_NONNULL( old_resp.get() );
+    CHK_FALSE( old_resp->get_accepted() );
+    CHK_TRUE( live_flag );
+    CHK_TRUE( saved_flag );
+    CHK_TRUE( s3.getTestMgr()->read_state()->is_receiving_snapshot() );
+    c.shutdown();
+    return 0;
+}
+
 } // namespace snapshot_test
 using namespace snapshot_test;
 
@@ -6662,6 +6884,13 @@ int main(int argc, char* argv[]) {
 
     ts.doTest( "snapshot config ignores misplaced config test",
                snapshot_config_ignores_misplaced_config_test );
+
+    ts.doTest( "snapshot restart after save test",
+               snapshot_restart_after_save_test,
+               TestRange<size_t>({0, 1, 2, 3, 4, 5, 6}) );
+
+    ts.doTest( "snapshot decline during paused install test",
+               snapshot_decline_during_paused_install_test );
 
 #ifdef ENABLE_RAFT_STATS
     _msg("raft stats: ENABLED\n");
