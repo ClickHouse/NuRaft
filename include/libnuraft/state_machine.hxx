@@ -236,8 +236,11 @@ public:
      * so that only `apply_snapshot()` replaces that data.
      *
      * If `true`, a follower drops an unfinished snapshot transfer when
-     * the term changes or when it accepts a join request, and accepts logs
-     * from the new leader again.
+     * the term changes or when it accepts a join request.
+     * After a restart it also clears and saves `receiving_snapshot` if
+     * still set when it declines a snapshot at its commit index, provided
+     * the log term matches there, the local config is at least as recent
+     * as the snapshot's and no install is waiting for commits to pause.
      * Otherwise, it accepts no logs until it installs a snapshot.
      *
      * @return `true` if received objects are kept apart.
