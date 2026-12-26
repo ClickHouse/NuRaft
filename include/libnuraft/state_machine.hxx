@@ -206,6 +206,12 @@ public:
      *     As a result of this API call, the next object ID
      *     that reciever wants to get should be set to
      *     this parameter.
+     *     Setting it to 0 for any object but the first
+     *     restarts the transfer from the first object,
+     *     without applying the snapshot. For the last
+     *     object, any other value means the snapshot is
+     *     complete. A snapshot with a single object is
+     *     always applied, whatever the value.
      * @param data Payload of given object.
      * @param is_first_obj `true` if this is the first object.
      * @param is_last_obj `true` if this is the last object.
@@ -223,6 +229,20 @@ public:
      * @returm `true` on success.
      */
     virtual bool apply_snapshot(snapshot& s) = 0;
+
+    /**
+     * Tell if `save_logical_snp_obj()` (or `save_snapshot_data()`) keeps
+     * the received objects apart from the data that `commit()` changes,
+     * so that only `apply_snapshot()` replaces that data.
+     *
+     * If `true`, a follower drops an unfinished snapshot transfer when
+     * the term changes or when it accepts a join request, and accepts logs
+     * from the new leader again.
+     * Otherwise, it accepts no logs until it installs a snapshot.
+     *
+     * @return `true` if received objects are kept apart.
+     */
+    virtual bool keeps_received_snapshot_apart() { return false; }
 
     /**
      * (Deprecated)

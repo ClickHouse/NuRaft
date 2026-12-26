@@ -37,6 +37,7 @@ limitations under the License.
 #include <deque>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -115,6 +116,7 @@ public:
         limits()
             : pre_vote_rejection_limit_(20)
             , warning_limit_(20)
+            , warning_rearm_interval_ms_(60000)
             , response_limit_(20)
             , leadership_limit_(20)
             , reconnect_limit_(50)
@@ -123,6 +125,7 @@ public:
             , busy_connection_limit_(20)
             , full_consensus_leader_limit_(4)
             , full_consensus_follower_limit_(2)
+            , join_snapshot_attempt_limit_(5)
             {}
 
         limits(const limits& src) {
@@ -132,6 +135,7 @@ public:
         limits& operator=(const limits& src) {
             pre_vote_rejection_limit_ = src.pre_vote_rejection_limit_.load();
             warning_limit_ = src.warning_limit_.load();
+            warning_rearm_interval_ms_ = src.warning_rearm_interval_ms_.load();
             response_limit_ = src.response_limit_.load();
             leadership_limit_  = src.leadership_limit_.load();
             reconnect_limit_ = src.reconnect_limit_.load();
@@ -140,6 +144,7 @@ public:
             busy_connection_limit_ = src.busy_connection_limit_.load();
             full_consensus_leader_limit_ = src.full_consensus_leader_limit_.load();
             full_consensus_follower_limit_ = src.full_consensus_follower_limit_.load();
+            join_snapshot_attempt_limit_ = src.join_snapshot_attempt_limit_.load();
             return *this;
         }
 
@@ -153,6 +158,12 @@ public:
          * Max number of warnings before suppressing it.
          */
         std::atomic<int32> warning_limit_;
+
+        /**
+         * At most `warning_limit_` "skipped sending" warnings per peer per
+         * this interval. 0: never refilled, one burst per leadership.
+         */
+        std::atomic<uint64_t> warning_rearm_interval_ms_;
 
         /**
          * If a node is not responding more than this limit,
@@ -213,6 +224,13 @@ public:
          * heartbeat interval).
          */
         std::atomic<int32> full_consensus_follower_limit_;
+
+        /**
+         * A join is abandoned when the snapshot transfer to the joining
+         * server starts over more than this many times without getting
+         * past the most objects that an earlier attempt acknowledged.
+         */
+        std::atomic<int32> join_snapshot_attempt_limit_;
     };
 
     raft_server(context* ctx, const init_options& opt = init_options());
@@ -247,6 +265,19 @@ public:
     /**
      * Add a new server to the current cluster.
      * Only leader will accept this operation.
+     * It is rejected while another membership change is pending, with
+     * `CONFIG_CHANGING`, `SERVER_IS_LEAVING` or `SERVER_IS_JOINING`.
+     * A join ends when the new server refuses it, when its RPCs fail or a
+     * server of another ID answers them, when it has not advanced within its
+     * sync timeout (`snapshot_sync_ctx_timeout_` while the new server needs a
+     * snapshot, else `response_limit_` heartbeats), or when its snapshot
+     * transfer starts over more than `join_snapshot_attempt_limit_` times
+     * without getting further. While a snapshot object is in flight, the
+     * join is not timed, so a new server that stops answering inside an
+     * object keeps the join until the next membership change.
+     * `ServerJoinFailed` is then invoked with the server lock held, on the
+     * thread of the response or timer that ended the join, or inside this
+     * call, on the caller's thread, when this call finds the join stalled.
      * Note that this is an asynchronous task so that needs more network
      * communications. Returning this function does not guarantee
      * adding the server.
@@ -260,6 +291,8 @@ public:
     /**
      * Remove a server from the current cluster.
      * Only leader will accept this operation.
+     * It is rejected while another membership change is pending,
+     * the same as `add_srv`.
      * The same as `add_srv`, this is also an asynchronous task.
      *
      * @param srv_id ID of server to remove.
@@ -287,11 +320,15 @@ public:
      * Flip learner flag of given server.
      * Learner will be excluded from the quorum.
      * Only leader will accept this operation.
+     * It is rejected while another membership change is pending,
+     * the same as `add_srv`.
      * This is also an asynchronous task.
      *
      * @param srv_id ID of the server to set as a learner.
      * @param to If `true`, set the server as a learner, otherwise, clear learner flag.
-     * @return `ret->get_result_code()` will be OK on success.
+     * @return `ret->get_result_code()` is OK and `ret->get_accepted()` is `true`
+     *         on success, also when the flag already has this value (then no
+     *         entry is appended).
      */
     ptr<cmd_result<ptr<buffer>>> flip_learner_flag(int32 srv_id, bool to);
 
@@ -402,8 +439,9 @@ public:
      *     priority to 0, or we're not a leader and broadcast_when_leader_exists = true.
      *     We have sent messages to other peers about priority change but haven't
      *     committed this change.
-     * @return IGNORED If we're not a leader and broadcast_when_leader_exists = false. We
-     *     ignored the request.
+     * @return IGNORED If we're not a leader and broadcast_when_leader_exists = false,
+     *     or we're a leader and `srv_id` is not in the latest config. We ignored
+     *     the request.
      */
     PrioritySetResult set_priority(const int srv_id,
                                    const int new_priority,
@@ -416,6 +454,9 @@ public:
      * - If we're not a leader and a leader exists and auto_forwarding is on -- forward request to the leader.
      * - Doesn't allow to set leader priority to 0, if you want to do it you can do request_leadership first.
      * - Don't broadcast priority change in any case.
+     * - On the leader, returns false and appends nothing if `srv_id` is not in the latest
+     *   (possibly uncommitted) config. A follower forwards the request: in blocking mode it
+     *   returns the leader's decision, in async mode it can return false before the leader answers.
      */
     bool set_priority_v2(const int srv_id,
                          const int new_priority);
@@ -500,6 +541,9 @@ public:
     /**
      * Set custom context to Raft cluster config.
      * It will create a new configuration log and replicate it.
+     * On a server that is not the leader, or during a graceful leadership
+     * handoff, the call is ignored and an error is logged. The caller cannot
+     * see this, so call it on the leader.
      *
      * @param ctx Custom context.
      */
@@ -698,9 +742,13 @@ public:
      * Change on endpoint will not be accepted (should be removed and then re-added).
      * If the server is in new joiner state, it will be rejected.
      * If the server ID does not exist, it will also be rejected.
+     * It is also rejected during a graceful leadership handoff, and while
+     * another membership change is pending, the same as `add_srv`.
+     * A pending change from `set_user_ctx` does not count.
      *
      * @param new_config Server configuration to update.
-     * @return `true` on success, `false` if rejected.
+     * @return `true` if the change is accepted for replication
+     *         (not yet committed), `false` if rejected.
      */
     bool update_srv_config(const srv_config& new_config);
 
@@ -883,6 +931,9 @@ public:
      *                   Otherwise, this function will return immediately, and
      *                   there is a possibility that the state machine execution
      *                   is still happening.
+     *
+     * While a committed config entry that changes the voters waits for the
+     * paused state machine, this server does not start an election.
      */
     void pause_state_machine_execution(size_t timeout_ms = 0);
 
@@ -1054,6 +1105,11 @@ protected:
      */
     struct auto_fwd_pkg;
 
+    /**
+     * A request waiting for an auto-forwarding client, and its result.
+     */
+    struct auto_fwd_req_resp;
+
 protected:
     /**
      * Process Raft request.
@@ -1076,10 +1132,16 @@ protected:
     int32 get_num_voting_members();
     int32 get_quorum_for_election();
     int32 get_quorum_for_commit();
+    bool is_config_applied_by_voters();
     int32 get_leadership_expiry();
     std::list<ptr<peer>> get_not_responding_peers(int expiry = 0);
     size_t get_not_responding_peers_count(int expiry = 0, uint64_t required_log_idx = 0);
     size_t get_num_stale_peers();
+    // Installs a copy of `params` with both custom quorums set to 1, unless
+    // the `AutoAdjustQuorum` callback (which gets `peer_id`) declines.
+    // `true` if it installed it.
+    bool auto_adjust_quorum_to_one(const ptr<raft_params>& params, int32 peer_id);
+    void restore_auto_adjusted_quorum(const char* reason);
     uint64_t apply_slow_member_backpressure(uint64_t expected_commit_index);
 
     /**
@@ -1107,6 +1169,10 @@ protected:
         const std::function<void(const ptr<peer>&, int32_t)>& callback);
 
     ptr<resp_msg> handle_append_entries(req_msg& req);
+    bool is_from_rejected_leader(req_msg& req);
+    // `true`, with a warning that names `what`, if `req` has a term older
+    // than this server's: it cannot come from the current leader.
+    bool is_from_stale_term(req_msg& req, const char* what);
     ptr<resp_msg> handle_prevote_req(req_msg& req);
     ptr<resp_msg> handle_vote_req(req_msg& req);
     ptr<resp_msg> handle_cli_req_prelock(req_msg& req, const req_ext_params& ext_params);
@@ -1117,6 +1183,11 @@ protected:
                                           ptr<resp_msg> resp);
     ptr< cmd_result< ptr<buffer> > >
         handle_cli_req_callback_async(ptr< cmd_result< ptr<buffer> > > async_res);
+    static ptr< cmd_result< ptr<buffer> > > cancelled_result();
+
+    // Nobody waits for the blocking result `elem` from now on: erases it if
+    // it is set, else leaves that to the commit or the scan.
+    void release_commit_ret_elem(const ptr<commit_ret_elem>& elem);
 
     void drop_all_pending_commit_elems();
     void drop_all_sm_watcher_elems();
@@ -1130,6 +1201,8 @@ protected:
     ptr<resp_msg> handle_add_srv_req(req_msg& req);
     ptr<resp_msg> handle_log_sync_req(req_msg& req);
     ptr<resp_msg> handle_join_cluster_req(req_msg& req);
+    bool yield_own_join(req_msg& req);
+    void replace_peers_for_join(const cluster_config& c_config);
     ptr<resp_msg> handle_leave_cluster_req(req_msg& req);
     ptr<resp_msg> handle_priority_change_req(req_msg& req);
     ptr<resp_msg> handle_priority_change_req_v2(req_msg& req);
@@ -1150,8 +1223,42 @@ protected:
 
     bool handle_snapshot_sync_req(snapshot_sync_req& req,
                                   std::unique_lock<std::recursive_mutex>& guard);
+    // `system_exit` with `N13_snapshot_install_failed`.
+    void exit_on_snapshot_install_failure();
+    bool install_received_snapshot(snapshot_sync_req& req,
+                                   std::unique_lock<std::recursive_mutex>& guard);
+    bool prepare_log_for_snapshot(snapshot& snp, bool& discarded);
+    bool apply_received_snapshot(snapshot& snp, bool discarded);
+
+    // Sets `code` as the result of every append that waits for the log store.
+    void fail_pending_follower_resps(cmd_result_code code);
+    // Rolls back the entries from `last_idx` down to `first_idx` in the state
+    // machine. Call it while the entries are still in the log store.
+    void rollback_log_range(ulong first_idx, ulong last_idx);
 
     bool check_cond_for_zp_election();
+
+    // Index of a committed config entry that is not applied yet and whose
+    // voters differ from the ones an election counts now, or of a committed
+    // unapplied entry that cannot be read, 0 if none.
+    // Checked only when an election starts: the commit index does not move
+    // while this server is a candidate (a same-term append, a higher term
+    // and a snapshot install end the candidacy first).
+    ulong get_unapplied_voter_change_idx();
+
+    // IDs of the servers of `conf` that are neither learners nor new joiners.
+    static std::set<int32> get_voter_ids(const ptr<cluster_config>& conf);
+
+    // Start of the scan for configs that the state machine has not applied
+    // yet and that are newer than the current config at `config_log_idx`:
+    // after both, and not before the log start. The current config can be
+    // ahead of the state machine: after a restart, on a server that has just
+    // joined, or after force recovery.
+    ulong unapplied_config_scan_start(ulong config_log_idx);
+
+    // This server has no known leader now, so it does not deny pre-votes.
+    void forget_leader();
+
     void request_prevote();
     void initiate_vote(bool force_vote = false);
     void request_vote(bool force_vote);
@@ -1161,24 +1268,45 @@ protected:
                       ptr<req_msg>& msg,
                       rpc_handler& m_handler,
                       bool streaming = false);
+    // `true` if `p` is the object in `peers_` for its server.
+    bool is_current_peer(const ptr<peer>& p) const;
     bool is_stale_rpc_result(ptr<resp_msg>& resp, ptr<rpc_exception>& err);
+    bool is_resp_from_other_server(ptr<resp_msg>& resp);
     void handle_peer_resp(ptr<resp_msg>& resp, ptr<rpc_exception>& err);
     void handle_append_entries_resp(resp_msg& resp);
     void handle_install_snapshot_resp(resp_msg& resp);
     void handle_install_snapshot_resp_new_member(resp_msg& resp);
+    // Credits `p` with the install of snapshot `acked_idx` that `resp`
+    // acknowledges, without moving its progress back. Only an acknowledgement
+    // of the current term for a valid, already-written index counts.
+    // `what` names the acknowledgement in the log.
+    bool credit_snapshot_ack(peer& p, resp_msg& resp, ulong acked_idx,
+                             const char* what);
+    // `p` has installed snapshot `snp_idx`: its log continues after it.
+    void finish_snapshot_install(peer& p, ulong snp_idx);
     void handle_prevote_resp(resp_msg& resp);
     void handle_vote_resp(resp_msg& resp);
     void handle_priority_change_resp(resp_msg& resp);
     void handle_reconnect_resp(resp_msg& resp);
     void handle_custom_notification_resp(resp_msg& resp);
+    ulong cap_peer_next_idx(ulong next_idx) const;
 
     bool try_update_precommit_index(ulong desired, const size_t MAX_ATTEMPTS = 10);
 
     void handle_ext_resp(ptr<resp_msg>& resp, ptr<rpc_exception>& err);
     void handle_ext_resp_err(rpc_exception& err);
-    void handle_join_leave_rpc_err(msg_type t_msg, ptr<peer> p);
+    // The leaving server `p` does not answer. Removes it from `peers_` if
+    // its removal config exists or it is the only peer, else appends its
+    // removal config.
+    void force_remove_leaving_srv(ptr<peer> p);
+    // Both do nothing if there is no server to join or to leave.
     void reset_srv_to_join();
     void reset_srv_to_leave();
+    // Starts the wait for `pp` to get config `config_idx`, which removes it.
+    void set_srv_to_leave(const ptr<peer>& pp, ulong config_idx);
+    // The server to leave has left, or the wait for it is over: removes it
+    // from `peers_`, then resets `srv_to_leave_`.
+    void finish_srv_to_leave();
     ptr<req_msg> create_append_entries_req(ptr<peer>& pp, ulong custom_last_log_idx = 0);
     ptr<req_msg> create_out_of_log_range_req(peer& p,
                                              ulong term,
@@ -1196,6 +1324,10 @@ protected:
     void commit(ulong target_idx);
     bool snapshot_and_compact(ulong committed_idx, bool forced_creation = false);
     bool update_term(ulong term);
+    void drop_unfinished_snapshot_transfer();
+    // The term has changed: no vote and no election round in it yet, and no
+    // unfinished snapshot transfer of an earlier term.
+    void reset_term_state();
     void reconfigure(const ptr<cluster_config>& new_config);
     void update_target_priority();
     void decay_target_priority();
@@ -1203,11 +1335,43 @@ protected:
     void become_leader();
     void become_follower();
     void check_srv_to_leave_timeout();
+    // `OK` if a membership change can be appended now. Ends a stalled join
+    // first. Caller holds `lock_`.
+    cmd_result_code admit_membership_change();
+    // The checks of `admit_membership_change`, without ending a join.
+    cmd_result_code check_membership_change();
+    bool is_leave_pending() const;
+    // Records the progress of the join, `true` if it advanced.
+    bool record_join_progress(ulong start_idx);
+    // `true` if the join has not advanced within its sync timeout, or its
+    // snapshot transfer started over too many times without getting further.
+    bool is_join_stalled();
+    // The time in ms that the join may go without advancing.
+    ulong get_join_sync_timeout();
+    // Sends a request of the join to the new server.
+    void send_to_srv_to_join(ptr<req_msg>& req);
+    // Replaces the RPC client of the new server: the result of
+    // `peer::recreate_rpc`. Also after `true`, the client can be missing:
+    // check `need_to_reconnect()`.
+    bool reconnect_srv_to_join();
+    // Resets `srv_to_join_`, then invokes `ServerJoinFailed`.
+    void end_join();
+    // The heartbeat task of a member peer.
+    timer_task<int32>::executor member_hb_exec();
+    // A new peer object for the member `conf`.
+    ptr<peer> new_member_peer(ptr<srv_config>& conf);
     void enable_hb_for_peer(peer& p);
     void stop_election_timer();
+    // The leader of the current term is alive: a follower restarts its
+    // election timer and denies pre-votes.
+    void mark_leader_alive();
     void handle_hb_timeout(int32 srv_id);
+    void handle_join_hb_timeout(ulong join_seq, int32 srv_id);
     void reset_peer_info();
     void handle_election_timeout();
+    // The steps of an election timeout that may start a vote: the voter change
+    // check, the refused takeover, and the pre-vote or vote.
+    void start_election_on_timeout();
     void sync_log_to_new_srv(ulong start_idx);
     void invite_srv_to_join_cluster();
     void rm_srv_from_cluster(int32 srv_id);
@@ -1224,23 +1388,35 @@ protected:
 
     virtual void commit_in_bg();
     bool commit_in_bg_exec(size_t timeout_ms = 0, bool initial_commit_exec = false);
+    bool is_sm_commit_paused() const;
+    // `true` if the state machine is not paused and can commit more entries.
+    bool has_sm_commit_work() const;
+    // `true` if the sm commit notifier has results to notify.
+    bool is_sm_commit_notify_pending() const;
+    void wake_up_sm_commit();
 
     virtual void append_entries_in_bg();
     void append_entries_in_bg_exec();
 
     void commit_app_log(ulong idx_to_commit,
                         ptr<log_entry>& le,
-                        bool need_to_handle_commit_elem,
-                        bool initial_commit_exec);
+                        bool need_to_handle_commit_elem);
     void commit_conf(ulong idx_to_commit, ptr<log_entry>& le);
 
-    void scan_sm_commit_and_notify(uint64_t idx_upto);
+    // Notifies the results up to the notify target, if it is above the
+    // notified index. If another thread is scanning, leaves it to that
+    // thread and returns.
+    void scan_sm_commit_and_notify();
+
+    void notify_sm_commit_up_to_target();
 
     uint64_t find_sm_commit_idx_to_notify();
 
     uint64_t update_sm_commit_notifier_target_idx(uint64_t to);
 
-    bool reset_sm_commit_notifier_target_idx(uint64_t expected);
+    // nullptr after `shutdown`, if the leader is not in the committed config,
+    // or if the client cannot be created.
+    ptr<rpc_client> create_leader_client(int32 leader_id);
 
     ptr< cmd_result< ptr<buffer> > >
         send_msg_to_leader(ptr<req_msg>& req,
@@ -1257,11 +1433,50 @@ protected:
                                ptr<rpc_exception>& err);
     void cleanup_auto_fwd_pkgs();
 
+    // Sets `code` and `err` as the result of every request in `reqs` and
+    // returns their number. Hold no lock: a result handler may forward again.
+    size_t fail_auto_fwd_reqs(const std::list<auto_fwd_req_resp>& reqs,
+                              cmd_result_code code,
+                              const ptr<std::exception>& err);
+
+    // Takes all requests out of the auto-forwarding queue.
+    std::list<auto_fwd_req_resp> take_auto_fwd_reqs();
+
+    // `fail_auto_fwd_reqs` with `CANCELLED`. Hold no lock.
+    size_t cancel_auto_fwd_reqs(const std::list<auto_fwd_req_resp>& reqs);
+
+    // The queue is shared by all packages, and a client in use pops it when
+    // it is released. Fails the queued requests with `NOT_LEADER` only if no
+    // client is in use, and returns their number. Hold no lock.
+    size_t fail_auto_fwd_reqs_without_client();
+
     void set_config(const ptr<cluster_config>& new_config);
     ptr<snapshot> get_last_snapshot() const;
     void set_last_snapshot(const ptr<snapshot>& new_snapshot);
 
+    // A copy of `uncommitted_config_` if set, else of the committed config.
+    // Caller must hold `lock_`.
+    ptr<cluster_config> clone_latest_config() const;
+
+    // The newest config in the log: the current config, or a later entry that
+    // the state machine has not applied yet. Caller must hold `lock_`.
+    ptr<cluster_config> get_newest_log_config();
+
+    // Appends a config entry with the new priority of `srv_id`. Returns false
+    // and appends nothing if `srv_id` is not in the latest config.
+    // Caller must hold `lock_`.
+    bool append_priority_change(const int srv_id, const int new_priority);
+
     ulong store_log_entry(ptr<log_entry>& entry, ulong index = 0);
+    // Stores `conf` at the next slot; its old log index becomes its previous one.
+    // Then `conf` is the latest config (`uncommitted_config_`). If
+    // `blocks_config_changes`, `config_changing_` is set too:
+    // `admit_membership_change` refuses membership changes while it is set.
+    // The caller holds `lock_` and is the leader. `cli_lock_` is held across the
+    // append and the flush, and a stored index that differs from the one in
+    // `conf` exits with `N24_config_log_idx_mismatch`.
+    ulong store_config_entry(ptr<cluster_config>& conf,
+                             bool blocks_config_changes = true);
     bool should_reject_client_request_by_uncommitted_log_entries(const std::vector<ptr<log_entry>>& entries,
                                                                  uint64_t configured_max_entries,
                                                                  uint64_t& current_entries,
@@ -1426,8 +1641,9 @@ protected:
     bool election_completed_;
 
     /**
-     * `true` if there is uncommitted config, which will
-     * reject the configuration change.
+     * `true` while a config change that rejects other config changes
+     * is pending. `set_user_ctx` does not set it, so `uncommitted_config_`
+     * can be set while this is `false`.
      * Protected by `lock_`.
      */
     bool config_changing_;
@@ -1468,9 +1684,21 @@ protected:
     std::atomic<bool> write_paused_;
 
     /**
+     * `true` while the custom quorums in use are the ones written by
+     * `auto_adjust_quorum_for_small_cluster_`.
+     */
+    std::atomic<bool> quorum_auto_adjusted_{false};
+
+    /**
      * If `true`, state machine commit will be paused.
      */
     std::atomic<bool> sm_commit_paused_;
+
+    /**
+     * Number of snapshot installs that paused the state machine commit.
+     * Commit is paused while it is non-zero or `sm_commit_paused_` is set.
+     */
+    std::atomic<size_t> snp_install_pauses_;
 
     /**
      * If `true`, the background thread is doing state machine execution.
@@ -1628,6 +1856,13 @@ protected:
     std::atomic<ulong> et_cnt_receiving_snapshot_;
 
     /**
+     * Number of the last saved last snapshot object, protected by `lock_`.
+     * An install whose number is not the current one when it takes `lock_`
+     * again was superseded by a later last object.
+     */
+    ulong last_obj_save_seq_;
+
+    /**
      * (Read-only)
      * The first snapshot distance.
      */
@@ -1673,10 +1908,90 @@ protected:
     ptr<peer> srv_to_join_;
 
     /**
-     * `true` if `sync_log_to_new_srv` needs to be called again upon
-     * a temporary heartbeat.
+     * The snapshot transfers of a join. An attempt starts with a new
+     * transfer, and when the transfer goes back to an offset that the
+     * attempt has acknowledged. An attempt fails when it acknowledged
+     * objects but did not get past the most objects of an earlier attempt.
      */
-    std::atomic<bool> srv_to_join_snp_retry_required_;
+    struct join_snapshot_attempts {
+        join_snapshot_attempts() { reset(); }
+
+        // Forgets all attempts.
+        void reset();
+
+        // Records the offset of the transfer `sync_ctx`. `true` if the
+        // current attempt acknowledged one more object.
+        bool record(const ptr<snapshot_sync_ctx>& sync_ctx);
+
+        // Number of failed attempts.
+        int32 failed() const { return failed_; }
+
+        // The most objects that one attempt acknowledged.
+        ulong best() const { return best_; }
+
+    private:
+        // Starts an attempt at `offset`.
+        void start(ulong offset);
+
+        // Transfer of the current attempt.
+        std::weak_ptr<snapshot_sync_ctx> ctx_;
+
+        // Last offset of the transfer.
+        ulong offset_;
+
+        // Object IDs of the current attempt: the one that it started from
+        // and the ones that it acknowledged (not used for a raw snapshot).
+        std::unordered_set<ulong> acked_;
+
+        // Number of objects that the current attempt acknowledged.
+        ulong acked_num_;
+
+        ulong best_;
+
+        // `true` if the current attempt got past `best_`.
+        bool past_best_;
+
+        int32 failed_;
+    };
+
+    /**
+     * The join of `srv_to_join_`, protected by `lock_`, except
+     * `snp_retry_required_`.
+     */
+    struct join_state {
+        join_state() : seq_(0), log_idx_(0), snp_retry_required_(false) {}
+
+        // Starts the join of the server `conf`. Returns its number.
+        ulong start(ptr<srv_config> conf) {
+            conf_ = std::move(conf);
+            log_idx_ = 0;
+            snp_.reset();
+            progress_timer_.reset();
+            return ++seq_;
+        }
+
+        // Config of the new server.
+        ptr<srv_config> conf_;
+
+        // Number of the join. Its heartbeat task carries it, so that the
+        // task of an ended join does nothing for a later join of the same
+        // server.
+        ulong seq_;
+
+        // The largest log index that the new server reported.
+        ulong log_idx_;
+
+        // Time since the join last advanced.
+        timer_helper progress_timer_;
+
+        join_snapshot_attempts snp_;
+
+        // `true` if `sync_log_to_new_srv` needs to be called again upon
+        // the next heartbeat of the current join. Cleared when the join ends.
+        std::atomic<bool> snp_retry_required_;
+    };
+
+    join_state join_;
 
     /**
      * Server that is agreed to leave,
@@ -1690,12 +2005,6 @@ protected:
      * Connection to `srv_to_leave_` should be kept until this log.
      */
     ulong srv_to_leave_target_idx_;
-
-    /**
-     * Config of the server preparing to join,
-     * protected by `lock_`.
-     */
-    ptr<srv_config> conf_to_add_;
 
     /**
      * Lock of entire Raft operation.
@@ -1737,6 +2046,24 @@ protected:
      * Lock for `commit_ret_elems_`.
      */
     std::mutex commit_ret_elems_lock_;
+
+    /**
+     * Lock for `sm_commit_notifier_running_` and `sm_commit_notifier_rescan_`.
+     */
+    std::mutex sm_commit_notifier_lock_;
+
+    /**
+     * Set while a thread runs `scan_sm_commit_and_notify`, including the
+     * handlers it calls. One scan runs at a time, so the scans deliver in
+     * turn, and `shutdown` waits on `sm_commit_notifier_cv_` until it is
+     * cleared. A thread that finds it set sets `sm_commit_notifier_rescan_`
+     * and returns, and the running scan scans again.
+     */
+    bool sm_commit_notifier_running_{false};
+
+    bool sm_commit_notifier_rescan_{false};
+
+    std::condition_variable sm_commit_notifier_cv_;
 
     /**
      * Map of state machine watchers.
@@ -1804,6 +2131,13 @@ protected:
     std::atomic<ulong> vote_init_timer_term_;
 
     /**
+     * Term of a leadership takeover refused because of
+     * `get_unapplied_voter_change_idx`, 0 if none. Its force vote runs
+     * at the first election timeout of that term that passes the check.
+     */
+    std::atomic<ulong> refused_takeover_term_{0};
+
+    /**
      * This flag is true only for the first execution of commit. Useful when we
      * need to detect the case when we commiting log store to state-machine during
      * server startup.
@@ -1854,10 +2188,22 @@ protected:
 
     /**
      * Term whose leader is proven invalid, because it tried to roll back
-     * committed logs. All `AppendEntries` requests of this term are denied.
-     * 0 if there is none. Accessed only under `lock_`.
+     * committed logs. `is_from_rejected_leader` denies its `AppendEntries`,
+     * `InstallSnapshot`, join and leave requests and out-of-log-range
+     * warnings, except snapshots to a server that was already catching up
+     * for a join when the marker was set. A step-down that a leave of this
+     * term started is cancelled, unless a committed config has removed this
+     * server. Set only by a refused append, so never while a snapshot is
+     * received. Kept only in memory, so it is lost at a restart.
+     * 0 if there is none.
      */
-    ulong rejected_leader_term_;
+    std::atomic<ulong> rejected_leader_term_;
+
+    /**
+     * Term of the leave request that started the `steps_to_down_` countdown,
+     * 0 if none. Accessed only under `lock_`.
+     */
+    ulong accepted_leave_term_;
 
     /**
      * Timer that will be reset on receiving

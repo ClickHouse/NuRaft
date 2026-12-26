@@ -216,8 +216,8 @@ public:
 
         int idx = MAX_BINS - 1;
         if (val) {
-#if defined(__linux__) || defined(__APPLE__)
-            idx = __builtin_clzl(val);
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
+            idx = __builtin_clzll(val);
 
 #elif defined(WIN32) || defined(_WIN32)
             idx = getIdx(val);

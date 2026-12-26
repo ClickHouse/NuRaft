@@ -132,7 +132,7 @@ void loop() {
     char cmd[1000];
     std::string prompt = "calc " + std::to_string(stuff.server_id_) + "> ";
     while (true) {
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
         std::cout << _CLM_GREEN << prompt << _CLM_END;
 #else
         std::cout << prompt;

@@ -27,12 +27,22 @@ limitations under the License.
 #include "rpc_cli_factory.hxx"
 #include "tracer.hxx"
 
+#include <atomic>
 #include <cassert>
 #include <sstream>
+#include <string>
+#include <vector>
 
 namespace nuraft {
 
 struct raft_server::auto_fwd_pkg {
+    explicit auto_fwd_pkg(int32 leader_id) : leader_id_(leader_id) {}
+
+    /**
+     * ID of the leader that the clients connect to.
+     */
+    const int32 leader_id_;
+
     /**
      * Available RPC clients.
      */
@@ -113,22 +123,15 @@ ptr< cmd_result< ptr<buffer> > > raft_server::append_entries_ext
 
 ptr< cmd_result< ptr<buffer> > > raft_server::flip_learner_flag(int32 srv_id, bool to)
 {
+    recur_lock(lock_);
     ptr<cmd_result<ptr<buffer>>> ret = cs_new<cmd_result<ptr<buffer>>>(nullptr);
-    if (role_ != srv_role::leader || write_paused_) {
-        p_er("this is not a leader, cannot handle flip_learner_flag");
-        ret->set_result_code(cmd_result_code::NOT_LEADER);
-        return ret;
-    }
-    if (config_changing_) {
-        p_wn("previous config has not committed yet");
-        ret->set_result_code(cmd_result_code::CONFIG_CHANGING);
+    cmd_result_code admission = admit_membership_change();
+    if (admission != cmd_result_code::OK) {
+        ret->set_result_code(admission);
         return ret;
     }
 
-    ptr<cluster_config> cur_conf = get_config();
-    ptr<buffer> enc_conf_buf = cur_conf->serialize();
-    ptr<cluster_config> new_conf = cluster_config::deserialize(*enc_conf_buf);
-    new_conf->set_log_idx(log_store_->next_slot());
+    ptr<cluster_config> new_conf = clone_latest_config();
 
     bool found = false;
     for (auto& ss: new_conf->get_servers()) {
@@ -140,6 +143,7 @@ ptr< cmd_result< ptr<buffer> > > raft_server::flip_learner_flag(int32 srv_id, bo
             p_in("server %d already has learner flag set to %s\n",
                  srv_id,
                  to ? "true" : "false");
+            ret->accept();
             ret->set_result_code(cmd_result_code::OK);
             return ret;
         }
@@ -154,17 +158,137 @@ ptr< cmd_result< ptr<buffer> > > raft_server::flip_learner_flag(int32 srv_id, bo
         return ret;
     }
     p_in("copy new conf buf");
-    ptr<buffer> new_conf_buf(new_conf->serialize());
-    ptr<log_entry> entry(cs_new<log_entry>(state_->get_term(),
-                                           new_conf_buf,
-                                           log_val_type::conf,
-                                           timer_helper::get_timeofday_us()));
-    store_log_entry(entry);
-    config_changing_ = true;
-    uncommitted_config_ = new_conf;
+    store_config_entry(new_conf);
     p_in("request append entries");
     request_append_entries();
+    ret->accept();
     ret->set_result_code(OK);
+    return ret;
+}
+
+namespace {
+
+// A server of another ID can answer at the leader's endpoint. Its reply fails
+// the request as an RPC error does, and the client then fails every request.
+class leader_rpc_client : public rpc_client {
+public:
+    leader_rpc_client(ptr<rpc_client> rpc,
+                      int32 leader_id,
+                      const std::string& endpoint,
+                      ptr<logger> l)
+        : rpc_(rpc)
+        , leader_id_(leader_id)
+        , endpoint_(endpoint)
+        , abandoned_(cs_new<std::atomic<bool>>(false))
+        , logger_(l)
+        {}
+
+    void send(ptr<req_msg>& req,
+              rpc_handler& when_done,
+              uint64_t send_timeout_ms) __override__
+    {
+        if (abandoned_->load()) {
+            ptr<resp_msg> no_resp;
+            ptr<rpc_exception> err( cs_new<rpc_exception>(
+                "abandoned client to leader " + std::to_string(leader_id_), req) );
+            when_done(no_resp, err);
+            return;
+        }
+        int32 leader_id = leader_id_;
+        std::string endpoint = endpoint_;
+        ptr<std::atomic<bool>> abandoned = abandoned_;
+        wptr<rpc_client> rpc = rpc_;
+        ptr<logger> l_ = logger_;
+        rpc_handler handler =
+            [req, when_done, leader_id, endpoint, abandoned, rpc, l_]
+            (ptr<resp_msg>& resp, ptr<rpc_exception>& err) {
+                if (err || !resp || resp->get_src() == leader_id) {
+                    when_done(resp, err);
+                    return;
+                }
+                abandoned->store(true);
+                ptr<rpc_client> rpc_cli = rpc.lock();
+                if (rpc_cli) rpc_cli->abandon();
+                std::string msg = "reply from server " +
+                                  std::to_string(resp->get_src()) +
+                                  " at endpoint " + endpoint +
+                                  " of leader " + std::to_string(leader_id);
+                static timer_helper log_timer(1000 * 1000, true);
+                int log_lv = log_timer.timeout_and_reset() ? L_WARN : L_TRACE;
+                p_lv(log_lv, "%s, fail the request", msg.c_str());
+                ptr<resp_msg> no_resp;
+                ptr<rpc_exception> other_server( cs_new<rpc_exception>(msg, req) );
+                when_done(no_resp, other_server);
+            };
+        rpc_->send(req, handler, send_timeout_ms);
+    }
+
+    uint64_t get_id() const __override__ { return rpc_->get_id(); }
+
+    bool is_abandoned() const __override__ {
+        return abandoned_->load() || rpc_->is_abandoned();
+    }
+
+    bool supports_pipelining() const __override__ {
+        return rpc_->supports_pipelining();
+    }
+
+    void abandon() __override__ {
+        abandoned_->store(true);
+        rpc_->abandon();
+    }
+
+private:
+    ptr<rpc_client> rpc_;
+    const int32 leader_id_;
+    const std::string endpoint_;
+    ptr<std::atomic<bool>> abandoned_;
+    ptr<logger> logger_;
+};
+
+} // namespace
+
+ptr<rpc_client> raft_server::create_leader_client(int32 leader_id) {
+    static timer_helper log_timer(1000 * 1000, true);
+
+    ptr<rpc_client_factory> factory;
+    {   std::lock_guard<std::mutex> l(ctx_->ctx_lock_);
+        factory = ctx_->rpc_cli_factory_;
+    }
+    if (!factory) {
+        p_tr("client factory is empty");
+        return nullptr;
+    }
+
+    ptr<srv_config> srv_conf = get_config()->get_server(leader_id);
+    if (!srv_conf) {
+        int log_lv = log_timer.timeout_and_reset() ? L_WARN : L_TRACE;
+        p_lv(log_lv, "leader %d not in cluster config", leader_id);
+        return nullptr;
+    }
+
+    ptr<rpc_client> rpc_cli =
+        factory->create_client(srv_conf->get_endpoint());
+    if (!rpc_cli) {
+        int log_lv = log_timer.timeout_and_reset() ? L_WARN : L_TRACE;
+        p_lv(log_lv, "rpc_client creation failed for %s",
+             srv_conf->get_endpoint().c_str());
+        return nullptr;
+    }
+    return cs_new<leader_rpc_client>
+           (rpc_cli, leader_id, srv_conf->get_endpoint(), l_);
+}
+
+static ptr<std::exception> cancelled_error() {
+    return cs_new<std::runtime_error>("Request cancelled.");
+}
+
+// No handler is set yet, so `set_result` runs none, even under a lock.
+ptr< cmd_result< ptr<buffer> > > raft_server::cancelled_result() {
+    ptr< cmd_result< ptr<buffer> > > ret = cs_new< cmd_result< ptr<buffer> > >();
+    ptr<buffer> no_ctx;
+    ptr<std::exception> err = cancelled_error();
+    ret->set_result(no_ctx, err, cmd_result_code::CANCELLED);
     return ret;
 }
 
@@ -233,14 +357,13 @@ ptr< cmd_result< ptr<buffer> > > raft_server::send_msg_to_leader
         std::max(1, params->auto_forwarding_max_connections_);
     bool is_blocking_mode = (params->return_method_ == raft_params::blocking);
 
-    ptr<cluster_config> c_conf = get_config();
     ptr<rpc_client> rpc_cli;
     ptr<auto_fwd_pkg> cur_pkg = nullptr;
     {
         auto_lock(rpc_clients_lock_);
         auto entry = auto_fwd_pkgs_.find(leader_id);
         if (entry == auto_fwd_pkgs_.end()) {
-            cur_pkg = cs_new<auto_fwd_pkg>();
+            cur_pkg = cs_new<auto_fwd_pkg>(leader_id);
             auto_fwd_pkgs_[leader_id] = cur_pkg;
             p_tr("auto forwarding pkg for leader %d not found, created", leader_id);
         } else {
@@ -252,6 +375,10 @@ ptr< cmd_result< ptr<buffer> > > raft_server::send_msg_to_leader
     // Find available `rpc_cli`.
     do {
         std::unique_lock<std::mutex> l(cur_pkg->lock_);
+        // Nothing is forwarded once the server is stopping.
+        if (stopping_) return cancelled_result();
+        cur_pkg->rpc_client_idle_.remove_if(
+            [](const ptr<rpc_client>& cli) { return cli->is_abandoned(); } );
         // Get an idle connection.
         auto e_rpc = cur_pkg->rpc_client_idle_.begin();
         if (e_rpc == cur_pkg->rpc_client_idle_.end()) {
@@ -264,9 +391,8 @@ ptr< cmd_result< ptr<buffer> > > raft_server::send_msg_to_leader
             if ( cur_pkg->rpc_client_idle_.size() +
                  cur_pkg->rpc_client_in_use_.size() < max_conns ) {
                 // We can create more connections.
-                ptr<srv_config> srv_conf = c_conf->get_server(leader_id);
-                rpc_cli = ctx_->rpc_cli_factory_->create_client
-                          ( srv_conf->get_endpoint() );
+                rpc_cli = create_leader_client(leader_id);
+                if (!rpc_cli) break;
                 cur_pkg->rpc_client_in_use_.insert(rpc_cli);
                 p_tr("created a new connection %" PRIu64, rpc_cli->get_id());
 
@@ -283,11 +409,14 @@ ptr< cmd_result< ptr<buffer> > > raft_server::send_msg_to_leader
 
                 } else {
                     // Async mode, put it into the queue, and return immediately.
+                    auto_lock(auto_fwd_reqs_lock_);
+                    // The cancellations swap the queue under this lock, so check again.
+                    if (stopping_) return cancelled_result();
+
                     auto_fwd_req_resp req_resp_pair;
                     req_resp_pair.req = req;
                     req_resp_pair.resp = cs_new< cmd_result< ptr<buffer> > >();
 
-                    auto_lock(auto_fwd_reqs_lock_);
                     auto_fwd_reqs_.push_back(req_resp_pair);
                     p_tr("reached max connection, put into the queue, %zu elems",
                          auto_fwd_reqs_.size());
@@ -297,12 +426,6 @@ ptr< cmd_result< ptr<buffer> > > raft_server::send_msg_to_leader
         } else {
             // Put the idle connection to in-use list.
             rpc_cli = *e_rpc;
-            if (rpc_cli->is_abandoned()) {
-                // Abandoned connection, need to reconnect.
-                ptr<srv_config> srv_conf = c_conf->get_server(leader_id);
-                rpc_cli = ctx_->rpc_cli_factory_->create_client
-                          ( srv_conf->get_endpoint() );
-            }
             cur_pkg->rpc_client_idle_.pop_front();
             cur_pkg->rpc_client_in_use_.insert(rpc_cli);
             p_ts("idle connection %" PRIu64, rpc_cli->get_id());
@@ -311,7 +434,7 @@ ptr< cmd_result< ptr<buffer> > > raft_server::send_msg_to_leader
     } while(true);
 
     if (!rpc_cli) {
-        return cs_new< cmd_result< ptr<buffer> > >(result);
+        return cs_new< cmd_result< ptr<buffer> > >(result, cmd_result_code::NOT_LEADER);
     }
 
     ptr< cmd_result< ptr<buffer> > >
@@ -332,6 +455,21 @@ ptr< cmd_result< ptr<buffer> > > raft_server::send_msg_to_leader
 
     return presult;
 }
+
+namespace {
+
+// The new client whose first `send` in `auto_fwd_release_rpc_cli` runs on this thread.
+thread_local const rpc_client* replacement_in_send = nullptr;
+
+// Sets `replacement_in_send` to `cli` for its scope.
+struct replacement_send_scope {
+    explicit replacement_send_scope(const rpc_client* cli)
+        : prev_(replacement_in_send) { replacement_in_send = cli; }
+    ~replacement_send_scope() { replacement_in_send = prev_; }
+    const rpc_client* prev_;
+};
+
+} // namespace
 
 void raft_server::auto_fwd_release_rpc_cli( ptr<auto_fwd_pkg> cur_pkg,
                                             ptr<rpc_client> rpc_cli )
@@ -360,6 +498,47 @@ void raft_server::auto_fwd_release_rpc_cli( ptr<auto_fwd_pkg> cur_pkg,
 
     } else {
         // Async mode, send the request in the queue.
+        if (stopping_) {
+            // Nothing is sent once the server is stopping: cancel the waiting requests.
+            std::list<auto_fwd_req_resp> reqs = take_auto_fwd_reqs();
+            put_back_to_idle_list();
+            l.unlock();
+            size_t num_cancelled = cancel_auto_fwd_reqs(reqs);
+            if (num_cancelled) {
+                p_in("server is stopping, cancelled %zu waiting requests",
+                     num_cancelled);
+            }
+            return;
+        }
+
+        bool failed_in_send = (rpc_cli.get() == replacement_in_send);
+        bool replaced = false;
+        if (failed_in_send || rpc_cli->is_abandoned()) {
+            // An abandoned client fails a request without sending it: replace it.
+            cur_pkg->rpc_client_in_use_.erase(rpc_cli);
+            rpc_cli.reset();
+            {   auto_lock(auto_fwd_reqs_lock_);
+                if (auto_fwd_reqs_.empty()) return;
+            }
+            // Replacing a replacement that failed inline would recurse once per
+            // waiting request.
+            if (!failed_in_send && leader_ == cur_pkg->leader_id_) {
+                rpc_cli = create_leader_client(cur_pkg->leader_id_);
+            }
+            if (!rpc_cli) {
+                l.unlock();
+                size_t num_failed = fail_auto_fwd_reqs_without_client();
+                if (num_failed) {
+                    p_wn( "no client to leader %d (current leader %d), "
+                          "%zu waiting requests failed",
+                          cur_pkg->leader_id_, leader_.load(), num_failed );
+                }
+                return;
+            }
+            cur_pkg->rpc_client_in_use_.insert(rpc_cli);
+            replaced = true;
+        }
+
         std::unique_lock<std::mutex> ll(auto_fwd_reqs_lock_);
         if (!auto_fwd_reqs_.empty()) {
             auto_fwd_req_resp entry = *auto_fwd_reqs_.begin();
@@ -379,6 +558,8 @@ void raft_server::auto_fwd_release_rpc_cli( ptr<auto_fwd_pkg> cur_pkg,
             // Should be unlocked before calling `send`, as resp handler can be
             // invoked in the same thread in case of error.
             l.unlock();
+            replacement_send_scope marker
+                ( replaced ? rpc_cli.get() : replacement_in_send );
             rpc_cli->send(entry.req, handler, params->auto_forwarding_req_timeout_);
 
         } else {
@@ -414,6 +595,48 @@ void raft_server::auto_fwd_resp_handler( ptr<cmd_result<ptr<buffer>>> presult,
     auto_fwd_release_rpc_cli(cur_pkg, rpc_cli);
 }
 
+size_t raft_server::fail_auto_fwd_reqs(const std::list<auto_fwd_req_resp>& reqs,
+                                       cmd_result_code code,
+                                       const ptr<std::exception>& err) {
+    for (auto& ee: reqs) {
+        ptr<buffer> no_ctx;
+        ptr<std::exception> ee_err = err;
+        ee.resp->set_result(no_ctx, ee_err, code);
+    }
+    return reqs.size();
+}
+
+size_t raft_server::fail_auto_fwd_reqs_without_client() {
+    std::list<auto_fwd_req_resp> failed_reqs;
+    {   auto_lock(rpc_clients_lock_);
+        std::vector<std::unique_lock<std::mutex>> pkg_locks;
+        bool client_in_use = false;
+        for (auto& entry: auto_fwd_pkgs_) {
+            pkg_locks.emplace_back(entry.second->lock_);
+            if (!entry.second->rpc_client_in_use_.empty()) {
+                client_in_use = true;
+                break;
+            }
+        }
+        if (!client_in_use) {
+            failed_reqs = take_auto_fwd_reqs();
+        }
+    }
+    // These requests were never sent.
+    return fail_auto_fwd_reqs(failed_reqs, cmd_result_code::NOT_LEADER, nullptr);
+}
+
+std::list<raft_server::auto_fwd_req_resp> raft_server::take_auto_fwd_reqs() {
+    std::list<auto_fwd_req_resp> reqs;
+    auto_lock(auto_fwd_reqs_lock_);
+    reqs.swap(auto_fwd_reqs_);
+    return reqs;
+}
+
+size_t raft_server::cancel_auto_fwd_reqs(const std::list<auto_fwd_req_resp>& reqs) {
+    return fail_auto_fwd_reqs(reqs, cmd_result_code::CANCELLED, cancelled_error());
+}
+
 void raft_server::cleanup_auto_fwd_pkgs() {
     auto_lock(rpc_clients_lock_);
     for (auto& entry: auto_fwd_pkgs_) {
@@ -439,16 +662,27 @@ void raft_server::cleanup_auto_fwd_pkgs() {
 ptr<client_req_stream> raft_server::open_client_req_stream(
     uint64_t send_timeout_ms)
 {
-    int32 leader = leader_;
+    // Term first: `update_term` clears `leader_` and demotes `role_` before it
+    // stores the new term, so the leader read below is not one of an earlier
+    // term.
+    ulong term = state_->get_term();
+    if (term == 0) {
+        p_tr("open_client_req_stream: term is 0; cluster not yet "
+             "initialized");
+        return nullptr;
+    }
+
+    int32 leader = get_leader();
     if (leader == -1) {
         p_tr("open_client_req_stream: no current leader");
         return nullptr;
     }
 
-    ulong term = state_->get_term();
-    if (term == 0) {
-        p_tr("open_client_req_stream: term is 0; cluster not yet "
-             "initialized");
+    // The leader of a term in which it tried to roll back committed logs is
+    // refused for the whole term.
+    if (term == rejected_leader_term_) {
+        p_tr("open_client_req_stream: leader %d of term %" PRIu64 " is refused",
+             leader, term);
         return nullptr;
     }
 
@@ -458,18 +692,8 @@ ptr<client_req_stream> raft_server::open_client_req_stream(
                                          send_timeout_ms);
     }
 
-    ptr<cluster_config> c_conf = get_config();
-    ptr<srv_config> srv_cfg = c_conf->get_server(leader);
-    if (!srv_cfg) {
-        p_wn("open_client_req_stream: leader %d not in cluster config", leader);
-        return nullptr;
-    }
-
-    ptr<rpc_client> rpc =
-        ctx_->rpc_cli_factory_->create_client(srv_cfg->get_endpoint());
+    ptr<rpc_client> rpc = create_leader_client(leader);
     if (!rpc) {
-        p_wn("open_client_req_stream: rpc_client creation failed for %s",
-             srv_cfg->get_endpoint().c_str());
         return nullptr;
     }
 

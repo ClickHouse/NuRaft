@@ -61,6 +61,7 @@ limitations under the License.
 #include <ios>
 #include <deque>
 #include <list>
+#include <new>
 #include <thread>
 #include <string>
 #include <sstream>
@@ -139,6 +140,9 @@ limitations under the License.
 
 // If set, RPC message (response) includes result code
 #define INCLUDE_RESULT_CODE (0x20)
+
+// Any of these makes the context of a response composite data.
+#define INCLUDE_COMPOSITE_CTX (INCLUDE_META | INCLUDE_HINT | INCLUDE_RESULT_CODE)
 
 // If set, and
 //   - If it is used in a request (leader -> follower),
@@ -1263,7 +1267,7 @@ public:
                        bool _enable_ssl,
                        ptr<logger>& l,
                        bool _enable_ipv6 = true )
-        : asio_rpc_listener(_impl, io, ssl_ctx, _enable_ssl, l, asio::ip::tcp::endpoint(_enable_ipv6 ? asio::ip::tcp::v6() : asio::ip::tcp::v4(), port))
+        : asio_rpc_listener(_impl, io, ssl_ctx, _enable_ssl, l, asio::ip::tcp::endpoint(_enable_ipv6 ? asio::ip::tcp::v6() : asio::ip::tcp::v4(), port), _enable_ipv6)
         {}
 
     asio_rpc_listener( asio_service_impl* _impl,
@@ -1281,19 +1285,37 @@ public:
                        ssl_context& ssl_ctx,
                        bool _enable_ssl,
                        ptr<logger>& l,
-                       const asio::ip::tcp::endpoint& endpoint )
+                       const asio::ip::tcp::endpoint& endpoint,
+                       bool _dual_stack = false )
         : impl_(_impl)
         , io_svc_(io)
         , ssl_ctx_(ssl_ctx)
         , handler_()
         , stopped_(false)
-        , acceptor_(io, endpoint)
+        , acceptor_(io)
         , session_id_cnt_(1)
         , ssl_enabled_(_enable_ssl)
         , l_(l)
     {
-        asio::socket_base::reuse_address option(true);
-        acceptor_.set_option(option);
+        // The options below have to be set before `bind`, so the acceptor
+        // is opened step by step, not by the constructor that takes an endpoint.
+        acceptor_.open(endpoint.protocol());
+        acceptor_.set_option(asio::socket_base::reuse_address(true));
+        if (_dual_stack) {
+            // The listener that is given only a port binds `[::]` and has
+            // to take IPv4 peers as well. Linux does that by default.
+            // FreeBSD does not, unless `net.inet6.ip6.v6only` is changed:
+            // peers addressed by IPv4 get `Connection refused`. A system
+            // without dual-stack sockets rejects the option, and the
+            // listener stays IPv6 only.
+            //
+            // A listener for an explicit host keeps the system default:
+            // the list of hosts may have both `0.0.0.0` and `::`.
+            ERROR_CODE ec;
+            acceptor_.set_option(asio::ip::v6_only(false), ec);
+        }
+        acceptor_.bind(endpoint);
+        acceptor_.listen();
 
         auto endpoint_address = endpoint.address().to_string();
         p_in("Raft ASIO listener initiated on %s:%d, %s",
@@ -1486,6 +1508,11 @@ public:
         return abandoned_;
     }
 
+    void abandon() override {
+        abandoned_ = true;
+        close_socket(lstrfmt("abandoned client to %s").fmt(host_.c_str()));
+    }
+
     bool supports_pipelining() const override {
         return streaming_mode_;
     }
@@ -1528,12 +1555,6 @@ public:
         bool immediate_action_needed = false;
         {
             auto_lock(pending_write_reqs_lock_);
-
-            // (In close_socket we rely on consecutive request pointers being different,
-            //  so let's assert that the user is not being weird and sending
-            //  the same request multiple times concurrently.)
-            if (!pending_write_reqs_.empty())
-                assert(pending_write_reqs_.back()->req_ != req);
 
             pending_write_reqs_.push_back(
                 cs_new<pending_req_pkg>(req, when_done, send_timeout_ms));
@@ -1885,18 +1906,14 @@ private:
 
         // Clear write queue and read queue here
         // from oldest to latest, read queue first.
-        // The two queues may have an overlap of one element,
-        // if post_send added the request to pending_read_reqs_
-        // but didn't remove it from pending_write_reqs_ yet.
-        // Detect that with last_cancelled_read_req.
-        ptr<req_msg> last_cancelled_read_req = cancel_pending_requests(pending_read_reqs_, pending_read_reqs_lock_, err_msg, nullptr);
-        cancel_pending_requests(pending_write_reqs_, pending_write_reqs_lock_, err_msg, last_cancelled_read_req);
+        // A request is in at most one of them (see post_send).
+        cancel_pending_requests(pending_read_reqs_, pending_read_reqs_lock_, err_msg);
+        cancel_pending_requests(pending_write_reqs_, pending_write_reqs_lock_, err_msg);
     }
 
-    ptr<req_msg> cancel_pending_requests(std::list<ptr<pending_req_pkg>>& reqs_list,
+    void cancel_pending_requests(std::list<ptr<pending_req_pkg>>& reqs_list,
                                  std::mutex& lock,
-                                 std::string& err_msg,
-                                 ptr<req_msg> skip_first_req) {
+                                 std::string& err_msg) {
         std::list<ptr<pending_req_pkg>> reqs_to_cancel;
         {
             auto_lock(lock);
@@ -1905,8 +1922,6 @@ private:
 
         for (auto it = reqs_to_cancel.begin(); it != reqs_to_cancel.end(); ++it) {
             auto& pkg = *it;
-            if (it == reqs_to_cancel.begin() && pkg->req_ == skip_first_req)
-                continue;
             ptr<resp_msg> rsp;
             if (err_msg.empty()) {
                 err_msg = lstrfmt("socket to host %s is closed").fmt( host_.c_str() );
@@ -1915,13 +1930,7 @@ private:
             pkg->when_done_(rsp, except);
         }
 
-        ptr<req_msg> last_req;
-        if (!reqs_to_cancel.empty())
-            last_req = reqs_to_cancel.back()->req_;
-
         reqs_to_cancel.clear();
-
-        return last_req;
     }
 
     void cancel_socket(const ERROR_CODE& err) {
@@ -2038,31 +2047,22 @@ private:
     }
 
     void post_send(ptr<req_msg>& req, rpc_handler& when_done, uint64_t receive_timeout_ms) {
-        // first process read
+        // Moves the request from the write queue to the read queue under both
+        // locks, so that `close_socket` finds it in exactly one of them.
         bool immediate_action_needed = false;
+        ptr<pending_req_pkg> next_req_pkg{nullptr};
         {
-            auto_lock(pending_read_reqs_lock_);
+            std::lock_guard<std::mutex> write_guard(pending_write_reqs_lock_);
+            std::lock_guard<std::mutex> read_guard(pending_read_reqs_lock_);
             if (abandoned_)
-                return; // close_socket already drained pending_read_reqs_, don't add to it
+                return; // close_socket fails it from pending_write_reqs_
             pending_read_reqs_.push_back(cs_new<pending_req_pkg>(req, when_done, receive_timeout_ms));
             immediate_action_needed = (pending_read_reqs_.size() == 1);
             p_tr("msg to peer %d has been write down, start_log_idx: %" PRIu64 ", "
                  "size: %" PRIu64 ", pending read reqs: %" PRIu64 "", req->get_dst(),
                  req->get_last_log_idx(),
                  req->log_entries().size(), pending_read_reqs_.size());
-        }
 
-        if (immediate_action_needed) {
-            register_response_read(req, when_done, receive_timeout_ms);
-        }
-
-        // next process write
-        ptr<pending_req_pkg> next_req_pkg{nullptr};
-        {
-            auto_lock(pending_write_reqs_lock_);
-            // NOTE:
-            //   The queue can be empty even though there was no `pop_front`,
-            //   due to `close_socket()` when connection is suddenly closed.
             if (!pending_write_reqs_.empty()) {
                 pending_write_reqs_.pop_front();
             }
@@ -2073,6 +2073,10 @@ private:
                      next_req_pkg->req_->get_last_log_idx(),
                      pending_write_reqs_.size());
             }
+        }
+
+        if (immediate_action_needed) {
+            register_response_read(req, when_done, receive_timeout_ms);
         }
 
         if (next_req_pkg) {
@@ -2155,6 +2159,12 @@ private:
         ulong nxt_idx = bs.get_u64();
         byte accepted_val = bs.get_u8();
         int32 carried_data_size = bs.get_i32();
+        if ( carried_data_size < 0 ) {
+            fail_response( req, when_done,
+                           sstrfmt("bad data size %d in response")
+                               .fmt(carried_data_size) );
+            return;
+        }
         ptr<resp_msg> rsp
             ( cs_new<resp_msg>
               ( term, (msg_type)msg_type_val, src, dst,
@@ -2179,7 +2189,13 @@ private:
         }
 
         if (carried_data_size) {
-            ptr<buffer> ctx_buf = buffer::alloc(carried_data_size);
+            ptr<buffer> ctx_buf = alloc_or_null(carried_data_size);
+            if (!ctx_buf) {
+                fail_response( req, when_done,
+                               sstrfmt("cannot allocate %d bytes for response")
+                                   .fmt(carried_data_size) );
+                return;
+            }
             aa::read( ssl_enabled_, ssl_socket_, socket_,
                       asio::buffer(ctx_buf->data(), carried_data_size),
                       std::bind( &asio_rpc_client::ctx_read,
@@ -2192,6 +2208,9 @@ private:
                                  std::placeholders::_1,
                                  std::placeholders::_2 ),
                       use_strand_ ? &ssl_strand_ : nullptr );
+        } else if (flags & INCLUDE_COMPOSITE_CTX) {
+            ptr<buffer> ctx_buf = buffer::alloc(0);
+            ctx_read(req, rsp, when_done, ctx_buf, flags, std::error_code(), 0);
         } else {
             post_read(req, rsp, when_done);
         }
@@ -2216,9 +2235,7 @@ private:
             return;
         }
 
-        if ( !(flags & INCLUDE_META) &&
-             !(flags & INCLUDE_HINT) &&
-	     !(flags & INCLUDE_RESULT_CODE)) {
+        if (!(flags & INCLUDE_COMPOSITE_CTX)) {
             // Neither meta nor hint nor result code exists,
             // just use the buffer as it is for ctx.
             ctx_buf->pos(0);
@@ -2230,12 +2247,24 @@ private:
 
         // Otherwise: buffer contains composite data.
         buffer_serializer bs(ctx_buf);
-        int remaining_len = ctx_buf->size();
+        auto fits = [&bs](size_t len) { return len <= bs.size() - bs.pos(); };
+        auto reject = [&](const char* what) {
+            fail_response( req, when_done,
+                           sstrfmt("malformed %s in response").fmt(what) );
+        };
 
         // 1) Custom meta.
         if (flags & INCLUDE_META) {
-            size_t resp_meta_len = 0;
-            void* resp_meta_raw = bs.get_bytes(resp_meta_len);
+            if (!fits(sizeof(int32))) {
+                reject("meta");
+                return;
+            }
+            size_t resp_meta_len = bs.get_u32();
+            if (!fits(resp_meta_len)) {
+                reject("meta");
+                return;
+            }
+            void* resp_meta_raw = bs.get_raw(resp_meta_len);
 
             // If callback is given, verify meta
             // (if meta is empty, invoke callback according to the flag).
@@ -2252,41 +2281,77 @@ private:
                     return;
                 }
             }
-            remaining_len -= sizeof(int32) + resp_meta_len;
         }
 
         // 2) Hint.
         if (flags & INCLUDE_HINT) {
+            if (!fits(sizeof(uint16_t) * 2)) {
+                reject("hint");
+                return;
+            }
             size_t hint_len = 0;
             uint16_t hint_version = bs.get_u16();
             (void)hint_version;
             hint_len = bs.get_u16();
+            if (hint_len < sizeof(int64) || !fits(hint_len)) {
+                reject("hint");
+                return;
+            }
             rsp->set_next_batch_size_hint_in_bytes(bs.get_i64());
-            remaining_len -= sizeof(uint16_t) * 2 + hint_len;
+            // Skip the bytes a newer writer may append to the hint.
+            bs.pos(bs.pos() + hint_len - sizeof(int64));
         }
 
         // 3) Context.
-        assert(remaining_len >= 0);
-        size_t ctx_len = remaining_len;
-        if (flags & INCLUDE_RESULT_CODE) {
-            ctx_len -= sizeof(int32_t);
+        size_t result_code_len =
+            (flags & INCLUDE_RESULT_CODE) ? sizeof(int32_t) : 0;
+        if (!fits(result_code_len)) {
+            reject("result code");
+            return;
         }
+        size_t ctx_len = bs.size() - bs.pos() - result_code_len;
         if (ctx_len) {
             // It has context, read it.
-            ptr<buffer> actual_ctx = buffer::alloc(ctx_len);
+            ptr<buffer> actual_ctx = alloc_or_null(ctx_len);
+            if (!actual_ctx) {
+                fail_response( req, when_done,
+                               sstrfmt("cannot allocate %zu bytes for response context")
+                                   .fmt(ctx_len) );
+                return;
+            }
             bs.get_buffer(actual_ctx);
             rsp->set_ctx(actual_ctx);
-            remaining_len -= ctx_len;
         }
 
         // 4) Result code
         if (flags & INCLUDE_RESULT_CODE) {
-            assert((size_t)remaining_len >= sizeof(int32_t));
             cmd_result_code res = static_cast<cmd_result_code>(bs.get_i32());
             rsp->set_result_code(res);
         }
 
         post_read(req, rsp, when_done);
+    }
+
+    // Ends the read of the response to `req` with the error
+    // "<what> from peer N, host:port".
+    void fail_response(ptr<req_msg>& req,
+                       rpc_handler& when_done,
+                       const std::string& what)
+    {
+        receive_timer_.cancel();
+        std::string err_msg = what +
+                              sstrfmt(" from peer %d, %s:%s")
+                                  .fmt( req->get_dst(), host_.c_str(),
+                                        port_.c_str() );
+        handle_error(req, err_msg, when_done);
+    }
+
+    static ptr<buffer> alloc_or_null(size_t size) {
+        try {
+            return buffer::alloc(size);
+        } catch (const std::bad_alloc&) {
+            return nullptr;
+        }
     }
 
     bool handle_custom_resp_meta(ptr<req_msg>& req,
@@ -2354,7 +2419,7 @@ private:
             when_done(rsp, except);
         }
 
-        if (next_req_pkg) {
+        if (next_req_pkg && !abandoned_) {
             register_response_read(next_req_pkg->req_,
                                    next_req_pkg->when_done_,
                                    next_req_pkg->timeout_ms_);
@@ -2583,7 +2648,7 @@ std::string asio_service_impl::get_password
 void asio_service_impl::worker_entry() {
     uint32_t worker_id = worker_id_.fetch_add(1);
     std::string thread_name = "nuraft_w_" + std::to_string(worker_id);
-#ifdef __linux__
+#if defined(__linux__) || defined(__FreeBSD__)
     pthread_setname_np(pthread_self(), thread_name.c_str());
 #elif __APPLE__
     pthread_setname_np(thread_name.c_str());

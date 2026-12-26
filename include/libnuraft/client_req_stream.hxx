@@ -96,10 +96,13 @@ public:
      */
     bool is_idle() const;
 
+    // The term this stream was opened for.
+    uint64_t get_term() const { return stream_term_; }
+
 private:
     struct State {
-        alignas(64) std::atomic<bool> abandoned_ {};
-        alignas(64) std::atomic<size_t> in_flight_ {};
+        std::atomic<bool> abandoned_ {};
+        std::atomic<size_t> in_flight_ {};
     };
 
     raft_server* srv_;

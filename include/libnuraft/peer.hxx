@@ -34,6 +34,90 @@ limitations under the License.
 
 namespace nuraft {
 
+/**
+ * Rate limit of the "skipped sending" warnings of a peer. Times are
+ * `timer_helper::get_timeofday_us()` (steady clock).
+ *
+ * At most `limit` warnings are logged per window of `window_ms` (0: the
+ * window never ends). When the budget runs out, one "too verbose" line is
+ * logged, at most once per window, and the peer stays suppressed until a
+ * fast reply. A new window refills the budget and keeps the suppression.
+ */
+class long_pause_log {
+public:
+    enum class verdict {
+        // Log the warning.
+        WARN,
+        // Log that the warnings are suppressed from now.
+        SUPPRESS,
+        // Log nothing.
+        SILENT,
+    };
+
+    long_pause_log()
+        : warnings_(0)
+        , window_start_us_(0)
+        , suppressed_since_us_(0)
+        , suppressed_(false)
+        {}
+
+    // A fresh budget and no suppression, with a window from `now_us`.
+    void restart(uint64_t now_us) {
+        warnings_ = 0;
+        window_start_us_ = now_us;
+        suppressed_ = false;
+    }
+
+    // What to log for a pause longer than the heartbeat interval.
+    verdict on_pause(uint64_t now_us, int32 limit, uint64_t window_ms) {
+        if ( window_ms > 0 &&
+             ( now_us - window_start_us_ ) / 1000 >= window_ms ) {
+            // A new window: a fresh budget, the suppression stays.
+            warnings_ = 0;
+            window_start_us_ = now_us;
+        }
+        if (warnings_ < limit) {
+            warnings_.fetch_add(1);
+            return verdict::WARN;
+        }
+        if ( limit > 0 &&
+             !suppressed_ &&
+             suppressed_since_us_ <= window_start_us_ ) {
+            // Reported once per window: a new episode in the same
+            // window has no budget left and stays silent.
+            suppressed_since_us_ = now_us;
+            suppressed_ = true;
+            return verdict::SUPPRESS;
+        }
+        return verdict::SILENT;
+    }
+
+    bool is_suppressed() const { return suppressed_; }
+
+    // Ends the suppression after a fast reply. Returns how long it lasted,
+    // in ms.
+    uint64_t end_suppression(uint64_t now_us) {
+        suppressed_ = false;
+        return ( now_us - suppressed_since_us_ ) / 1000;
+    }
+
+    // Number of warnings logged in the current window.
+    int32 warnings() const { return warnings_; }
+
+    // Moves the start of the current window, for tests.
+    void set_window_start_us(uint64_t v) { window_start_us_ = v; }
+
+private:
+    std::atomic<int32> warnings_;
+    std::atomic<uint64_t> window_start_us_;
+
+    // When the budget ran out. It stays after `suppressed_` is cleared.
+    std::atomic<uint64_t> suppressed_since_us_;
+
+    // `true` from the moment the budget ran out until a fast reply.
+    std::atomic<bool> suppressed_;
+};
+
 class snapshot;
 class peer {
 public:
@@ -51,6 +135,8 @@ public:
         , next_log_idx_(0)
         , last_accepted_log_idx_(0)
         , sm_committed_idx_(0)
+        , reported_config_idx_(0)
+        , config_report_rpc_id_(0)
         , next_batch_size_hint_in_bytes_(0)
         , matched_idx_(0)
         , next_log_idx_floor_(0)
@@ -65,17 +151,15 @@ public:
                             timer_task_type::heartbeat_timer ) )
         , snp_sync_ctx_(nullptr)
         , lock_()
-        , long_pause_warnings_(0)
-        , network_recoveries_(0)
-        , manual_free_(false)
         , rpc_errs_(0)
         , stale_rpc_responses_(0)
+        , other_server_responses_(0)
         , last_sent_idx_(0)
         , cnt_not_applied_(0)
         , cnt_backward_log_probe_(0)
         , leave_requested_(false)
         , hb_cnt_since_leave_(0)
-        , stepping_down_(false)
+        , hb_cnt_since_removal_(0)
         , reconn_scheduled_(false)
         , reconn_backoff_(0)
         , suppress_following_error_(false)
@@ -93,6 +177,7 @@ public:
         reset_ls_timer();
         reset_resp_timer();
         reset_active_timer();
+        long_pause_.restart(timer_helper::get_timeofday_us());
     }
 
     __nocopy__(peer);
@@ -197,6 +282,23 @@ public:
         sm_committed_idx_ = to;
     }
 
+    // The config log index that this peer last reported, or 0. A report
+    // holds only for the RPC client that delivered it: a peer that
+    // reconnects may have restarted without the snapshot receiver exclusion.
+    uint64_t get_reported_config_idx() {
+        std::lock_guard<std::mutex> l(rpc_protector_);
+        uint64_t rpc_client_id = config_report_rpc_id_;
+        if (!rpc_client_id || !rpc_ || rpc_->get_id() != rpc_client_id) {
+            return 0;
+        }
+        return reported_config_idx_;
+    }
+
+    void set_config_report(uint64_t rpc_client_id, uint64_t config_idx) {
+        reported_config_idx_ = config_idx;
+        config_report_rpc_id_ = rpc_client_id;
+    }
+
     int64 get_next_batch_size_hint_in_bytes() const {
         return next_batch_size_hint_in_bytes_;
     }
@@ -251,10 +353,13 @@ public:
         hb_interval_ = new_interval;
     }
 
+    // A non-zero `timeout_ms` bounds the connection, the send and the read
+    // of the response.
     void send_req(ptr<peer> myself,
                   ptr<req_msg>& req,
                   rpc_handler& handler,
-                  bool streaming = false);
+                  bool streaming = false,
+                  uint64_t timeout_ms = 0);
 
     void shutdown();
 
@@ -274,17 +379,8 @@ public:
     void reset_active_timer()       { last_active_timer_.reset(); }
     uint64_t get_active_timer_us()  { return last_active_timer_.get_us(); }
 
-    void reset_long_pause_warnings()    { long_pause_warnings_ = 0; }
-    void inc_long_pause_warnings()      { long_pause_warnings_.fetch_add(1); }
-    int32 get_long_puase_warnings()     { return long_pause_warnings_; }
-
-    void reset_recovery_cnt()       { network_recoveries_ = 0; }
-    void inc_recovery_cnt()         { network_recoveries_.fetch_add(1); }
-    int32 get_recovery_cnt() const  { return network_recoveries_; }
-
-    void reset_manual_free()    { manual_free_ = false; }
-    void set_manual_free()      { manual_free_ = true; }
-    bool is_manual_free()       { return manual_free_; }
+    long_pause_log& long_pause() { return long_pause_; }
+    const long_pause_log& long_pause() const { return long_pause_; }
 
     bool recreate_rpc(ptr<srv_config>& config,
                       context& ctx,
@@ -297,6 +393,10 @@ public:
         rpc_.reset();
     }
 
+    // Closes the RPC client `rpc_client_id` if it is still the current one,
+    // as an RPC error does, so the next request connects again.
+    void close_rpc(uint64_t rpc_client_id);
+
     void reset_rpc_errs()   { rpc_errs_ = 0; }
     void inc_rpc_errs()     { rpc_errs_.fetch_add(1); }
     int32 get_rpc_errs()    { return rpc_errs_; }
@@ -304,6 +404,9 @@ public:
     void reset_stale_rpc_responses()    { stale_rpc_responses_ = 0; }
     int32_t inc_stale_rpc_responses()   { return stale_rpc_responses_.fetch_add(1); }
     int32_t get_stale_rpc_responses()   { return stale_rpc_responses_; }
+
+    void reset_other_server_responses()     { other_server_responses_ = 0; }
+    int32_t inc_other_server_responses()    { return other_server_responses_.fetch_add(1); }
 
     void set_last_sent_idx(ulong to)    { last_sent_idx_ = to; }
     ulong get_last_sent_idx() const     { return last_sent_idx_.load(); }
@@ -317,14 +420,17 @@ public:
     int32 inc_cnt_backward_log_probe()        { return cnt_backward_log_probe_.fetch_add(1) + 1; }
     int32 get_cnt_backward_log_probe() const  { return cnt_backward_log_probe_; }
 
-    void step_down()                { stepping_down_ = true; }
-    bool is_stepping_down() const   { return stepping_down_.load(); }
-
     void set_leave_flag()           { leave_requested_= true; }
+    void reset_leave_flag()         { leave_requested_ = false; }
     bool is_leave_flag_set() const  { return leave_requested_.load(); }
 
     void inc_hb_cnt_since_leave()           { hb_cnt_since_leave_.fetch_add(1); }
+    void reset_hb_cnt_since_leave()         { hb_cnt_since_leave_ = 0; }
     int32 get_hb_cnt_since_leave() const    { return hb_cnt_since_leave_; }
+
+    void inc_hb_cnt_since_removal()         { hb_cnt_since_removal_.fetch_add(1); }
+    void reset_hb_cnt_since_removal()       { hb_cnt_since_removal_ = 0; }
+    int32 get_hb_cnt_since_removal() const  { return hb_cnt_since_removal_; }
 
     void schedule_reconnection() {
         reconn_timer_.set_duration_sec(3);
@@ -494,8 +600,12 @@ private:
                            ptr<rpc_result>& pending_result,
                            bool streaming,
                            size_t req_size_bytes,
+                           uint64_t req_send_time_us,
                            ptr<resp_msg>& resp,
                            ptr<rpc_exception>& err);
+
+    // Requires `rpc_protector_`.
+    void close_rpc_locked();
 
     /**
      * Information (config) of this server.
@@ -553,6 +663,17 @@ private:
      * The committed log index of the state machine of this peer.
      */
     std::atomic<uint64_t> sm_committed_idx_;
+
+    /**
+     * Log index of the config of this peer, as its last report says.
+     */
+    std::atomic<uint64_t> reported_config_idx_;
+
+    /**
+     * ID of the RPC client that delivered the last report of this peer,
+     * if that report has its config log index, or zero.
+     */
+    std::atomic<uint64_t> config_report_rpc_id_;
 
     /**
      * Hint of the next log batch size in bytes.
@@ -633,20 +754,9 @@ private:
     timer_helper last_active_timer_;
 
     /**
-     * Counter of long pause warnings.
+     * Rate limit of the "skipped sending" warnings.
      */
-    std::atomic<int32> long_pause_warnings_;
-
-    /**
-     * Counter of recoveries after long pause.
-     */
-    std::atomic<int32> network_recoveries_;
-
-    /**
-     * `true` if user manually clear the `busy_flag_` before
-     * getting response from this server.
-     */
-    std::atomic<bool> manual_free_;
+    long_pause_log long_pause_;
 
     /**
      * For tracking RPC error.
@@ -657,6 +767,11 @@ private:
      * For tracking stale RPC responses from the old client.
      */
     std::atomic<int32> stale_rpc_responses_;
+
+    /**
+     * For tracking responses from a server of another ID at this endpoint.
+     */
+    std::atomic<int32> other_server_responses_;
 
     /**
      * Start log index of the last sent append entries request.
@@ -675,21 +790,22 @@ private:
     std::atomic<int32> cnt_backward_log_probe_;
 
     /**
-     * `true` if leave request has been sent to this peer.
+     * `true` if this leadership is removing this peer: it sent the leave
+     * request, or it took over a removal config of an earlier leader.
      */
     std::atomic<bool> leave_requested_;
 
     /**
-     * Number of HB timeout after leave requested.
+     * Number of HB timeouts since the leave request. Once the removal config
+     * of this peer is committed, since that commit or its last progress.
      */
     std::atomic<int32> hb_cnt_since_leave_;
 
     /**
-     * `true` if this peer responded to leave request so that
-     * will be removed from cluster soon.
-     * To avoid HB timer trying to do something with this peer.
+     * Number of HB timeouts since the removal config of this peer was
+     * committed.
      */
-    std::atomic<bool> stepping_down_;
+    std::atomic<int32> hb_cnt_since_removal_;
 
     /**
      * For re-connection.

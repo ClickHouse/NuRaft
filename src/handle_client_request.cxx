@@ -223,38 +223,32 @@ ptr<resp_msg> raft_server::handle_cli_req(req_msg& req,
     if (num_entries) {
         log_store_->end_of_append_batch(last_idx - num_entries + 1, num_entries);
     }
-    try_update_precommit_index(last_idx);
-    resp_idx = log_store_->next_slot();
 
-    // Finished appending logs and pre_commit of itself.
-    cb_func::Param param(id_, leader_);
-    param.ctx = &last_idx;
-    CbReturnCode rc = ctx_->cb_func_.call(cb_func::AppendLogs, &param);
-    if (rc == CbReturnCode::ReturnNull) return nullptr;
-
-    size_t sleep_us = debugging_options::get_instance()
-                      .handle_cli_req_sleep_us_.load(std::memory_order_relaxed);
-    if (sleep_us) {
-        // Sleep if the debugging option is given.
-        timer_helper::sleep_us(sleep_us);
-    }
-
+    ptr<commit_ret_elem> elem = nullptr;
     if (!get_config()->is_async_replication()) {
         // Sync replication:
         //   Set callback function for `last_idx`.
-        ptr<commit_ret_elem> elem = cs_new<commit_ret_elem>();
+        elem = cs_new<commit_ret_elem>();
         elem->idx_ = last_idx;
         elem->result_code_ = cmd_result_code::TIMEOUT;
 
         {   auto_lock(commit_ret_elems_lock_);
-            auto entry = commit_ret_elems_.find(last_idx);
-            if (entry != commit_ret_elems_.end()) {
-                // Commit thread was faster than this.
-                elem = entry->second;
-                p_tr("commit thread was faster than this thread: %" PRIu64, last_idx);
-            } else {
-                commit_ret_elems_.insert( std::make_pair(last_idx, elem) );
+            if (stopping_) {
+                // `shutdown` and `stop_server` set `stopping_` before they
+                // drop the pending results, so this one would never be set.
+                p_wn("stopping, cancelled client request %" PRIu64, last_idx);
+                resp->set_result_code(cmd_result_code::CANCELLED);
+                if (ctx_->get_params()->return_method_ == raft_params::async_handler) {
+                    resp->set_async_cb
+                          ( std::bind( &raft_server::handle_cli_req_callback_async,
+                                       this,
+                                       cancelled_result() ) );
+                }
+                resp->accept(log_store_->next_slot());
+                return resp;
             }
+
+            commit_ret_elems_[last_idx] = elem;
 
             switch (ctx_->get_params()->return_method_) {
             case raft_params::blocking:
@@ -268,9 +262,7 @@ ptr<resp_msg> raft_server::handle_cli_req(req_msg& req,
 
             case raft_params::async_handler:
                 // Async handler: create & set async result object.
-                if (!elem->async_result_) {
-                    elem->async_result_ = cs_new< cmd_result< ptr<buffer> > >();
-                }
+                elem->async_result_ = cs_new< cmd_result< ptr<buffer> > >();
                 resp->set_async_cb
                       ( std::bind( &raft_server::handle_cli_req_callback_async,
                                    this,
@@ -285,6 +277,34 @@ ptr<resp_msg> raft_server::handle_cli_req(req_msg& req,
         p_dv( "asynchronously replicated %" PRIu64 ", return value %s",
               last_idx, ret_value ? "set" : "null" );
         resp->set_ctx(ret_value);
+    }
+
+    // The registration above must stay before this publish: nothing above
+    // `precommit_index_` is replicated or counted for the commit, so the
+    // commit and the scan always find the result of `last_idx`.
+    try_update_precommit_index(last_idx);
+    resp_idx = log_store_->next_slot();
+
+    // Finished appending logs and pre_commit of itself.
+    cb_func::Param param(id_, leader_);
+    param.ctx = &last_idx;
+    CbReturnCode rc = CbReturnCode::Ok;
+    try {
+        rc = ctx_->cb_func_.call(cb_func::AppendLogs, &param);
+    } catch (...) {
+        if (resp->has_cb()) release_commit_ret_elem(elem);
+        throw;
+    }
+    if (rc == CbReturnCode::ReturnNull) {
+        if (resp->has_cb()) release_commit_ret_elem(elem);
+        return nullptr;
+    }
+
+    size_t sleep_us = debugging_options::get_instance()
+                      .handle_cli_req_sleep_us_.load(std::memory_order_relaxed);
+    if (sleep_us) {
+        // Sleep if the debugging option is given.
+        timer_helper::sleep_us(sleep_us);
     }
 
     resp->accept(resp_idx);
@@ -346,28 +366,23 @@ ptr<resp_msg> raft_server::handle_cli_req_callback(ptr<commit_ret_elem> elem,
     uint64_t idx = 0;
     uint64_t elapsed_us = 0;
     ptr<buffer> ret_value = nullptr;
+    cmd_result_code result_code = cmd_result_code::TIMEOUT;
     {   auto_lock(commit_ret_elems_lock_);
         idx = elem->idx_;
         elapsed_us = elem->timer_.get_us();
         ret_value = elem->ret_value_;
-        elem->callback_invoked_ = true;
-        if (elem->result_code_ != cmd_result_code::TIMEOUT) {
-            commit_ret_elems_.erase(elem->idx_);
-        } else {
-            p_dv("Client timeout leave commit thread to remove commit_ret_elem %" PRIu64,
-                 idx);
-        }
-        p_dv("remaining elems in waiting queue: %zu", commit_ret_elems_.size());
+        result_code = elem->result_code_;
     }
+    release_commit_ret_elem(elem);
 
-    if (elem->result_code_ == cmd_result_code::OK) {
+    if (result_code == cmd_result_code::OK) {
         p_dv( "[OK] commit_ret_cv %" PRIu64 " wake up (%" PRIu64 " us), return value %s",
               idx, elapsed_us, ret_value ? "set" : "null" );
     } else {
         // Null `ret_value`, most likely timeout.
         p_wn( "[NOT OK] commit_ret_cv %" PRIu64 " wake up (%" PRIu64 " us), "
               "return value %s, result code %d",
-              idx, elapsed_us, ret_value ? "set" : "null", elem->result_code_ );
+              idx, elapsed_us, ret_value ? "set" : "null", result_code );
         bool valid_leader = check_leadership_validity();
         if (valid_leader) {
             p_in("leadership is still valid");
@@ -376,7 +391,7 @@ ptr<resp_msg> raft_server::handle_cli_req_callback(ptr<commit_ret_elem> elem,
         }
     }
     resp->set_ctx(ret_value);
-    resp->set_result_code(elem->result_code_);
+    resp->set_result_code(result_code);
 
     return resp;
 }
@@ -386,6 +401,18 @@ ptr< cmd_result< ptr<buffer> > >
 {
     async_res->accept();
     return async_res;
+}
+
+void raft_server::release_commit_ret_elem(const ptr<commit_ret_elem>& elem) {
+    auto_lock(commit_ret_elems_lock_);
+    elem->callback_invoked_ = true;
+    if (elem->result_code_ != cmd_result_code::TIMEOUT) {
+        commit_ret_elems_.erase(elem->idx_);
+    } else {
+        p_dv("leave commit_ret_elem %" PRIu64 " to the commit thread to remove",
+             elem->idx_);
+    }
+    p_dv("remaining elems in waiting queue: %zu", commit_ret_elems_.size());
 }
 
 void raft_server::drop_all_pending_commit_elems() {

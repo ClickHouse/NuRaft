@@ -64,6 +64,8 @@ public:
 
     bool compact(ulong last_log_index);
 
+    bool discard_all(ulong last_log_index);
+
     bool is_conf(ulong index);
 
     bool flush();
@@ -73,6 +75,8 @@ public:
     ulong last_durable_index();
 
     void set_disk_delay(raft_server* raft, size_t delay_ms);
+
+    void set_read_failure(bool fail) { read_failure_ = fail; }
 
 private:
     static ptr<log_entry> make_clone(const ptr<log_entry>& entry);
@@ -132,6 +136,11 @@ private:
      * Last written log index.
      */
     std::atomic<uint64_t> disk_emul_last_durable_index_;
+
+    /**
+     * If set, `entry_at` throws, emulating a failed read from disk.
+     */
+    std::atomic<bool> read_failure_;
 
     // Testing purpose --------------- END
 };

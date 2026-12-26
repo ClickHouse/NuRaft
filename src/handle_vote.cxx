@@ -29,6 +29,7 @@ limitations under the License.
 #include "tracer.hxx"
 
 #include <cassert>
+#include <set>
 #include <sstream>
 
 namespace nuraft {
@@ -43,6 +44,52 @@ bool raft_server::check_cond_for_zp_election() {
         return true;
     }
     return false;
+}
+
+ulong raft_server::unapplied_config_scan_start(ulong config_log_idx) {
+    return std::max( std::max( sm_commit_index_ + 1,
+                               log_store_->start_index() ),
+                     config_log_idx + 1 );
+}
+
+void raft_server::forget_leader() {
+    hb_alive_ = false;
+    leader_ = -1;
+}
+
+ulong raft_server::get_unapplied_voter_change_idx() {
+    std::set<int32> counted;
+    for (auto& entry: peers_) {
+        ptr<peer>& pp = entry.second;
+        auto_lock(pp->get_lock());
+        if (is_regular_member(pp)) counted.insert(pp->get_id());
+    }
+    if (!im_learner_) counted.insert(id_);
+
+    ulong s_idx = unapplied_config_scan_start(get_config()->get_log_idx());
+    ulong e_idx = std::min( quick_commit_index_.load(),
+                            log_store_->next_slot() - 1 );
+    for (ulong ii = s_idx; ii <= e_idx; ++ii) {
+        ptr<cluster_config> conf;
+        try {
+            if (!log_store_->is_conf(ii)) continue;
+            conf = cluster_config::deserialize(log_store_->entry_at(ii)->get_buf());
+        } catch (std::exception& ex) {
+            p_er("failed to read log %" PRIu64 " while checking for a voter "
+                 "change, treat it as one: %s", ii, ex.what());
+            return ii;
+        }
+        if (get_voter_ids(conf) != counted) return ii;
+    }
+    return 0;
+}
+
+std::set<int32> raft_server::get_voter_ids(const ptr<cluster_config>& conf) {
+    std::set<int32> voters;
+    for (const ptr<srv_config>& s: conf->get_servers()) {
+        if (!s->is_learner() && !s->is_new_joiner()) voters.insert(s->get_id());
+    }
+    return voters;
 }
 
 void raft_server::request_prevote() {
@@ -109,22 +156,10 @@ void raft_server::request_prevote() {
         p_wn("2-node cluster's pre-vote is failing long time, "
              "adjust quorum to 1");
 
-        cb_func::Param cb_param(id_, leader_, -1);
-        CbReturnCode rc =
-            ctx_->cb_func_.call(cb_func::AutoAdjustQuorum, &cb_param);
-        if (rc == CbReturnCode::ReturnNull) {
-            // Callback function rejected the adjustment.
-            p_wn("quorum size adjustment was declined by callback");
-        } else {
-            ptr<raft_params> clone = cs_new<raft_params>(*params);
-            clone->custom_commit_quorum_size_ = 1;
-            clone->custom_election_quorum_size_ = 1;
-            ctx_->set_params(clone);
-        }
+        auto_adjust_quorum_to_one(params, -1);
     }
 
-    hb_alive_ = false;
-    leader_ = -1;
+    forget_leader();
     role_ = srv_role::candidate;
     index_at_becoming_leader_ = 0;
     pre_vote_.reset(state_->get_term());
@@ -197,6 +232,22 @@ void raft_server::request_prevote() {
 }
 
 void raft_server::initiate_vote(bool force_vote) {
+    if (im_learner_) {
+        p_wn("this server is a learner, will not initiate vote");
+        return;
+    }
+
+    ulong voter_change_idx = get_unapplied_voter_change_idx();
+    if (voter_change_idx) {
+        p_wn("config %" PRIu64 " is committed but not applied and changes "
+             "the voters (or cannot be read), will not initiate vote",
+             voter_change_idx);
+        // It has no leader now: it must not deny pre-votes.
+        forget_leader();
+        if (force_vote) refused_takeover_term_ = state_->get_term();
+        return;
+    }
+
     int grace_period = ctx_->get_params()->grace_period_of_lagging_state_machine_;
     ulong cur_term = state_->get_term();
     if ( !force_vote &&
@@ -238,21 +289,20 @@ void raft_server::initiate_vote(bool force_vote) {
         // Request vote when
         //  1) my priority satisfies the target, OR
         //  2) I'm the only node in the group.
+        // Cleared before the term, so the new term is never paired with
+        // the previous leader.
+        leader_ = -1;
         state_->inc_term();
-        state_->set_voted_for(-1);
+        reset_term_state();
         role_ = srv_role::candidate;
         index_at_becoming_leader_ = 0;
-        votes_granted_ = 0;
-        votes_responded_ = 0;
-        election_completed_ = false;
         // NOTE: Following `request_vote` will call `save_state()`,
         //       hence we don't call it here even though `state_` changes.
         request_vote(force_vote);
     }
 
     if (role_ != srv_role::leader) {
-        hb_alive_ = false;
-        leader_ = -1;
+        forget_leader();
     }
 }
 
@@ -314,14 +364,21 @@ void raft_server::request_vote(bool force_vote) {
 }
 
 ptr<resp_msg> raft_server::handle_vote_req(req_msg& req) {
+    const ulong last_log_idx = log_store_->next_slot() - 1;
+    // An empty, fully compacted log store returns a dummy entry with
+    // term zero. Its logical last index is still the snapshot boundary.
+    // Use the same snapshot-aware lookup as outgoing RequestVote so
+    // compaction cannot make an older candidate appear more up to date.
+    const ulong last_log_term = term_for_log(last_log_idx);
+
     p_in("[VOTE REQ] my role %s, from peer %d, "
          "log term: req %" PRIu64 " / mine %" PRIu64 "\n"
          "last idx: req %" PRIu64 " / mine %" PRIu64
          ", term: req %" PRIu64 " / mine %" PRIu64 "\n"
          "priority: target %d / mine %d, voted_for %d",
          srv_role_to_string(role_).c_str(),
-         req.get_src(), req.get_last_log_term(), log_store_->last_entry()->get_term(),
-         req.get_last_log_idx(), log_store_->next_slot()-1,
+         req.get_src(), req.get_last_log_term(), last_log_term,
+         req.get_last_log_idx(), last_log_idx,
          req.get_term(), state_->get_term(),
          target_priority_, my_priority_, state_->get_voted_for());
 
@@ -332,9 +389,9 @@ ptr<resp_msg> raft_server::handle_vote_req(req_msg& req) {
                           req.get_src() ) );
 
     bool log_okay =
-        req.get_last_log_term() > log_store_->last_entry()->get_term() ||
-        ( req.get_last_log_term() == log_store_->last_entry()->get_term() &&
-          log_store_->next_slot() - 1 <= req.get_last_log_idx() );
+        req.get_last_log_term() > last_log_term ||
+        ( req.get_last_log_term() == last_log_term &&
+          last_log_idx <= req.get_last_log_idx() );
 
     bool grant =
         req.get_term() == state_->get_term() &&
@@ -489,6 +546,16 @@ void raft_server::handle_prevote_resp(resp_msg& resp) {
         return;
     }
 
+    if ( role_ != srv_role::candidate ||
+         pre_vote_.term_ != state_->get_term() ) {
+        // This pre-vote has ended: a leader was accepted or the term moved on.
+        p_in("[PRE-VOTE RESP] from peer %d, pre-vote term %" PRIu64 " has ended, "
+             "my role %s, term %" PRIu64 ". ignore it.",
+             resp.get_src(), pre_vote_.term_,
+             srv_role_to_string(role_).c_str(), state_->get_term());
+        return;
+    }
+
     if (resp.get_accepted()) {
         // Accept: means that this peer is not receiving HB.
         pre_vote_.dead_++;
@@ -525,10 +592,8 @@ void raft_server::handle_prevote_resp(resp_msg& resp) {
             // Immediately initiate actual vote.
             initiate_vote();
 
-            // restart the election timer if this is not yet a leader
-            if (role_ != srv_role::leader) {
-                restart_election_timer();
-            }
+            // Restart the election timer, unless this server is the leader now.
+            restart_election_timer();
 
         } else {
             p_in("[PRE-VOTE DONE] actual vote is already initiated, do nothing");

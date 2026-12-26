@@ -35,7 +35,7 @@ limitations under the License.
 
 #include <signal.h>
 #include <stdarg.h>
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
     #include <sys/time.h>
 #endif
 
@@ -354,7 +354,7 @@ public:
     static int getTzGap();
     static void handleSegFault(int sig);
     static void handleSegAbort(int sig);
-#if defined(__linux__) || defined(__APPLE__)
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
     static void handleStackTrace(int sig, siginfo_t* info, void* secret);
 #endif
     static void flushWorker();

@@ -22,7 +22,9 @@ limitations under the License.
 #include "peer.hxx"
 #include "raft_server_handler.hxx"
 
+#include <functional>
 #include <map>
+#include <mutex>
 #include <unordered_map>
 
 class SimpleLogger;
@@ -42,11 +44,13 @@ public:
                 ptr<FakeNetworkBase>& _base);
 
     struct ReqPkg {
-        ReqPkg(ptr<req_msg>& _req, rpc_handler& _when_done)
-            : req(_req), whenDone(_when_done)
+        ReqPkg(ptr<req_msg>& _req, rpc_handler& _when_done,
+               uint64_t _timeout_ms = 0)
+            : req(_req), whenDone(_when_done), timeoutMs(_timeout_ms)
             {}
         ptr<req_msg> req;
         rpc_handler whenDone;
+        uint64_t timeoutMs;
     };
 
     struct RespPkg {
@@ -76,7 +80,7 @@ public:
 
     // Similar to `deliverReqTo`, but delivers request from the stale connections.
     // The response as a result of the request will be ignored.
-    bool delieverStaleReqTo(const std::string& endpoint);
+    bool delieverStaleReqTo(const std::string& endpoint, bool keep_resp = false);
 
     void delieverAllTo(const std::string& endpoint);
 
@@ -97,6 +101,11 @@ public:
     size_t getNumPendingResps(const std::string& endpoint);
 
     ptr<req_msg> getFirstPendingReq(const std::string& endpoint);
+
+    // The timeout that the first pending request was sent with.
+    uint64_t getFirstPendingReqTimeout(const std::string& endpoint);
+
+    ptr<resp_msg> getFirstPendingResp(const std::string& endpoint);
 
     void goesOffline() { online = false; }
 
@@ -164,6 +173,11 @@ public:
         return get_num_voting_members(srv);
     }
 
+    size_t getNumStalePeers(raft_server* srv)
+    {
+        return get_num_stale_peers(srv);
+    }
+
     int32 getStepsToDown(raft_server* srv)
     {
         return get_steps_to_down(srv);
@@ -207,7 +221,30 @@ public:
         request_prevote(srv);
     }
 
+    void handlePeerResp(raft_server* srv, ptr<resp_msg> resp)
+    {
+        ptr<rpc_exception> err;
+        handle_peer_resp(srv, resp, err);
+    }
+
     bool isOnline() const { return online; }
+
+    // Clients of this network fail every `send` inline and become abandoned.
+    void setFailSendsInline(bool to) { failSendsInline = to; }
+
+    bool failsSendsInline() const { return failSendsInline; }
+
+    // Clients of this network call `hook` after queueing a request, on the
+    // thread that sends it.
+    void setSendHook(std::function<void(ptr<req_msg>&)> hook) {
+        std::lock_guard<std::mutex> l(sendHookLock);
+        sendHook = std::move(hook);
+    }
+
+    std::function<void(ptr<req_msg>&)> getSendHook() {
+        std::lock_guard<std::mutex> l(sendHookLock);
+        return sendHook;
+    }
 
     void stop();
 
@@ -239,6 +276,10 @@ public:
 
     bool isServerOutOfLogRange(raft_server* srv) {
         return is_out_of_log_range(srv);
+    }
+
+    srv_role getServerRole(raft_server* srv) {
+        return get_role(srv);
     }
 
     bool hasPeerSnapshotSyncCtx(raft_server* srv, int32 peer_id) {
@@ -430,6 +471,10 @@ public:
         become_leader(srv);
     }
 
+    ptr<rpc_client> createLeaderClient(raft_server* srv, int32 leader_id) {
+        return create_leader_client(srv, leader_id);
+    }
+
     void handleInstallSnapshotRespNewMember(raft_server* srv, resp_msg& resp) {
         handle_install_snapshot_resp_new_member(srv, resp);
     }
@@ -438,8 +483,37 @@ public:
         return get_srv_to_join(srv);
     }
 
+    bool isServerToJoinSnapshotRetryRequired(raft_server* srv) {
+        return is_srv_to_join_snp_retry_required(srv);
+    }
+
+    void agePeerResponse(raft_server* srv, int peer_id, int64_t ms) {
+        ptr<peer> pp = getPeer(srv, peer_id);
+        if (pp) {
+            age_peer_response(pp, ms);
+        }
+    }
+
+    void ageServerToJoinProgress(raft_server* srv, int64_t ms) {
+        age_join_progress(srv, ms);
+    }
+
+    void ageServerToJoinResponse(raft_server* srv, int64_t ms) {
+        ptr<peer> joiner = get_srv_to_join(srv);
+        if (joiner) {
+            age_peer_response(joiner, ms);
+        }
+    }
+
     void handleExtendedResp(raft_server* srv, ptr<resp_msg> resp) {
         ptr<rpc_exception> err;
+        handle_ext_resp(srv, resp, err);
+    }
+
+    void handleExtendedRespErr(raft_server* srv, ptr<req_msg> req) {
+        ptr<resp_msg> resp;
+        ptr<rpc_exception> err =
+            cs_new<rpc_exception>("failed for testing", req);
         handle_ext_resp(srv, resp, err);
     }
 
@@ -516,6 +590,10 @@ private:
     std::mutex clientsLock;
     std::list< ptr<FakeClient> > staleClients;
     bool online;
+    bool failSendsInline;
+
+    std::mutex sendHookLock;
+    std::function<void(ptr<req_msg>&)> sendHook;
 };
 
 class FakeNetworkBase {
@@ -559,10 +637,15 @@ public:
 
     bool is_abandoned() const;
 
+    void abandon();
+
+    void setAbandoned(bool to) { abandoned = to; }
+
 private:
     uint64_t myId;
     FakeNetwork* motherNet;
     FakeNetwork* dstNet;
+    bool abandoned;
     std::list<FakeNetwork::ReqPkg> pendingReqs;
     std::list<FakeNetwork::RespPkg> pendingResps;
 };
@@ -580,6 +663,17 @@ public:
 
     size_t getNumPendingTasks(int type = -1);
 
+    // Run the next task of `type` as soon as it is scheduled.
+    void invokeOnSchedule(int type) {
+        std::lock_guard<std::mutex> l(tasksLock);
+        invokeOnScheduleType = type;
+    }
+
+    int32 getLastScheduleDelay() {
+        std::lock_guard<std::mutex> l(tasksLock);
+        return lastScheduleDelay;
+    }
+
 private:
     void cancel_impl(ptr<delayed_task>& task);
 
@@ -588,6 +682,10 @@ private:
     std::mutex tasksLock;
 
     std::list< ptr<delayed_task> > tasks;
+
+    int invokeOnScheduleType = -1;
+
+    int32 lastScheduleDelay = 0;
 
     SimpleLogger* myLog;
 };

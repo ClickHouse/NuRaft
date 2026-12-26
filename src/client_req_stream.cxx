@@ -7,6 +7,8 @@
 #include "raft_server.hxx"
 #include "rpc_cli.hxx"
 
+#include <cstddef>
+
 namespace nuraft {
 
 client_req_stream::client_req_stream(raft_server& srv,
@@ -19,7 +21,10 @@ client_req_stream::client_req_stream(raft_server& srv,
     , send_timeout_ms_(send_timeout_ms)
     , supports_pipelining_(rpc_ ? rpc_->supports_pipelining() : true)
     , state_(cs_new<State>())
-{}
+{
+    static_assert(alignof(State) <= alignof(std::max_align_t),
+                  "cs_new cannot allocate an over-aligned State before C++17");
+}
 
 void client_req_stream::append(std::vector< ptr<buffer> > logs)
 {

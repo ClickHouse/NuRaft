@@ -24,6 +24,7 @@ limitations under the License.
 #include "test_common.h"
 
 #include <cassert>
+#include <functional>
 #include <limits>
 #include <list>
 #include <map>
@@ -56,7 +57,11 @@ public:
         , lastCommittedConfigIdx(0)
         , targetSnpReadFailures(0)
         , snpDelayMs(0)
+        , targetSnpObjRestarts(0)
+        , snpObjRestartTo(0)
+        , keepReceivedSnapshotApart(false)
         , numSnapshotCreations(0)
+        , numSnapshotApplies(0)
         , myLog(logger)
     {
         (void)myLog;
@@ -66,11 +71,13 @@ public:
 
     ptr<buffer> commit(const ulong log_idx, buffer& data) {
         std::lock_guard<std::mutex> ll(dataLock);
+        if (!matchesPreCommit(log_idx, data)) numCommitsWithoutPreCommit++;
         commits[log_idx] = buffer::copy(data);
 
         ptr<buffer> ret = buffer::alloc(sizeof(ulong));
         buffer_serializer bs(ret);
         bs.put_u64(log_idx);
+        commitResults[log_idx] = ret;
         return ret;
     }
 
@@ -80,7 +87,10 @@ public:
 
     ptr<buffer> pre_commit(const ulong log_idx, buffer& data) {
         std::lock_guard<std::mutex> ll(dataLock);
+        if (preCommits.count(log_idx)) numRepeatedPreCommits++;
         preCommits[log_idx] = buffer::copy(data);
+        preCommitIdxs.push_back(log_idx);
+        preCommitsAndRollbacks.emplace_back(true, log_idx);
 
         ptr<buffer> ret = buffer::alloc(sizeof(ulong));
         buffer_serializer bs(ret);
@@ -90,7 +100,16 @@ public:
 
     void rollback(const ulong log_idx, buffer& data) {
         std::lock_guard<std::mutex> ll(dataLock);
+        if (!matchesPreCommit(log_idx, data)) numRollbacksWithoutPreCommit++;
         rollbacks.push_back(log_idx);
+        preCommitsAndRollbacks.emplace_back(false, log_idx);
+        preCommits.erase(log_idx);
+        events.push_back("rollback " + std::to_string(log_idx));
+    }
+
+    void rollback_config(const ulong log_idx, ptr<cluster_config>& conf) {
+        std::lock_guard<std::mutex> ll(dataLock);
+        events.push_back("rollback_config " + std::to_string(log_idx));
     }
 
     void save_logical_snp_obj(snapshot& s,
@@ -103,8 +122,17 @@ public:
             TestSuite::sleep_ms(snpDelayMs);
         }
 
+        if (!is_first_obj && targetSnpObjRestarts > 0) {
+            // Like a state machine that lost its receive in progress:
+            // ask to restart the transfer, by default from the first object.
+            targetSnpObjRestarts--;
+            obj_id = snpObjRestartTo;
+            return;
+        }
+
         if (obj_id == 0) {
             // Special object containing metadata.
+            if (keepReceivedSnapshotApart) receivedCommits.clear();
             // Request next object.
             obj_id++;
             return;
@@ -129,20 +157,34 @@ public:
         ptr<buffer> data_commit = buffer::alloc(data_size);
         bs.get_buffer( data_commit );
 
-        commits[log_idx] = data_commit;
+        if (keepReceivedSnapshotApart) {
+            receivedCommits[log_idx] = data_commit;
+        } else {
+            commits[log_idx] = data_commit;
 
-        ptr<buffer> data_precommit = buffer::copy(*data_commit);
-        preCommits[log_idx] = data_precommit;
+            ptr<buffer> data_precommit = buffer::copy(*data_commit);
+            preCommits[log_idx] = data_precommit;
+        }
 
         // Request next object.
         obj_id++;
     }
 
     bool apply_snapshot(snapshot& s) {
+        {   std::lock_guard<std::mutex> ll(dataLock);
+            events.push_back("apply_snapshot " +
+                             std::to_string(s.get_last_log_idx()));
+            for (auto& entry: receivedCommits) {
+                commits[entry.first] = entry.second;
+                preCommits[entry.first] = buffer::copy(*entry.second);
+            }
+            receivedCommits.clear();
+        }
         std::lock_guard<std::mutex> ll(lastSnapshotLock);
         // NOTE: We only handle logical snapshot.
         ptr<buffer> snp_buf = s.serialize();
         lastSnapshot = snapshot::deserialize(*snp_buf);
+        numSnapshotApplies++;
         return true;
     }
 
@@ -290,6 +332,39 @@ public:
         return rollbacks;
     }
 
+    const std::list<uint64_t>& getPreCommitIdxs() const {
+        return preCommitIdxs;
+    }
+
+    uint64_t getNumCommitsWithoutPreCommit() const {
+        std::lock_guard<std::mutex> ll(dataLock);
+        return numCommitsWithoutPreCommit;
+    }
+
+    uint64_t getNumRollbacksWithoutPreCommit() const {
+        std::lock_guard<std::mutex> ll(dataLock);
+        return numRollbacksWithoutPreCommit;
+    }
+
+    // Pre-commits of an index that is still pre-committed (not rolled back).
+    uint64_t getNumRepeatedPreCommits() const {
+        std::lock_guard<std::mutex> ll(dataLock);
+        return numRepeatedPreCommits;
+    }
+
+    // Pre-commits (`true`) and rollbacks (`false`) in call order.
+    const std::list<std::pair<bool, uint64_t>>& getPreCommitsAndRollbacks() const {
+        return preCommitsAndRollbacks;
+    }
+
+    /**
+     * `rollback`, `rollback_config` and `apply_snapshot` calls, in order.
+     */
+    std::list<std::string> getEvents() const {
+        std::lock_guard<std::mutex> ll(dataLock);
+        return events;
+    }
+
     bool isSame(const TestSm& with, bool check_precommit = false) {
         // NOTE:
         //   To avoid false alarm by TSAN (regarding lock order inversion),
@@ -360,6 +435,14 @@ public:
         return entry->second;
     }
 
+    // The buffer `commit` returned for `log_idx`, if anybody still holds it.
+    ptr<buffer> getHeldCommitResult(ulong log_idx) const {
+        std::lock_guard<std::mutex> ll(dataLock);
+        auto entry = commitResults.find(log_idx);
+        if (entry == commitResults.end()) return nullptr;
+        return entry->second.lock();
+    }
+
     void truncateData(ulong log_idx_upto) {
         auto entry = preCommits.lower_bound(log_idx_upto);
         preCommits.erase(entry, preCommits.end());
@@ -379,6 +462,23 @@ public:
         snpDelayMs = delay_ms;
     }
 
+    void setSnpObjRestart(int num, ulong restart_to = 0) {
+        targetSnpObjRestarts = num;
+        snpObjRestartTo = restart_to;
+    }
+
+    int getSnpObjRestart() const {
+        return targetSnpObjRestarts;
+    }
+
+    bool keeps_received_snapshot_apart() {
+        return keepReceivedSnapshotApart;
+    }
+
+    void setKeepReceivedSnapshotApart(bool to) {
+        keepReceivedSnapshotApart = to;
+    }
+
     void setServersForCommit(const std::list<int>& src) {
         std::lock_guard<std::mutex> l(serversForCommitLock);
         serversForCommit = src;
@@ -388,10 +488,33 @@ public:
         return numSnapshotCreations;
     }
 
+    uint64_t getNumSnapshotApplies() const {
+        return numSnapshotApplies;
+    }
+
 private:
+    // Caller holds `dataLock`.
+    bool matchesPreCommit(ulong log_idx, buffer& data) const {
+        auto entry = preCommits.find(log_idx);
+        if (entry == preCommits.end()) return false;
+        const ptr<buffer>& pre = entry->second;
+        size_t len = data.size() - data.pos();
+        return pre->size() == len &&
+               !memcmp(pre->data_begin(), data.data(), len);
+    }
+
     std::map<uint64_t, ptr<buffer>> preCommits;
+    std::list<uint64_t> preCommitIdxs;
+    std::list<std::pair<bool, uint64_t>> preCommitsAndRollbacks;
+    uint64_t numCommitsWithoutPreCommit = 0;
+    uint64_t numRollbacksWithoutPreCommit = 0;
+    uint64_t numRepeatedPreCommits = 0;
     std::map<uint64_t, ptr<buffer>> commits;
+    std::map<uint64_t, std::weak_ptr<buffer>> commitResults;
+    // Objects of the snapshot in transfer, see `keepReceivedSnapshotApart`.
+    std::map<uint64_t, ptr<buffer>> receivedCommits;
     std::list<uint64_t> rollbacks;
+    std::list<std::string> events;
     mutable std::mutex dataLock;
 
     ptr<snapshot> lastSnapshot;
@@ -405,6 +528,16 @@ private:
 
     std::atomic<size_t> snpDelayMs;
 
+    std::atomic<int> targetSnpObjRestarts;
+
+    std::atomic<ulong> snpObjRestartTo;
+
+    /**
+     * If `true`, received snapshot objects go to `receivedCommits`,
+     * and only `apply_snapshot` moves them to `commits`.
+     */
+    std::atomic<bool> keepReceivedSnapshotApart;
+
     std::set<void*> openedUserCtxs;
     mutable std::mutex openedUserCtxsLock;
 
@@ -415,6 +548,8 @@ private:
     mutable std::mutex serversForCommitLock;
 
     std::atomic<uint64_t> numSnapshotCreations;
+
+    std::atomic<uint64_t> numSnapshotApplies;
 
     SimpleLogger* myLog;
 };
@@ -481,11 +616,28 @@ private:
     ptr<srv_state> savedState;
 };
 
-static VOID_UNUSED reset_log_files() {
-    std::stringstream ss;
-    ss << "srv*.log ";
+// Waits until `cond` holds, for at most `timeout_ms` of wall-clock time. It
+// polls, so the test waits no longer than it must, and a slow machine waits
+// longer, up to that limit.
+// Returns `cond()`, so a caller can check it: `CHK_TRUE( wait_until(...) )`.
+static bool ATTR_UNUSED wait_until(std::function<bool()> cond,
+                                   size_t timeout_ms,
+                                   size_t poll_ms = 10) {
+    TestSuite::Timer timer(timeout_ms);
+    while (!timer.timeout()) {
+        if (cond()) return true;
+        TestSuite::sleep_ms(poll_ms);
+    }
+    return cond();
+}
 
-#if defined(__linux__) || defined(__APPLE__)
+static VOID_UNUSED reset_log_files() {
+    // `srv*.log*`: a stale rotated `srv<N>.log.1` makes SimpleLogger log into it
+    // instead of `srv<N>.log`.
+    std::stringstream ss;
+    ss << "srv*.log* ";
+
+#if defined(__linux__) || defined(__APPLE__) || defined(__FreeBSD__)
     std::string cmd = "rm -f base.log " + ss.str() + "2> /dev/null";
     FILE* fp = popen(cmd.c_str(), "r");
     int r = pclose(fp);

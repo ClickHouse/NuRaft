@@ -81,10 +81,15 @@ protected:
     }
 
     /**
-     * Starts the normal leader-side removal operation (for testing).
+     * Starts the normal leader-side removal operation, as the leader
+     * (for testing).
      */
     static void remove_server_from_cluster(raft_server* srv, int32 srv_id) {
+        std::lock_guard<std::recursive_mutex> guard(srv->lock_);
+        srv_role role = srv->role_;
+        srv->role_ = srv_role::leader;
         srv->rm_srv_from_cluster(srv_id);
+        srv->role_ = role;
     }
 
     /**
@@ -92,6 +97,13 @@ protected:
      */
     static int32 get_num_voting_members(raft_server* srv) {
         return srv->get_num_voting_members();
+    }
+
+    /**
+     * Gets the number of stale peers (for testing).
+     */
+    static size_t get_num_stale_peers(raft_server* srv) {
+        return srv->get_num_stale_peers();
     }
 
     /**
@@ -113,6 +125,13 @@ protected:
      */
     static bool is_out_of_log_range(raft_server* srv) {
         return srv->out_of_log_range_;
+    }
+
+    /**
+     * Get the role of a raft_server (for testing).
+     */
+    static srv_role get_role(raft_server* srv) {
+        return srv->role_;
     }
 
     /**
@@ -158,9 +177,21 @@ protected:
         srv->handle_ext_resp(resp, err);
     }
 
+    /// Invokes the peer response handler (for testing).
+    static void handle_peer_resp(raft_server* srv,
+                                 ptr<resp_msg>& resp,
+                                 ptr<rpc_exception>& err) {
+        srv->handle_peer_resp(resp, err);
+    }
+
     /// Gets the server currently being added to the cluster (for testing).
     static ptr<peer> get_srv_to_join(raft_server* srv) {
         return srv->srv_to_join_;
+    }
+
+    /// Tells if the join waits for a retry of its snapshot read (for testing).
+    static bool is_srv_to_join_snp_retry_required(raft_server* srv) {
+        return srv->join_.snp_retry_required_;
     }
 
     /// Forces a server to become a follower (for testing).
@@ -178,11 +209,23 @@ protected:
         srv->request_prevote();
     }
 
+    /// Opens a client to a leader as the forwarding paths do (for testing).
+    static ptr<rpc_client> create_leader_client(raft_server* srv,
+                                                int32 leader_id) {
+        return srv->create_leader_client(leader_id);
+    }
+
     /// Models a callback that has deferred release of a peer's busy flag.
     static uint64_t mark_peer_deferred_free(ptr<peer>& pp);
 
     /// Forces RPC-client recreation for a current peer (for testing).
     static bool force_recreate_peer_rpc(raft_server* srv, ptr<peer>& pp);
+
+    /// Moves the last advance of the join `ms` milliseconds into the past (for testing).
+    static void age_join_progress(raft_server* srv, int64_t ms);
+
+    /// Moves a peer's last response `ms` milliseconds into the past (for testing).
+    static void age_peer_response(ptr<peer>& pp, int64_t ms);
 };
 
 }
