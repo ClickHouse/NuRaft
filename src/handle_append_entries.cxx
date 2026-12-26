@@ -1368,23 +1368,37 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
                     resp->set_async_cb([promise]() { return promise; });
                 }
             } else {
-                // Blocking mode (no streaming): apply the leader's commit index
-                // for entries this node already holds durably before waiting for
-                // the new entries of this request (they start at
-                // `get_last_log_idx() + 1`). Entries <= `get_last_log_idx()`
-                // match the leader's log (`log_okay` check above) and are
-                // committed by its quorum. Bounded by `precommit_index_` because
-                // `commit_app_log` aborts if an applied index exceeds it (the
-                // commit after the wait gets that guarantee from
-                // `try_update_precommit_index`, which runs only after the wait).
+                // Blocking mode (no streaming): before waiting for the new
+                // entries of this request (they start at
+                // `get_last_log_idx() + 1`), apply the leader's commit index to
+                // the entries this node already has. Entries <=
+                // `get_last_log_idx()` match the leader's log (`log_okay` check
+                // above), so entries <= min(`get_commit_idx()`,
+                // `get_last_log_idx()`) are committed by the leader's quorum.
+                // The `last_durable_index` bound is a conservative choice, not
+                // a Raft safety need (the pipelined path and a leader with
+                // parallel log appending apply entries that are not durable
+                // yet): it keeps the blocking-mode rule that this node applies
+                // only entries it holds durably.
+                // Bounded by `precommit_index_` because `commit_app_log` aborts
+                // if an applied index exceeds it (the commit after the wait gets
+                // that guarantee from `try_update_precommit_index`, which runs
+                // only after the wait).
                 // The response still waits for durability below, and the commit
                 // covering the new entries still happens after the wait.
+                uint64_t last_durable_index = log_store_->last_durable_index();
                 uint64_t early_commit_idx = std::min<uint64_t>(
                     { req.get_commit_idx(),
                       req.get_last_log_idx(),
-                      log_store_->last_durable_index(),
+                      last_durable_index,
                       precommit_index_.load() } );
-                if (early_commit_idx > quick_commit_index_) {
+                // Not with a global manager: its shared workers can drop the
+                // second commit of this request.
+                if (early_commit_idx > quick_commit_index_ && !get_global_mgr()) {
+                    // Publish the sender and its commit index before `commit`,
+                    // so the callbacks and the fresh/stale checks in `commit`
+                    // and `commit_in_bg_exec` see this request's values.
+                    leader_ = req.get_src();
                     leader_commit_index_.store(req.get_commit_idx());
                     p_ts( "early commit upto %" PRIu64 " before durability wait, "
                           "req commit idx %" PRIu64 ", req last log idx %" PRIu64,
@@ -1394,7 +1408,6 @@ ptr<resp_msg> raft_server::handle_append_entries(req_msg& req)
                 }
 
                 LogWriteTimer lw_tm(&log_write_time_us);
-                uint64_t last_durable_index = log_store_->last_durable_index();
                 while ( last_durable_index < required_durable ) {
                     if (stopping_) return resp;
 
