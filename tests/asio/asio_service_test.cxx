@@ -1811,6 +1811,177 @@ int parallel_log_append_test() {
     return 0;
 }
 
+int parallel_log_append_early_commit_test() {
+    // Blocking mode (parallel log appending without streaming): a slow
+    // follower applies the leader's commit index for entries it already
+    // holds durably before it waits for the new entries of the same request,
+    // not one disk round later.
+    reset_log_files();
+
+    std::string s1_addr = "tcp://127.0.0.1:20010";
+    std::string s2_addr = "tcp://127.0.0.1:20020";
+    std::string s3_addr = "tcp://127.0.0.1:20030";
+
+    // Append requests that S2 got from the leader. Declared before the
+    // servers, so that it outlives their callback.
+    struct AppendReq {
+        uint64_t prev;
+        uint64_t commit;
+        size_t num_entries;
+    };
+    std::mutex s2_reqs_lock;
+    std::vector<AppendReq> s2_reqs;
+
+    RaftAsioPkg s1(1, s1_addr);
+    RaftAsioPkg s2(2, s2_addr);
+    RaftAsioPkg s3(3, s3_addr);
+    std::vector<RaftAsioPkg*> pkgs = {&s1, &s2, &s3};
+
+    _msg("launching asio-raft servers\n");
+    raft_server::init_options i_opt;
+    i_opt.raft_callback_ = [&](cb_func::Type type, cb_func::Param* param)
+        -> cb_func::ReturnCode {
+        if (type == cb_func::GotAppendEntryReqFromLeader && param->myId == 2) {
+            req_msg* req = static_cast<req_msg*>(param->ctx);
+            std::lock_guard<std::mutex> l(s2_reqs_lock);
+            s2_reqs.push_back( { req->get_last_log_idx(),
+                                 req->get_commit_idx(),
+                                 req->log_entries().size() } );
+        }
+        return cb_func::ReturnCode::Ok;
+    };
+    CHK_Z( launch_servers(pkgs, false, false, true, i_opt) );
+
+    _msg("organizing raft group\n");
+    CHK_Z( make_group(pkgs) );
+
+    // S2 is the slow follower: with this delay none of its writes becomes
+    // durable by itself, only when `release_s2` is called. S1 and S3 form
+    // the quorum without it.
+    const size_t HOLD_DISK_MS = 3600 * 1000;
+    s1.getTestMgr()->set_disk_delay(s1.raftServer.get(), 10);
+    s2.getTestMgr()->set_disk_delay(s2.raftServer.get(), HOLD_DISK_MS);
+    s3.getTestMgr()->set_disk_delay(s3.raftServer.get(), 10);
+
+    // Makes everything S2 has durable, and wakes up its append handler.
+    ptr<log_store> s2_store = s2.getTestMgr()->load_log_store();
+    auto release_s2 = [&]() {
+        s2_store->flush();
+        s2.raftServer->notify_log_append_completion(true);
+    };
+    // The emulated durable index starts from zero.
+    release_s2();
+
+    // `max_log_gap_in_stream_` is 0, so a follower blocks in
+    // `handle_append_entries` until the request's entries are durable.
+    for (auto& entry: pkgs) {
+        RaftAsioPkg* pp = entry;
+        raft_params param = pp->raftServer->get_current_params();
+        param.parallel_log_appending_ = true;
+        pp->raftServer->update_params(param);
+    }
+
+    auto append_msg = [&](const std::string& str) -> int {
+        ptr<buffer> msg = buffer::alloc(str.size() + 1);
+        msg->put(str);
+        ptr< cmd_result< ptr<buffer> > > ret =
+            s1.raftServer->append_entries( {msg} );
+        CHK_TRUE( ret->get_accepted() );
+        CHK_EQ( cmd_result_code::OK, ret->get_result_code() );
+        return 0;
+    };
+    // The time limit is only an upper bound: S2's writes are released by
+    // hand, so no check depends on how fast a condition comes true.
+    const size_t WAIT_MS = 10000;
+    auto wait_until = [&](std::function<bool()> cond) {
+        TestSuite::Timer timer(WAIT_MS);
+        while (!cond()) {
+            if (timer.timeout()) return false;
+            TestSuite::sleep_ms(10);
+        }
+        return true;
+    };
+
+    const size_t MAX_ROUNDS = 5;
+    bool right_round = false;
+    for (size_t round = 0; round < MAX_ROUNDS && !right_round; ++round) {
+        // Entry A is committed by S1 and S3. S2 appends it and blocks until
+        // it is released, so the leader sends S2 nothing else until then.
+        CHK_Z( append_msg("entry_a") );
+        uint64_t a_idx = s1.raftServer->get_last_log_idx();
+        CHK_TRUE( wait_until( [&]() {
+                      return s2.raftServer->get_last_log_idx() >= a_idx;
+                  } ) );
+
+        // Entry B is committed by S1 and S3 while S2 still holds A.
+        CHK_Z( append_msg("entry_b") );
+        uint64_t b_idx = s1.raftServer->get_last_log_idx();
+        CHK_EQ( a_idx + 1, b_idx );
+        CHK_EQ( a_idx, s2.raftServer->get_last_log_idx() );
+        CHK_SM( s2.raftServer->get_target_committed_log_idx(), a_idx );
+
+        // Release A. S2 responds for it, and the leader sends B with a
+        // commit index that covers A. S2 appends B and holds it.
+        release_s2();
+        CHK_TRUE( wait_until( [&]() {
+                      return s2.raftServer->get_last_log_idx() >= b_idx;
+                  } ) );
+
+        // While B is held, S2 commits A,
+        CHK_TRUE( wait_until( [&]() {
+                      return s2.raftServer->get_target_committed_log_idx() >= a_idx;
+                  } ) );
+        CHK_TRUE( wait_until( [&]() {
+                      return s2.raftServer->get_committed_log_idx() >= a_idx;
+                  } ) );
+        // but not B, which is not durable yet,
+        CHK_SM( s2_store->last_durable_index(), b_idx );
+        CHK_SM( s2.raftServer->get_target_committed_log_idx(), b_idx );
+        CHK_SM( s2.raftServer->get_committed_log_idx(), b_idx );
+        // and the response for B still waits for durability.
+        raft_server::peer_info s2_info = s1.raftServer->get_peer_info(2);
+        CHK_EQ( 2, s2_info.id_ );
+        CHK_SM( s2_info.last_log_idx_, b_idx );
+
+        // Release B. S2 commits it, and the leader gets the response.
+        release_s2();
+        CHK_TRUE( wait_until( [&]() {
+                      return s2.raftServer->get_committed_log_idx() >= b_idx;
+                  } ) );
+        CHK_TRUE( wait_until( [&]() {
+                      return s1.raftServer->get_peer_info(2).last_log_idx_ >= b_idx;
+                  } ) );
+
+        // The checks above fail without the early commit only if S2 learned
+        // A's commit index from B's request: A's own request did not carry
+        // it, and B's request came right after. Otherwise run another round.
+        std::lock_guard<std::mutex> l(s2_reqs_lock);
+        for (size_t ii = 0; ii + 1 < s2_reqs.size(); ++ii) {
+            const AppendReq& req_a = s2_reqs[ii];
+            const AppendReq& req_b = s2_reqs[ii + 1];
+            if (req_a.prev + 1 == a_idx && req_a.num_entries) {
+                right_round = req_a.num_entries == 1 &&
+                              req_a.commit < a_idx &&
+                              req_b.prev == a_idx &&
+                              req_b.num_entries;
+                break;
+            }
+        }
+        _msg("round %zu: A %zu, B %zu, %s\n",
+             round, (size_t)a_idx, (size_t)b_idx,
+             right_round ? "ok" : "run again");
+    }
+    CHK_TRUE( right_round );
+
+    s1.raftServer->shutdown();
+    s2.raftServer->shutdown();
+    s3.raftServer->shutdown();
+    TestSuite::sleep_sec(1, "shutting down");
+
+    SimpleLogger::shutdown();
+    return 0;
+}
+
 int custom_resolver_test() {
     reset_log_files();
 
@@ -2823,6 +2994,9 @@ int main(int argc, char** argv) {
 
     ts.doTest( "parallel log append test",
                parallel_log_append_test );
+
+    ts.doTest( "parallel log append early commit test",
+               parallel_log_append_early_commit_test );
 
     ts.doTest( "custom resolver test",
                custom_resolver_test );
