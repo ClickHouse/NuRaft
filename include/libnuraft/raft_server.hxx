@@ -1202,6 +1202,7 @@ protected:
     ptr<resp_msg> handle_log_sync_req(req_msg& req);
     ptr<resp_msg> handle_join_cluster_req(req_msg& req);
     bool yield_own_join(req_msg& req);
+    bool is_established_member();
     void replace_peers_for_join(const cluster_config& c_config);
     ptr<resp_msg> handle_leave_cluster_req(req_msg& req);
     ptr<resp_msg> handle_priority_change_req(req_msg& req);

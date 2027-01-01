@@ -29,6 +29,7 @@ limitations under the License.
 #include <iterator>
 #include <limits>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <stdio.h>
 #include <string>
@@ -1259,6 +1260,10 @@ int rejoin_discards_pending_removal_config_test()
     CHK_NONNULL(pending_removal.get());
     CHK_NULL(pending_removal->get_server(s3.myId).get());
 
+    // An established member refuses a join, so S2 waits for a leader without an
+    // election timer.
+    s2.fNet->disallowElectionTimer(s2.raftServer.get());
+
     // S1's committed configuration still includes S3. Deliver a join request
     // from that membership epoch to S2 without committing S2's removal.
     ptr<buffer> join_conf_buf = s1.raftServer->get_config()->serialize();
@@ -1312,6 +1317,10 @@ int rejoin_cancels_heartbeat_of_leaving_peer_test()
     s1.fNet->removeServerFromCluster(s1.raftServer.get(), s3.myId);
     CHK_NONNULL( s1.fNet->getSrvToLeave(s1.raftServer.get()).get() );
     CHK_EQ( 2, s1.fTimer->getNumPendingTasks(timer_task_type::heartbeat_timer) );
+
+    // An established member refuses a join, so S1 waits for a leader without an
+    // election timer.
+    s1.fNet->disallowElectionTimer(s1.raftServer.get());
 
     // A join request of a later term, with a config that still has S3.
     // The join shuts both old peers down, also the leaving one, and no
@@ -2140,6 +2149,261 @@ int equal_term_join_keeps_vote_test()
     return 0;
 }
 
+// Finishes a join that the joiner has accepted: `leader` syncs its log to the
+// joiner and commits the configuration that adds it.
+static int finish_join(RaftPkg& leader, const std::vector<RaftPkg*>& pkgs) {
+    for (size_t ii = 0; ii < 6; ++ii) {
+        // The last rounds tell the joiner that its configuration is committed.
+        if (ii >= 4) leader.fTimer->invoke(timer_task_type::heartbeat_timer);
+        // One server at a time: the fake network is not safe to use while the
+        // commit thread of `leader` adds a peer.
+        for (RaftPkg* pp: pkgs) {
+            if (pp == &leader) continue;
+            leader.fNet->execReqResp(pp->myEndpoint);
+            CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+        }
+    }
+    return 0;
+}
+
+// A join request from server `src_id` in `term` that carries `conf`.
+static ptr<req_msg> make_join_req_from(int src_id,
+                                       RaftPkg& dst,
+                                       ulong term,
+                                       ptr<cluster_config> conf)
+{
+    ptr<req_msg> req = cs_new<req_msg>(
+        term, msg_type::join_cluster_request, src_id, dst.myId, 0, 1, 1);
+    req->log_entries().push_back(
+        cs_new<log_entry>(term, conf->serialize(), log_val_type::conf));
+    return req;
+}
+
+static std::string to_hex(ptr<buffer> buf) {
+    std::string ret;
+    for (size_t ii = 0; ii < buf->size(); ++ii) {
+        char byte[3];
+        snprintf(byte, sizeof(byte), "%02x", buf->data_begin()[ii]);
+        ret += byte;
+    }
+    return ret;
+}
+
+// Everything that a refused join request must leave as it was, in memory and
+// saved. `peer_ids` are the possible members of the cluster.
+static std::string membership_of(RaftPkg& pkg, const std::vector<int>& peer_ids) {
+    std::stringstream ss;
+    ss << "leads " << pkg.raftServer->is_leader()
+       << ", leader " << pkg.raftServer->get_leader()
+       << ", term " << pkg.raftServer->get_term()
+       << ", catching up " << pkg.raftServer->is_catching_up()
+       << ", config " << to_hex(pkg.raftServer->get_config()->serialize());
+    for (int peer_id: peer_ids) {
+        ptr<peer> pp = pkg.fNet->getPeer(pkg.raftServer.get(), peer_id);
+        ss << ", peer " << peer_id << " " << pp.get();
+        if (pp) ss << " abandoned " << pp->is_abandoned();
+    }
+    ptr<srv_state> saved = pkg.getTestMgr()->read_state();
+    ss << "; saved term " << saved->get_term()
+       << ", voted for " << saved->get_voted_for()
+       << ", catching up " << saved->is_catching_up()
+       << ", config " << to_hex(pkg.getTestMgr()->load_config()->serialize());
+    return ss.str();
+}
+
+int join_request_at_member_test()
+{
+    FakeCluster c(4);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    RaftPkg& s4 = c[4];
+    std::vector<RaftPkg*> pkgs = {&s1, &s2, &s3};
+    const std::vector<int> ids = {s1.myId, s2.myId, s3.myId, s4.myId};
+
+    // S2 leads, and S3 has voted for S2.
+    ulong old_term = 0;
+    ulong term = 0;
+    CHK_Z( hand_leadership_to_s2(pkgs, old_term, term) );
+
+    // A server outside the configuration.
+    const int outsider = 999;
+
+    // The leader and a follower refuse every join request, whoever sends it
+    // and whatever configuration it carries, and nothing changes.
+    for (RaftPkg* dst: {&s2, &s3}) {
+        ptr<cluster_config> no_servers = cs_new<cluster_config>();
+        ptr<cluster_config> whole = s1.raftServer->get_config();
+        ptr<cluster_config> without_dst =
+            cluster_config::deserialize(*whole->serialize());
+        without_dst->get_servers().remove(without_dst->get_server(dst->myId));
+        CHK_EQ( 2, without_dst->get_servers().size() );
+
+        const std::string before = membership_of(*dst, ids);
+        for (int src_id: {outsider, s1.myId}) {
+            for (ptr<cluster_config> conf: {no_servers, without_dst, whole}) {
+                for (ulong req_term: {term, term + 1}) {
+                    _msg( "S%d, request from %d with %zu servers in term %zu\n",
+                          dst->myId, src_id, conf->get_servers().size(),
+                          (size_t)req_term );
+                    ptr<req_msg> req =
+                        make_join_req_from(src_id, *dst, req_term, conf);
+                    ptr<resp_msg> resp = dst->fNet->gotMsg(req);
+                    CHK_NONNULL( resp.get() );
+                    CHK_FALSE( resp->get_accepted() );
+                    CHK_EQ( term, resp->get_term() );
+                    CHK_EQ( before, membership_of(*dst, ids) );
+                }
+            }
+        }
+    }
+
+    // A refused request does not cancel the add of S4 that S2 has started.
+    CHK_Z( launch_servers( {&s4} ) );
+    CHK_Z( wait_for_sm_exec( {&s4}, COMMIT_TIMEOUT_SEC ) );
+    ptr<raft_result> ret =
+        s2.raftServer->add_srv( *(s4.getTestMgr()->get_srv_config()) );
+    CHK_TRUE( ret->get_accepted() );
+    ptr<peer> joiner = s2.fNet->getServerToJoin(s2.raftServer.get());
+    CHK_NONNULL( joiner.get() );
+    const std::string before = membership_of(s2, ids);
+    ptr<req_msg> req =
+        make_join_req_from(outsider, s2, term + 1, s1.raftServer->get_config());
+    CHK_FALSE( s2.fNet->gotMsg(req)->get_accepted() );
+    CHK_EQ( before, membership_of(s2, ids) );
+    CHK_TRUE( joiner == s2.fNet->getServerToJoin(s2.raftServer.get()) );
+
+    // S4 is not a member of another cluster: it accepts the join of S2.
+    CHK_TRUE( s2.fNet->delieverReqTo(s4.myEndpoint) );
+    CHK_TRUE( s4.raftServer->is_catching_up() );
+    CHK_TRUE( s2.fNet->handleRespFrom(s4.myEndpoint) );
+    pkgs.push_back(&s4);
+    CHK_Z( finish_join(s2, pkgs) );
+    CHK_EQ( 4, s2.raftServer->get_config()->get_servers().size() );
+    CHK_EQ( 4, s4.raftServer->get_config()->get_servers().size() );
+    CHK_FALSE( s4.raftServer->is_catching_up() );
+
+    // All four servers commit a new message.
+    raft_params param = s2.raftServer->get_current_params();
+    param.return_method_ = raft_params::async_handler;
+    s2.raftServer->update_params(param);
+    CHK_TRUE( append_test_msg(s2)->get_accepted() );
+    const uint64_t idx = s2.raftServer->get_last_log_idx();
+    s2.fNet->execReqResp();
+    s2.fNet->execReqResp();
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    for (RaftPkg* pp: pkgs) {
+        CHK_EQ( idx, pp->raftServer->get_committed_log_idx() );
+    }
+
+    return 0;
+}
+
+int join_request_after_restart_while_joining_test()
+{
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
+
+    // S3 runs alone at first, so it has a log.
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( {&s1, &s2} ) );
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+
+    // S3 restarts in the middle of a join to S1. Its log or its snapshot has
+    // the configuration that adds it, and its saved state says it is catching up.
+    const ulong s3_term = s3.raftServer->get_term();
+    s3.raftServer->shutdown();
+    ptr<cluster_config> conf =
+        cluster_config::deserialize(*s1.raftServer->get_config()->serialize());
+    conf->get_servers().push_back(s3.getTestMgr()->get_srv_config());
+    s3.getTestMgr()->save_config(*conf);
+    s3.getTestMgr()->save_state( srv_state(s3_term, -1, true, true, false) );
+    s3.restartServer();
+    s3.fNet->listen(s3.raftServer);
+    CHK_TRUE( s3.raftServer->is_catching_up() );
+    CHK_GT( s3.getTestMgr()->load_log_store()->next_slot(), 1 );
+    CHK_EQ( 3, s3.raftServer->get_config()->get_servers().size() );
+
+    // S1 sends the join again, and S3 accepts it.
+    ptr<raft_result> ret =
+        s1.raftServer->add_srv( *(s3.getTestMgr()->get_srv_config()) );
+    CHK_TRUE( ret->get_accepted() );
+    CHK_TRUE( s1.fNet->delieverReqTo(s3.myEndpoint) );
+    CHK_TRUE( s1.fNet->getFirstPendingResp(s3.myEndpoint)->get_accepted() );
+    CHK_TRUE( s1.fNet->handleRespFrom(s3.myEndpoint) );
+    CHK_Z( finish_join(s1, pkgs) );
+    CHK_EQ( 3, s1.raftServer->get_config()->get_servers().size() );
+    CHK_EQ( 3, s3.raftServer->get_config()->get_servers().size() );
+    CHK_FALSE( s3.raftServer->is_catching_up() );
+
+    return 0;
+}
+
+int rejoin_after_missed_removal_test()
+{
+    FakeCluster c(3);
+    RaftPkg& s1 = c[1];
+    RaftPkg& s2 = c[2];
+    RaftPkg& s3 = c[3];
+    std::vector<RaftPkg*>& pkgs = c.pkgs;
+
+    CHK_Z( launch_servers( pkgs ) );
+    CHK_Z( make_group( pkgs ) );
+
+    // S1 removes S3, which is unreachable, so S3 does not learn of it.
+    s1.raftServer->remove_srv(s3.myId);
+    s1.fNet->execReqResp(s2.myEndpoint);
+    s1.fNet->makeReqFailAll(s3.myEndpoint);
+    for (size_t ii = 0; ii < 10; ++ii) {
+        s1.fTimer->invoke(timer_task_type::heartbeat_timer);
+        s1.fNet->execReqResp(s2.myEndpoint);
+        s1.fNet->makeReqFailAll(s3.myEndpoint);
+    }
+    CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
+    CHK_EQ( 2, s1.raftServer->get_config()->get_servers().size() );
+    CHK_EQ( 2, s2.raftServer->get_config()->get_servers().size() );
+    CHK_EQ( 3, s3.raftServer->get_config()->get_servers().size() );
+
+    // S3 is still a member of the cluster that it knows, so it refuses to join.
+    ptr<raft_result> ret =
+        s1.raftServer->add_srv( *(s3.getTestMgr()->get_srv_config()) );
+    CHK_TRUE( ret->get_accepted() );
+    CHK_TRUE( s1.fNet->delieverReqTo(s3.myEndpoint) );
+    CHK_FALSE( s1.fNet->getFirstPendingResp(s3.myEndpoint)->get_accepted() );
+    CHK_TRUE( s1.fNet->handleRespFrom(s3.myEndpoint) );
+    CHK_TRUE( s1.raftServer->is_leader() );
+    CHK_NULL( s1.fNet->getServerToJoin(s1.raftServer.get()).get() );
+    CHK_EQ( 2, s1.raftServer->get_config()->get_servers().size() );
+    CHK_EQ( 3, s3.raftServer->get_config()->get_servers().size() );
+    CHK_FALSE( s3.raftServer->is_catching_up() );
+
+    // S3 learns from the answers to its pre-vote that it was removed, and
+    // steps down two election timeouts later.
+    s3.fTimer->invoke(timer_task_type::election_timer);
+    s3.fNet->execReqResp();
+    CHK_EQ( 2, s3.fNet->getStepsToDown(s3.raftServer.get()) );
+    CHK_TRUE( s3.getTestMgr()->read_state()->is_election_timer_allowed() );
+    s3.fTimer->invoke(timer_task_type::election_timer);
+    s3.fTimer->invoke(timer_task_type::election_timer);
+    CHK_FALSE( s3.getTestMgr()->read_state()->is_election_timer_allowed() );
+
+    // Now it accepts the join.
+    ret = s1.raftServer->add_srv( *(s3.getTestMgr()->get_srv_config()) );
+    CHK_TRUE( ret->get_accepted() );
+    CHK_TRUE( s1.fNet->delieverReqTo(s3.myEndpoint) );
+    CHK_TRUE( s1.fNet->getFirstPendingResp(s3.myEndpoint)->get_accepted() );
+    CHK_TRUE( s1.fNet->handleRespFrom(s3.myEndpoint) );
+    CHK_Z( finish_join(s1, pkgs) );
+    CHK_EQ( 3, s1.raftServer->get_config()->get_servers().size() );
+    CHK_EQ( 3, s3.raftServer->get_config()->get_servers().size() );
+    CHK_FALSE( s3.raftServer->is_catching_up() );
+
+    return 0;
+}
+
 int stale_term_leave_request_test()
 {
     FakeCluster c(3);
@@ -2827,6 +3091,10 @@ static int rejoiner_with_replaced_tail(RaftPkg& s1,
     }
     CHK_Z( wait_for_sm_exec(pkgs, COMMIT_TIMEOUT_SEC) );
     CHK_GT( s2.raftServer->get_committed_log_idx(), idx_after_div + 1 );
+
+    // An established member refuses a join, so S1 waits for a leader without an
+    // election timer.
+    s1.fNet->disallowElectionTimer(s1.raftServer.get());
     return 0;
 }
 
@@ -3172,6 +3440,10 @@ int log_sync_after_snapshot_rolls_back_kept_tail_test(bool lose_last_ack)
     uint64_t last_idx = s2.getTestMgr()->load_log_store()->next_slot() - 1;
     CHK_GT( last_idx, idx_after_tail );
     CHK_EQ( last_idx, s2.raftServer->get_committed_log_idx() );
+
+    // An established member refuses a join, so S1 waits for a leader without an
+    // election timer.
+    s1.fNet->disallowElectionTimer(s1.raftServer.get());
 
     // S2 adds S1 back. S1's next index is compacted on S2, so S1 receives
     // the snapshot first.
@@ -8203,6 +8475,15 @@ int main(int argc, char** argv) {
 
     ts.doTest( "equal term join keeps vote test",
                equal_term_join_keeps_vote_test );
+
+    ts.doTest( "join request at member test",
+               join_request_at_member_test );
+
+    ts.doTest( "join request after restart while joining test",
+               join_request_after_restart_while_joining_test );
+
+    ts.doTest( "rejoin after missed removal test",
+               rejoin_after_missed_removal_test );
 
     ts.doTest( "stale term leave request test",
                stale_term_leave_request_test );
