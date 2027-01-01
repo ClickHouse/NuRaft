@@ -319,6 +319,12 @@ ptr<resp_msg> raft_server::handle_join_cluster_req(req_msg& req) {
         return resp;
     }
 
+    if (is_established_member()) {
+        p_wn("refuse join request from %d: this server is a member of a cluster",
+             req.get_src());
+        return resp;
+    }
+
     ptr<cluster_config> c_config = cluster_config::deserialize(entries[0]->get_buf());
 
     if (!yield_own_join(req)) {
@@ -432,6 +438,19 @@ bool raft_server::yield_own_join(req_msg& req) {
 
     // Reject their request. They yield when my join request reaches them.
     return false;
+}
+
+// `true` if this server serves a cluster with other servers, so that no leader
+// has a reason to invite it. A server in the middle of a join is not one yet:
+// its leader may send the join again. Neither is a server that waits for a
+// leader without an election timer, or that has no log.
+bool raft_server::is_established_member() {
+    if (state_->is_catching_up() || !state_->is_election_timer_allowed()) {
+        return false;
+    }
+    if (log_store_->next_slot() <= 1) return false;
+    ptr<cluster_config> conf = get_config();
+    return conf->get_servers().size() > 1 && conf->get_server(id_);
 }
 
 // Replaces every retained peer at the membership boundary of a join. In

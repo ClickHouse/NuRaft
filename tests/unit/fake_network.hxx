@@ -183,6 +183,11 @@ public:
         return get_steps_to_down(srv);
     }
 
+    void disallowElectionTimer(raft_server* srv)
+    {
+        disallow_election_timer(srv);
+    }
+
     void setPeerFree(raft_server* srv, int peer_id)
     {
         auto& peers = get_peers(srv);

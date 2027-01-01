@@ -114,6 +114,14 @@ protected:
     }
 
     /**
+     * Forbids the election timer, as for a server that waits for a leader
+     * (for testing).
+     */
+    static void disallow_election_timer(raft_server* srv) {
+        srv->state_->allow_election_timer(false);
+    }
+
+    /**
      * Clear the last snapshot pointer in a raft_server (for testing).
      */
     static void clear_last_snapshot(raft_server* srv) {

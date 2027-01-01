@@ -1779,6 +1779,10 @@ int join_request_ends_prevote_test() {
     CHK_EQ( term, s2.raftServer->get_term() );
     CHK_FALSE( s2.raftServer->is_leader_alive() );
 
+    // An established member refuses a join, so S2 waits for a leader without an
+    // election timer.
+    s2.fNet->disallowElectionTimer(s2.raftServer.get());
+
     // S1 sends S2 a join request of the same term.
     ptr<req_msg> join_req = cs_new<req_msg>
                             ( term, msg_type::join_cluster_request,
